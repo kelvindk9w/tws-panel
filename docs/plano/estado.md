@@ -116,7 +116,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 
 | Tarefa | Branch | Situação |
 | --- | --- | --- |
-| Trivy do CI: tirar o `cross-spawn` 7.0.6 (CRITICAL) da imagem final, vindo do npm/pnpm, e incorporar os bumps dos PRs do Dependabot #46, #47 e #48 (o #48 foi aberto contra a `main` por engano) | `chore/ci-trivy-dependencias` | despachada |
+| Trivy do CI: tirar o `cross-spawn` 7.0.6 (CRITICAL) da imagem final, vindo do npm/pnpm, e incorporar os bumps dos PRs do Dependabot #46, #47 e #48 (o #48 foi aberto contra a `main` por engano) | `chore/ci-trivy-dependencias` | integrada na `dev` em 2026-12-02 (aprovada em `afd8894d`; merge `fba8186a`); fora da `sandbox` e da `main` |
 | Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | despachada |
 | `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
 | Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | integrada na `dev` em 2026-12-02 (aprovada em `79fe8e6f`; merge `478637e9`); fora da `sandbox` e da `main` |
@@ -155,6 +155,13 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   do `--confirm`.
 - **Testes do web estáveis:** `env-clear-import`, `security-step` e `test-email-card` (entre outros)
   estouram o tempo sob carga e reprovam o pre-push; passam isolados. Merecem uma tarefa própria.
+
+- **Sugestões do revisor da tarefa do Trivy:** o comentário do `Dockerfile` (linhas 21-23) cita a tag
+  errada para o `NODE_BUILD_IMAGE`; `comoFuncionaSistema/global/infraestrutura.json:10` com as versões
+  do Docker CLI, compose e buildx desatualizadas; passar o `tsx` para `dependencies` em `apps/server`;
+  registrar o tratamento de SIGTERM antes do `listen` (`apps/server/src/index.ts:55`) ou usar
+  `init: true` no compose; o `NODE_BUILD_IMAGE` está com o digest antigo.
+- **Nota do CHANGELOG da v0.2.0:** a imagem não traz mais npm, npx, corepack, pnpm nem yarn.
 
 ### Lacunas de segurança triadas
 
