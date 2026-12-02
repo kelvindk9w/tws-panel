@@ -94,7 +94,10 @@ jobs:
       # real (backup-restore-validate.docker-real.test.ts) nunca baixa imagem e seria pulada sem ele. A imagem do
       # Stalwart (a mesma referência fixada em packages/core/src/images.ts) e a node:22-alpine também são baixadas
       # antes: a regra do remetente (packages/mailer/tests/sender-policy.docker-real.test.ts) sobe um Stalwart real e
-      # o download não pode consumir o prazo de preparo do teste.
+      # o download não pode consumir o prazo de preparo do teste. Por último, as imagens do Caddy e do Node que a
+      # medição da troca sem queda (packages/deploy/tests/troca-sem-queda.docker-real.test.ts) usa, lidas do próprio
+      # images.ts (o Node 22 lê o .ts sem compilar; CADDY_IMAGE e a do Node padrão, fixada por digest, que não é a
+      # mesma referência da node:22-alpine acima): baixadas antes pelo mesmo motivo; sem elas o teste baixa sozinho.
       - name: Integração com Docker real (só no CI)
         run: |
           docker pull --quiet postgres:16-alpine
@@ -102,6 +105,10 @@ jobs:
           test -n "$stalwart_image" || { echo "::error::STALWART_IMAGE_REF não encontrada em packages/core/src/images.ts"; exit 1; }
           docker pull --quiet "$stalwart_image"
           docker pull --quiet node:22-alpine
+          # troca sem queda: Caddy e Node do images.ts (separado da linha do Stalwart acima)
+          for imagem in $(node -e 'import("./packages/core/src/images.ts").then((m) => console.log(m.CADDY_IMAGE, m.NODE_SERVER_IMAGES[m.NODE_SERVER_DEFAULT_MAJOR]))'); do
+            docker pull --quiet "$imagem"
+          done
           pnpm test:docker-real
 
   # Autoria dos commits NOVOS do PR: reprova autor ou coautor "Teste" / teste@exemplo.com
