@@ -42,9 +42,13 @@ Depois do Passo 8, a etapa de Segurança do wizard tem um guia próprio:
 
 - **Ubuntu 22.04 ou 24.04 LTS**, limpa (sem outros programas instalados). Na criação, prefira o
   24.04.
+- Processador **x86_64** (também chamado de **amd64**: Intel ou AMD). VPS com processador **ARM**
+  (aarch64/arm64) não serve: a imagem do painel só funciona em x86_64, e o instalador para logo no
+  começo, sem instalar nada.
 - Mínimo recomendado: **1 vCPU, 2 GB de RAM e 25 GB de disco**.
 - Portas **80 e 443** abertas para a internet. O certificado HTTPS depende delas. Se o provedor
-  tem um firewall no painel da hospedagem, libere as duas.
+  tem um firewall de rede no painel da conta, libere as duas ali, junto com a porta do SSH
+  ([firewall do provedor](#firewall-do-provedor)).
 - Para o e-mail: a porta **25** liberada pelo provedor. Muitos provedores a bloqueiam, principalmente
   em contas novas. Você confere isso na [Etapa 4 da Parte 2](complete-guide.md#etapa-4).
 
@@ -193,13 +197,14 @@ Depois disso é só seguir do Passo 1 em diante, como numa VPS nova — porque a
 
 ## Passo 1 — Contrate uma VPS
 
-Contrate uma VPS com Ubuntu 24.04 LTS (mínimo recomendado: 1 vCPU / 2 GB RAM / 25 GB de disco), conforme os requisitos de [Antes de começar](#antes-de-começar).
+Contrate uma VPS **x86_64** (Intel ou AMD) com Ubuntu 24.04 LTS (mínimo recomendado: 1 vCPU / 2 GB RAM / 25 GB de disco), conforme os requisitos de [Antes de começar](#antes-de-começar).
 
 > [!NOTE]
 > **Nunca contratou uma VPS antes?** Este guia começa no momento em que você já tem **um IP e uma
 > senha de root** em mãos. Como contratar, pagar e escolher a região muda de provedor para
 > provedor, quem documenta essa parte melhor é o próprio provedor — procure por "primeiros passos"
-> ou "getting started" na central de ajuda dele, e escolha **Ubuntu 24.04 LTS** na criação.
+> ou "getting started" na central de ajuda dele, e escolha **Ubuntu 24.04 LTS** num plano **x86_64**
+> (não ARM) na criação.
 >
 > Travou aí, antes de ter o IP? [Fale com a TWS](https://tws.tec.br/) — a gente ajuda e, se o seu
 > caso for comum, ele entra nesta documentação.
@@ -241,6 +246,149 @@ fingerprint fica salvo e a conexão é direta.
   chave SSH. Confira a senha no painel do provedor e tente de novo.
 - **O aviso de fingerprint aparece de novo depois de reinstalar a VPS** — normal, a máquina
   mudou. Remova a entrada antiga com `ssh-keygen -R SEU_IP` e conecte novamente.
+- **O `ssh` fica parado e termina em `Connection timed out`** — quase sempre é o firewall de rede
+  do provedor descartando a conexão. Veja [o firewall do provedor](#firewall-do-provedor), logo
+  abaixo.
+
+</details>
+
+<a id="firewall-do-provedor"></a>
+
+<details>
+<summary>🧱 <strong>O <code>ssh</code> fica parado e termina em "Connection timed out"? Confira o firewall do provedor</strong></summary>
+
+Muitos provedores têm um **firewall de rede fora da VPS**, configurado no painel da sua conta — por
+exemplo, o Cloud Firewall da Hetzner e o da DigitalOcean, os Security Groups da AWS e as Security
+Lists da Oracle Cloud. Ele filtra o tráfego **antes** de ele chegar à VPS: nem o firewall da própria
+VPS (o UFW) nem o painel o enxergam, e ele já vale numa VPS recém-criada.
+
+Quando esse firewall descarta tudo o que não foi liberado, o sintoma é o `ssh` ficar parado e
+terminar em `Connection timed out` (ou `Operation timed out`). Compare com `Connection refused`, que
+responde na hora: aí é a própria VPS dizendo que nada atende na porta, e o firewall do provedor não é
+o problema.
+
+**O que fazer:** no painel do provedor, procure por "Firewall", "Security group" ou "Network" e
+libere a **entrada** (TCP) destas portas:
+
+| Porta | Para quê |
+|---|---|
+| 22 (ou a porta em que o seu SSH atende) | Entrar na VPS por SSH |
+| 80 e 443 | O certificado HTTPS, o painel e os seus sites |
+| 25, 465, 587, 143 e 993 | O e-mail, só se for usar |
+
+A porta do painel (9000) **não** entra na lista: ele atende só dentro da VPS, e quem fala com a
+internet é o proxy, nas portas 80 e 443.
+
+Para conferir do seu computador, sem depender do SSH: `nc -vz -w 5 SEU_IP 22` no Linux/macOS, ou
+`Test-NetConnection SEU_IP -Port 22` no PowerShell (troque o 22 pela porta que quer testar).
+`succeeded` ou `TcpTestSucceeded : True` = a porta chega na VPS; `timed out` ou `False` = continua
+barrada no caminho.
+
+O provedor **não deixa liberar a 22**? Entre pelo console web dele ("Console" ou "VNC", o mesmo
+de [Antes de começar](#antes-de-começar)) e mova o SSH para outra porta, como explica o bloco
+abaixo.
+
+</details>
+
+<a id="ssh-em-outra-porta"></a>
+
+<details>
+<summary>🔀 <strong>Precisa do SSH fora da porta 22? Como mudar no Ubuntu 24.04 sem se trancar para fora</strong></summary>
+
+Alguns provedores não deixam liberar a porta 22 no firewall de rede deles. Aí o SSH precisa atender
+em outra porta. Os exemplos usam a **2222**; serve qualquer número alto e livre que não seja uma das
+portas do painel (80, 443, 25, 465, 587, 143, 993, 8080 e a do painel, 9000).
+
+**De onde rodar os comandos.** Se a 22 está bloqueada, use o console web do provedor. Se você está
+numa sessão SSH pela 22, **mantenha essa sessão aberta até o fim**: ela é a sua rede de proteção
+enquanto a porta nova não está testada.
+
+**Por que não basta editar a configuração e reiniciar o `ssh`.** No Ubuntu 24.04 (e desde o 22.10)
+quem escuta a porta do SSH é o `systemd`, pelo `ssh.socket` (*socket activation*), e não o `sshd`. A
+porta do socket é gerada a partir da configuração do SSH: depois de mudar a `Port`, é preciso
+`systemctl daemon-reload` (gera de novo) e `systemctl restart ssh.socket` (passa a escutar na porta
+nova). Só `systemctl restart ssh` não muda a porta. É o que diz o próprio `/etc/ssh/sshd_config` do
+Ubuntu 24.04, logo no começo.
+
+1. **Libere a porta nova no firewall do provedor** (entrada TCP 2222). Se a etapa de Segurança do
+   painel já ativou o firewall da VPS (UFW), libere nele também:
+
+   ```bash
+   sudo ufw status            # "Status: inactive" = nada a fazer aqui
+   sudo ufw allow 2222/tcp    # só se aparecer "Status: active"
+   ```
+
+2. **Acrescente a 2222 sem tirar a 22:**
+
+   ```bash
+   printf 'Port 22\nPort 2222\n' | sudo tee /etc/ssh/sshd_config.d/10-porta-ssh.conf
+   sudo sshd -t && sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
+   ```
+
+   As duas linhas `Port` são de propósito: quando alguma `Port` está escrita, o SSH deixa de ouvir a
+   22 por conta própria. O `sshd -t` confere o arquivo antes; se ele achar erro, nada é reiniciado.
+   (Se ele reclamar `Missing privilege separation directory: /run/sshd`, rode
+   `sudo mkdir -p /run/sshd` e repita.)
+
+3. **Confira na VPS:**
+
+   ```bash
+   sudo ss -tlnp | grep -E ':(22|2222) '
+   sudo sshd -T | grep '^port'
+   ```
+
+   No `ss` têm que aparecer as duas portas (em `0.0.0.0` e em `[::]`, com `systemd` ou `sshd` como
+   processo); no `sshd -T`, as linhas `port 22` e `port 2222`.
+
+4. **Teste numa janela NOVA, no seu computador**, sem fechar a atual:
+
+   ```bash
+   ssh -p 2222 root@SEU_IP     # depois do Passo 3: ssh -p 2222 SEU_USUARIO@SEU_IP
+   ```
+
+   Entrou? A 2222 funciona. Deu `Connection timed out`? A porta continua barrada: volte ao item 1
+   (firewall do provedor ou UFW).
+
+5. **Só depois de entrar pela 2222, tire a 22:**
+
+   ```bash
+   printf 'Port 2222\n' | sudo tee /etc/ssh/sshd_config.d/10-porta-ssh.conf
+   sudo sshd -t && sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
+   sudo ss -tlnp | grep -E ':(22|2222) '    # agora, só a 2222
+   ```
+
+   E teste de novo numa janela nova, com `ssh -p 2222`. Se você tinha liberado a 22 no UFW, pode
+   fechá-la: `sudo ufw delete allow 22/tcp`.
+
+**Daqui em diante, todo `ssh` leva `-p 2222`**, e o `ssh-copy-id` do Passo 4 também
+(`ssh-copy-id -p 2222 -i ~/.ssh/id_ed25519.pub SEU_USUARIO@SEU_IP`). Para não repetir o número,
+cadastre a VPS no `~/.ssh/config` do **seu computador**:
+
+```text
+Host minha-vps
+    HostName SEU_IP
+    Port 2222
+    User SEU_USUARIO
+```
+
+e entre com `ssh minha-vps`. O comando do túnel SSH que o instalador imprime no final já sai com o
+`-p` certo: ele descobre sozinho em que porta o SSH atende.
+
+**E o hardening do painel?** Ele respeita a sua porta:
+
+- a fase 02 grava `40-paas-hardening.conf` **sem** `Port` e não mexe no seu `10-porta-ssh.conf`. Ao
+  contrário da maioria das opções, a `Port` se soma entre os arquivos da pasta: nenhum arquivo do
+  painel apaga a sua. O desfazer e a reversão automática de 5 minutos da fase também não mexem nela;
+- a fase 03 (UFW) descobre sozinha as portas em que o SSH atende e as libera antes de bloquear o
+  resto, e a fase 04 (fail2ban) vigia essas mesmas portas. Se você mudar a porta **depois** de
+  aplicar essas fases, faça o item 1 com o `ufw allow` e aplique a fase 04 de novo em
+  **Segurança → Verificar e aplicar proteções**, para o fail2ban vigiar a porta nova.
+
+> [!NOTE]
+> **Ubuntu 22.04:** lá o SSH não usa o `ssh.socket` (confira: `systemctl is-active ssh.socket`
+> responde `inactive`). O arquivo é o mesmo; no lugar de
+> `sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`, use
+> `sudo systemctl restart ssh`.
 
 </details>
 
@@ -992,7 +1140,7 @@ tenha endereço nenhum na internet** — só quem tem SSH na VPS chega nele —,
 
 Nesse modo, depois das duas perguntas do terminal, o instalador pergunta em qual porta da VPS o
 painel fica e o nome da chave SSH do seu computador (opcional: Enter usa a padrão, `id_ed25519` ou
-`id_rsa`), e termina mostrando o comando do túnel SSH e o endereço `http://localhost:PORTA/?token=…`. O navegador vai mostrar "Não seguro"
+`id_rsa`), e termina mostrando o comando do túnel SSH e o endereço `http://localhost:PORTA/?token=…`. Se o SSH da VPS atende fora da 22 ([SSH fora da porta 22](#ssh-em-outra-porta)), o comando já sai com `-p` e o número dela. O navegador vai mostrar "Não seguro"
 por ser `http://localhost` — e aqui não tem problema: o tráfego viaja criptografado dentro do túnel
 SSH. Para trocar de modo depois, rode o instalador de novo com `--acesso=https` ou `--acesso=tunel`.
 Com o painel em HTTPS, a Fase 02 fecha também o túnel SSH (não é usado); ao trocar para

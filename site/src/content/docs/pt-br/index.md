@@ -47,8 +47,8 @@ esperado depois de reinstalar a VPS. Veja [o que fazer](getting-started/installa
 
 ## O que você precisa
 
-Uma VPS limpa com Ubuntu 22.04 ou 24.04 LTS (no mínimo 1 vCPU, 2 GB de RAM e 25 GB de disco) e as
-portas 80 e 443 abertas. O Docker, o Node e o resto são instalados pelo instalador.
+Uma VPS limpa com Ubuntu 22.04 ou 24.04 LTS, processador x86_64 (amd64: Intel ou AMD; ARM não é
+suportado), no mínimo 1 vCPU, 2 GB de RAM e 25 GB de disco, e as portas 80 e 443 abertas. O Docker, o Node e o resto são instalados pelo instalador.
 
 A interface do painel está disponível em português e em inglês. Ela começa no primeiro idioma do seu
 navegador que o painel tem (inglês, se nenhum combinar) e você pode trocar no seletor **Idioma** (PT/EN), sempre visível no cabeçalho do painel, ao lado do menu do usuário (na disposição lateral, no rodapé da lateral, acima do menu do usuário, com o nome completo do idioma), nas telas de
