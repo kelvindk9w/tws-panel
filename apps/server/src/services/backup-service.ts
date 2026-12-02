@@ -1293,7 +1293,8 @@ export class BackupService {
     const settled = new Map<string, BackupRecord>();
     for (const r of [...this.history].reverse()) {
       // alvo que não existe mais (projeto apagado) nunca terá outro envio: o que ele deixou no histórico não conta
-      if (r.operation === "backup" && (r.remote === "verified" || r.remote === "failed") && r.target in this.config.targets && !settled.has(r.target)) settled.set(r.target, r);
+      // só o backup COMPLETO: um só do banco enviado com sucesso não esconde a falha de envio do completo
+      if (r.operation === "backup" && backupScopeOf(r) === "full" && (r.remote === "verified" || r.remote === "failed") && r.target in this.config.targets && !settled.has(r.target)) settled.set(r.target, r);
     }
     // o Map guarda os alvos do mais recente para o mais antigo: o primeiro que falhou é a falha mais recente
     // sem destino externo conectado, uma falha antiga não é mais "a última cópia externa falhou": a situação é "só na VPS"
@@ -1687,7 +1688,8 @@ export class BackupService {
       await job.run(r);
       if (r.status === "running") r.status = r.warnings.length > 0 || r.remote === "failed" || r.remote === "skipped" ? "warning" : "success";
     } catch (err) {
-      if (err instanceof NothingToBackup && r.trigger === "schedule") {
+      // Só o completo agendado desliga o automático: um só do banco sem banco para copiar é falha e não mexe na agenda.
+      if (err instanceof NothingToBackup && r.trigger === "schedule" && backupScopeOf(r) === "full") {
         // Agendado e sem nada para copiar: desliga o automático deste projeto,
         // avisa uma vez e registra como aviso (sem alarme de falha).
         r.status = "warning";
@@ -1950,11 +1952,13 @@ export class BackupService {
 
   /**
    * Backup só do banco: o projeto precisa ter pelo menos um banco marcado para o backup (a mesma escolha da aba
-   * Backups). Usa a última detecção guardada; sem nenhuma, detecta agora. Sem banco: 400 `no_databases`.
+   * Backups). Usa a última detecção guardada; sem nenhuma, com erro (o projeto estava parado quando ela rodou) ou
+   * sem banco nenhum, detecta agora. Detecção que falha: 409 `detection_failed` (nunca "sem banco"). Sem banco:
+   * 400 `no_databases`.
    */
   private async requireDatabases(project: Project): Promise<void> {
     let detection: ProjectBackupDetection | undefined = this.config.detections[project.id];
-    if (!detection) {
+    if (!detection || detection.error || detection.databases.length === 0) {
       detection = await this.detect(project).catch((err: unknown) => {
         throw httpError(409, "detection_failed", reasonOf(err));
       });

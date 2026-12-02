@@ -4585,6 +4585,72 @@ describe("backup só do banco de dados", () => {
     await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "detection_failed" });
   });
 
+  it("detecção guardada com erro (projeto estava parado) e o projeto de volta: detecta de novo e o backup só do banco entra", async () => {
+    const containers = docker.containers;
+    docker.containers = [];
+    const parada = await service.detectProject("p1");
+    expect(parada.error).toMatch(/Nenhum container/);
+    expect(parada.databases).toEqual([]);
+    docker.containers = containers;
+    const r = await dbBackup();
+    expect(r).toMatchObject({ status: "success", scope: "database", fileName: "2026-10-14_10-00-banco.7z" });
+  });
+
+  it("detecção guardada com erro e o projeto ainda parado: 409 detection_failed, nunca 400 no_databases", async () => {
+    docker.containers = [];
+    await service.detectProject("p1");
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "detection_failed", message: expect.stringMatching(/Nenhum container/) });
+  });
+
+  it("sem detecção guardada e sem containers: 409 detection_failed (a detecção devolve erro, não lança)", async () => {
+    docker.containers = [];
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "detection_failed", message: expect.stringMatching(/Nenhum container/) });
+    expect((await service.status()).history).toHaveLength(0);
+  });
+
+  it("detecção guardada sem banco (velha) e o banco já no ar: detecta de novo antes de dizer que não há banco", async () => {
+    const containers = docker.containers;
+    docker.containers = containers.filter((c) => c.service !== "db");
+    expect((await service.detectProject("p1")).databases).toEqual([]);
+    docker.containers = containers;
+    expect((await dbBackup()).status).toBe("success");
+  });
+
+  it("só do banco sem nada para copiar, mesmo sem pessoa (agendador): falha e NÃO desliga o backup automático", async () => {
+    const r = await service.runNow(P1, null, "database");
+    await service.updateTarget(P1, { choices: { "db:db": false } }, "admin");
+    await service.idle();
+    expect(await service.record(r.id)).toMatchObject({ status: "failed", scope: "database", error: expect.stringMatching(/Nenhum banco de dados/) });
+    expect((await service.projectView("p1")).target.enabled).toBe(true);
+    expect(notices.some((n) => n.key === `backup-empty:${P1}`)).toBe(false);
+    expect(audits.some((a) => /desligado/i.test(a.detail))).toBe(false);
+  });
+
+  it("controle: o completo agendado sem nada para copiar continua desligando o automático", async () => {
+    await service.updateTarget(P1, { choices: { "db:db": false, "mnt:web:/app/uploads": false } }, "admin");
+    const r = await service.runNow(P1, null);
+    await service.idle();
+    expect((await service.record(r.id)).status).toBe("warning");
+    expect((await service.projectView("p1")).target.enabled).toBe(false);
+  });
+
+  it("roteiro: um só do banco enviado com sucesso não esconde a falha de envio do completo", async () => {
+    await connect();
+    storage.corruptDownload = true;
+    const ruim = await backup();
+    expect(ruim.remote).toBe("failed");
+    storage.corruptDownload = false;
+    now += H;
+    expect((await dbBackup()).remote).toBe("verified");
+    const f = await service.facts();
+    expect(f.lastFailure).toMatch(/hash/);
+    expect(f.lastFailureAt).toBe(ruim.finishedAt ?? ruim.startedAt);
+    // e o completo seguinte, conferido, resolve
+    now += H;
+    expect((await backup()).remote).toBe("verified");
+    expect((await service.facts()).lastFailure).toBeNull();
+  });
+
   it("projeto sem deploy: 409 not_deployed, como o completo", async () => {
     projects = [project({ lastDeployAt: null })];
     await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "not_deployed" });
