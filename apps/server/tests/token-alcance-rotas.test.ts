@@ -126,7 +126,7 @@ describe("registro de backup e consulta de domínio", () => {
   it("GET /api/backups/records/:id: registro de projeto fora do alcance, do painel ou inexistente respondem igual", async () => {
     const record = vi.spyOn(panel.app.backupService, "record").mockImplementation(async (id: string) => {
       if (id === "r-a") return { id, target: `project:${A}` } as never;
-      if (id === "r-b") return { id, target: `project:${B}` } as never;
+      if (id === "r-b") return { id, target: `project:${B}`, progress: { phase: "dump", bytesDone: 123_456_789, bytesTotal: null, totalEstimated: false, bytesPerSecond: 1, etaSeconds: null } } as never;
       if (id === "r-panel") return { id, target: "panel" } as never;
       const err = new Error("Registro de backup não encontrado.") as Error & { statusCode: number; code: string };
       err.statusCode = 404;
@@ -142,6 +142,10 @@ describe("registro de backup e consulta de domínio", () => {
       for (const res of [outside, ofPanel, missing]) expect(res.statusCode).toBe(404);
       expect(outside.body).toBe(missing.body);
       expect(ofPanel.body).toBe(missing.body);
+      // o progresso do backup de outro projeto não sai para o token limitado (nem um número dele)
+      expect(outside.body).not.toContain("progress");
+      expect(outside.body).not.toContain("123456789");
+      expect((await get("r-b", bearer(tokenPanel))).json().progress).toMatchObject({ phase: "dump", bytesDone: 123_456_789 });
       // painel inteiro e humano veem qualquer registro
       expect((await get("r-b", bearer(tokenPanel))).statusCode).toBe(200);
       expect((await get("r-panel", human())).statusCode).toBe(200);

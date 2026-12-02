@@ -16,7 +16,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDecipheriv } from "node:crypto";
 import { ingestCode, writeProjectDotenv } from "@paas/deploy";
-import { BACKUP_ROOT_FOLDER, backupFileStamp, backupRetentionVictims as retentionVictims, orderBackupFiles as orderBackups, type Project } from "@paas/core";
+import { BACKUP_ROOT_FOLDER, backupFileStamp, backupRetentionVictims as retentionVictims, orderBackupFiles as orderBackups, type BackupProgress, type Project } from "@paas/core";
 import { ArchiveError } from "../src/services/backup-archive.js";
 import type { ContainerInspect } from "../src/services/backup-detect.js";
 import type { BackupDocker, ProjectContainer } from "../src/services/backup-docker.js";
@@ -40,6 +40,9 @@ async function readInput(inFile: string | Readable): Promise<string> {
 // Dublês
 // ---------------------------------------------------------------------------
 
+/** Chamado pelos dublês logo depois de informar bytes ao serviço (os testes do progresso olham o registro aí). */
+let onMeasure: (() => void) | null = null;
+
 /** "7-Zip" que guarda os arquivos num JSON (com a senha, para conferir). */
 class FakeArchiver implements Archiver {
   calls: Array<{ op: string; password: string | null }> = [];
@@ -53,8 +56,12 @@ class FakeArchiver implements Archiver {
       for (const name of await readdir(p)) await this.collect(path.join(p, name), `${base}/${name}`, out);
     } else out[base] = (await readFile(p)).toString("base64");
   }
-  async create(archive: string, inputs: string[], opts: { password?: string | null }) {
+  async create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }) {
     this.calls.push({ op: "create", password: opts.password ?? null });
+    for (const p of opts.onProgress ? [0, 50, 100] : []) {
+      opts.onProgress!(p);
+      onMeasure?.();
+    }
     const files: Record<string, string> = {};
     for (const i of inputs) await this.collect(i, path.basename(i), files);
     await writeFile(archive, JSON.stringify({ password: opts.password ?? null, files }));
@@ -92,13 +99,18 @@ class FakeStorage implements BackupStorage {
   async test() {
     if (this.failTest) throw this.failTest;
   }
-  async upload(key: string, file: string) {
+  async upload(key: string, file: string, opts?: { onBytes?: (sent: number) => void }) {
     if (this.failUpload) throw new StorageError("O armazenamento respondeu com erro 500.", "server_error");
-    this.objects.set(key, await readFile(file));
+    const data = await readFile(file);
+    this.objects.set(key, data);
+    opts?.onBytes?.(data.length);
+    onMeasure?.();
   }
-  async download(key: string, file: string) {
+  async download(key: string, file: string, opts?: { onBytes?: (bytes: number) => void }) {
     const obj = this.objects.get(key);
     if (!obj) throw new StorageError("Arquivo não encontrado no armazenamento.", "not_found");
+    opts?.onBytes?.(obj.length);
+    onMeasure?.();
     await writeFile(file, this.corruptDownload ? Buffer.concat([obj, Buffer.from("x")]) : obj);
   }
   async list(prefix: string): Promise<StoredObject[]> {
@@ -179,10 +191,20 @@ class FakeDocker implements BackupDocker {
   async sizes(items: Array<{ id: string }>) {
     return { sizes: Object.fromEntries(items.map((i) => [i.id, 1000])), files: new Set<string>() };
   }
-  async execToFile(container: string, script: string, args: string[], outFile: string) {
+  /** Pedaços (em bytes) que cada dump informa, um por um; vazio = um pedaço do tamanho do arquivo. */
+  dumpChunks: number[] = [];
+  /** Avanço do relógio do serviço a cada pedaço informado. */
+  chunkMs = 0;
+  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: { onBytes?: (bytes: number) => void }) {
     this.calls.push(`execToFile ${container} ${args.join(",")}`);
     if (this.failDump) throw new Error("pg_dump: conexão recusada");
-    await writeFile(outFile, `dump ${container} ${args.join(",")} ${script.includes("globals-only") ? "papeis" : "banco"}${this.dumpTag}`);
+    const content = `dump ${container} ${args.join(",")} ${script.includes("globals-only") ? "papeis" : "banco"}${this.dumpTag}`;
+    await writeFile(outFile, content);
+    for (const n of this.dumpChunks.length > 0 ? this.dumpChunks : [Buffer.byteLength(content)]) {
+      now += this.chunkMs;
+      opts?.onBytes?.(n);
+      onMeasure?.();
+    }
     return { stderr: "" };
   }
   async execCapture(container: string, script: string, args: string[] = []): Promise<string> {
@@ -228,11 +250,13 @@ class FakeDocker implements BackupDocker {
   }
   /** Permissão (octal) da pasta onde o docker cp grava, no instante da cópia. */
   copyOutDirModes: string[] = [];
-  async copyOut(container: string, p: string, outFile: string) {
+  async copyOut(container: string, p: string, outFile: string, opts?: { onBytes?: (bytes: number) => void }) {
     this.calls.push(`copyOut ${container} ${p}`);
     if (this.failCopyOut === container) throw new Error("docker cp: no space left on device");
     this.copyOutDirModes.push(`${container}:${((await stat(path.dirname(outFile))).mode & 0o777).toString(8)}`);
     await writeFile(outFile, `tar ${container} ${p}`);
+    opts?.onBytes?.(Buffer.byteLength(`tar ${container} ${p}`));
+    onMeasure?.();
   }
   async copyIn(container: string, parent: string, tarFile: string) {
     this.calls.push(`copyIn ${container} ${parent}`);
@@ -399,6 +423,7 @@ beforeEach(async () => {
   maintenance = [];
   restarted = 0;
   restartWaiters = [];
+  onMeasure = null;
   free = 50 * 1024 ** 3;
   await writeFile(path.join(dir, "users.json"), '{"users":[]}');
   service = build();
@@ -4900,3 +4925,188 @@ describe("backup só do banco de dados", () => {
 });
 
 type BackupRecordLike = { scope?: string };
+
+// ---------------------------------------------------------------------------
+// Progresso por bytes do backup em andamento (record.progress)
+// ---------------------------------------------------------------------------
+
+describe("progresso por bytes do backup em andamento", () => {
+  type Snap = { at: number; progress: BackupProgress | undefined };
+
+  /** Pede o backup e guarda o `progress` do registro a cada medição informada pelos dublês. */
+  async function watched(id = projectTargetId("p1"), scope: "full" | "database" = "full"): Promise<{ id: string; snaps: Snap[] }> {
+    const snaps: Snap[] = [];
+    const r = await service.runNow(id, "admin", scope);
+    onMeasure = () => snaps.push({ at: now, progress: r.progress ? { ...r.progress } : undefined });
+    await service.idle();
+    onMeasure = null;
+    return { id: r.id, snaps };
+  }
+
+  /** Fases na ordem em que apareceram (sem repetir as seguidas). */
+  function phases(snaps: Snap[]): string[] {
+    const out: string[] = [];
+    for (const s of snaps) if (s.progress && out.at(-1) !== s.progress.phase) out.push(s.progress.phase);
+    return out;
+  }
+
+  it("com armazenamento cifrado: dump → compactação (duas vezes) → envio → conferência, cada fase do zero; no fim o progress some", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    await connect();
+    const { id, snaps } = await watched();
+    expect(phases(snaps)).toEqual(["dump", "compress", "upload", "verify"]);
+    // compactação: 0, 50% e 100% do tamanho das entradas, e de novo do zero para a cópia cifrada
+    const compress = snaps.filter((s) => s.progress?.phase === "compress").map((s) => s.progress!);
+    expect(compress).toHaveLength(6);
+    expect(compress.map((p) => p.bytesDone / p.bytesTotal!)).toEqual([0, 0.5, 1, 0, 0.5, 1].map((f) => expect.closeTo(f, 2)));
+    expect(compress.every((p) => p.totalEstimated === false && p.bytesTotal! > 0)).toBe(true);
+    // envio e conferência: o tamanho do arquivo enviado, exato
+    const rec = await service.record(id);
+    const sent = storage.objects.get(`${BACKUP_ROOT_FOLDER}/loja/${rec.fileName}`)!.length;
+    expect(snaps.find((s) => s.progress?.phase === "upload")!.progress).toMatchObject({ bytesDone: sent, bytesTotal: sent, totalEstimated: false });
+    expect(snaps.find((s) => s.progress?.phase === "verify")!.progress).toMatchObject({ bytesDone: sent, bytesTotal: sent, totalEstimated: false });
+    expect(rec.status).toBe("success");
+    expect("progress" in rec).toBe(false);
+    // o histórico gravado em disco nunca leva o progress
+    await service.flush();
+    expect(await readFile(path.join(dir, "backups-history.json"), "utf8")).not.toContain("progress");
+  });
+
+  it("dump: o total é a estimativa da detecção (marcado como estimado) e cada dump e cópia soma os bytes", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    const { snaps } = await watched();
+    const dump = snaps.filter((s) => s.progress?.phase === "dump").map((s) => s.progress!);
+    expect(dump.length).toBeGreaterThan(2);
+    // dublê: 1000 bytes por montagem (volume do banco coberto pelo dump + uploads do web)
+    expect(dump.every((p) => p.bytesTotal === 2000 && p.totalEstimated)).toBe(true);
+    for (let i = 1; i < dump.length; i++) expect(dump[i]!.bytesDone).toBeGreaterThan(dump[i - 1]!.bytesDone);
+    const tars = docker.calls.filter((c) => c.startsWith("copyOut")).length;
+    expect(tars).toBeGreaterThan(0);
+  });
+
+  it("sem armazenamento: só dump e compactação; backup só do banco também mede", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    expect(phases((await watched()).snaps)).toEqual(["dump", "compress"]);
+    const db = await watched(projectTargetId("p1"), "database");
+    expect(phases(db.snaps)).toEqual(["dump", "compress"]);
+    expect("progress" in (await service.record(db.id))).toBe(false);
+  });
+
+  it("e-mail e painel também medem o dump (cópia do volume / dos arquivos)", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    const email = await watched("email");
+    expect(phases(email.snaps)).toEqual(["dump", "compress"]);
+    expect(email.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: 1000, totalEstimated: true });
+    const panel = await watched("panel");
+    expect(phases(panel.snaps)).toEqual(["compress"]); // a cópia dos arquivos do painel não passa pelos dublês
+    expect((await service.record(panel.id)).status).toBe("success");
+  });
+
+  it("no máximo uma atualização a cada 500 ms (relógio do serviço)", async () => {
+    docker.dumpChunks = Array.from({ length: 10 }, () => 100);
+    docker.chunkMs = 100;
+    const { snaps } = await watched();
+    const dump = snaps.filter((s) => s.progress?.phase === "dump");
+    expect(dump.length).toBeGreaterThanOrEqual(20);
+    let lastChange = -Infinity;
+    let prev = dump[0]!.progress!.bytesDone;
+    let changes = 0;
+    for (const s of dump.slice(1)) {
+      if (s.progress!.bytesDone !== prev) {
+        expect(s.at - lastChange).toBeGreaterThanOrEqual(500);
+        lastChange = s.at;
+        prev = s.progress!.bytesDone;
+        changes++;
+      }
+    }
+    // houve atualização, mas bem menos que uma por pedaço
+    expect(changes).toBeGreaterThan(0);
+    expect(changes).toBeLessThan(dump.length / 3);
+  });
+
+  it("falha no dump: o registro fica com o erro e sem progress", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    docker.failDump = true;
+    const { id } = await watched();
+    const rec = await service.record(id);
+    expect(rec.status).toBe("failed");
+    expect("progress" in rec).toBe(false);
+  });
+
+  it("falha no envio: aviso, e o progress some do mesmo jeito", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    await connect();
+    storage.failUpload = true;
+    const { id, snaps } = await watched();
+    expect(phases(snaps)).toContain("compress");
+    const rec = await service.record(id);
+    expect(rec.remote).toBe("failed");
+    expect(rec.status).toBe("warning");
+    expect("progress" in rec).toBe(false);
+  });
+
+  it("erro na medição não derruba o backup: o backup termina igual, sem progress, com uma linha no log", async () => {
+    service = build({
+      progress: {
+        intervalMs: 0,
+        compute: () => {
+          throw new Error("conta impossível");
+        },
+      },
+    });
+    await connect();
+    const { id, snaps } = await watched();
+    const rec = await service.record(id);
+    expect(rec.status).toBe("success");
+    expect(rec.remote).toBe("verified");
+    expect(existsSync(path.join(dir, "backups", "loja", rec.fileName!))).toBe(true);
+    expect(snaps.every((s) => s.progress === undefined)).toBe(true);
+    expect(logs.filter((l) => l.includes("medição do progresso"))).toHaveLength(1);
+  });
+
+  it("restauração não mede (nem a cópia de segurança dos bancos feita antes dela)", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    const b = await backup();
+    const seen: Array<BackupProgress | undefined> = [];
+    const rr = await service.restore(projectTargetId("p1"), { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+    onMeasure = () => seen.push(rr.progress ?? undefined);
+    await service.idle();
+    expect(seen.every((p) => p === undefined)).toBe(true);
+    expect("progress" in (await service.record(rr.id))).toBe(false);
+  });
+
+  it("registro de antes que ficou 'rodando' com progress no disco: ao subir, vira falha e perde o progress", async () => {
+    await writeFile(
+      path.join(dir, "backups-history.json"),
+      JSON.stringify({
+        entries: [
+          {
+            id: "velho1",
+            target: "panel",
+            targetName: "Painel",
+            operation: "backup",
+            trigger: "schedule",
+            status: "running",
+            queuedAt: "2026-10-14T03:00:00.000Z",
+            startedAt: "2026-10-14T03:00:00.000Z",
+            finishedAt: null,
+            fileName: null,
+            sizeBytes: null,
+            local: false,
+            remote: "none",
+            remoteEncrypted: false,
+            remoteDetail: null,
+            steps: [],
+            warnings: [],
+            error: null,
+            progress: { phase: "dump", bytesDone: 1, bytesTotal: null, totalEstimated: false, bytesPerSecond: null, etaSeconds: null },
+          },
+        ],
+      }),
+    );
+    service = build();
+    const rec = await service.record("velho1");
+    expect(rec.status).toBe("failed");
+    expect("progress" in rec).toBe(false);
+  });
+});
