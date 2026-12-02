@@ -41,10 +41,13 @@ interface Execucao {
   ms: number;
 }
 
-/** Roda o script; com `sinalApos`, manda SIGINT (o Ctrl+C) depois desse tempo. */
+/**
+ * Roda o script; com `sinalApos`, manda SIGINT (o Ctrl+C) depois desse tempo; com `sinalNoPrimeiroAviso`, assim
+ * que a primeira linha de andamento sai (antes de os medidores serem lançados).
+ */
 function rodar(
   args: string[],
-  opts: { sinalApos?: number; env?: NodeJS.ProcessEnv; comando?: string } = {},
+  opts: { sinalApos?: number; sinalNoPrimeiroAviso?: boolean; env?: NodeJS.ProcessEnv; comando?: string } = {},
 ): Promise<Execucao> {
   return new Promise((resolve, reject) => {
     const inicio = Date.now();
@@ -55,7 +58,10 @@ function rodar(
     let stdout = "";
     let stderr = "";
     filho.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
-    filho.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    filho.stderr.on("data", (d: Buffer) => {
+      if (opts.sinalNoPrimeiroAviso && stderr === "") filho.kill("SIGINT");
+      stderr += d.toString();
+    });
     if (opts.sinalApos !== undefined) setTimeout(() => filho.kill("SIGINT"), opts.sinalApos);
     filho.on("error", reject);
     filho.on("close", (code) => resolve({ code, stdout, stderr, ms: Date.now() - inicio }));
@@ -353,7 +359,7 @@ describe("medir-queda.sh: fim da medição", () => {
     const b = bloco(r.stdout, 1);
     expect(totais(b).falhas).toBe(0);
     expect(totais(b).ok).toBeGreaterThan(5);
-    expect(b).toMatch(/Sem resposta no fim da medição: a última requisição esperava havia \d+,\d{3} s \(conta como queda\)/);
+    expect(b).toMatch(/Sem resposta no fim da medição: a última requisição esperava havia \d+,\d{3} s \(conta como queda; limite de travado: 1,000 s\)/);
     const gap = maiorIntervalo(b);
     expect(gap.de).toBeLessThanOrEqual(travaEm + 50);
     expect(gap.de).toBeGreaterThanOrEqual(travaEm - 600);
@@ -393,6 +399,33 @@ describe("medir-queda.sh: fim da medição", () => {
     expect(b).not.toMatch(/fim da medição/);
   });
 
+  it("site lento, mas saudável (1,3 s por resposta), não é acusado de travado", async () => {
+    const { url } = await servidor((_req, res) => {
+      setTimeout(() => res.writeHead(200).end("ok"), 1300);
+    });
+    const r = await rodar(["-d", "4", url]);
+
+    expect(r.code).toBe(0);
+    const b = bloco(r.stdout, 1);
+    expect(totais(b).falhas).toBe(0);
+    expect(totais(b).ok).toBeGreaterThanOrEqual(1);
+    expect(b).not.toMatch(/Sem resposta no fim/);
+    expect(b).toMatch(/Janelas com falha: nenhuma/);
+  });
+
+  it("--limite-travado fixa o limite: o mesmo site lento passa a contar como travado", async () => {
+    const { url } = await servidor((_req, res) => {
+      setTimeout(() => res.writeHead(200).end("ok"), 1300);
+    });
+    // Sem resposta logo no início da 3ª requisição: o fim cai no meio dela, com bem mais de 0,5 s de espera.
+    const r = await rodar(["-d", "3.2", "--limite-travado", "0.5", url]);
+
+    expect(r.code).toBe(1);
+    const b = bloco(r.stdout, 1);
+    expect(totais(b).falhas).toBe(0);
+    expect(b).toMatch(/Sem resposta no fim da medição: .*\(conta como queda; limite de travado: 0,500 s\)/);
+  });
+
   it("com --duracao, uma requisição presa não atrasa o fim nem vira timeout", async () => {
     const preso = await servidor(() => {
       /* nunca responde */
@@ -403,6 +436,16 @@ describe("medir-queda.sh: fim da medição", () => {
     expect(r.code).toBe(1);
     expect(bloco(r.stdout, 1)).toMatch(/Nenhuma requisição concluída/);
     expect(r.stdout).not.toMatch(/timeout:/);
+  });
+
+  it("Ctrl+C enquanto os medidores ainda estão sendo lançados também encerra e mostra o resumo", async () => {
+    const { url } = await servidor((_req, res) => res.writeHead(200).end("ok"));
+    const urls = Array.from({ length: 20 }, (_, i) => `${url}${i}`);
+    const r = await rodar(urls, { sinalNoPrimeiroAviso: true });
+
+    expect(r.ms).toBeLessThan(5000);
+    expect(r.stdout).toMatch(/encerrada pelo Ctrl\+C/);
+    expect(r.stdout).toMatch(/\[20\] /);
   });
 
   it("não mostra usuário e senha embutidos na URL", async () => {
@@ -430,7 +473,7 @@ describe("medir-queda.sh: uso e validação", () => {
   it("--help mostra o uso completo e sai com 0", async () => {
     const r = await rodar(["--help"]);
     expect(r.code).toBe(0);
-    for (const trecho of ["Uso:", "--intervalo", "--duracao", "--timeout", "--seguir", "--inseguro", "--versao-cabecalho", "--versao-texto", "pagina_atualizando", "Código de saída"]) {
+    for (const trecho of ["Uso:", "--intervalo", "--duracao", "--timeout", "--limite-travado", "--seguir", "--inseguro", "--versao-cabecalho", "--versao-texto", "pagina_atualizando", "Código de saída"]) {
       expect(r.stdout).toContain(trecho);
     }
     expect(r.stdout).not.toMatch(/^#/m);
@@ -454,6 +497,9 @@ describe("medir-queda.sh: uso e validação", () => {
     ["cabeçalho de versão vazio", ["--versao-cabecalho=", "http://example.com/"], /--versao-cabecalho vazio/],
     ["expressão de versão vazia", ["--versao-texto", "", "http://example.com/"], /--versao-texto vazio/],
     ["timeout zero", ["-t", "0", "http://example.com/"], /timeout muito curto/],
+    ["limite de travado que não é número", ["--limite-travado", "x", "http://example.com/"], /limite de travado inválido: 'x'/],
+    ["limite de travado curto demais", ["--limite-travado=0.05", "http://example.com/"], /limite de travado muito curto/],
+    ["limite de travado vazio", ["--limite-travado=", "http://example.com/"], /--limite-travado vazio/],
     ["timeout longo demais", ["-t", "601", "http://example.com/"], /timeout muito longo/],
     ["cabeçalho de versão com espaço", ["--versao-cabecalho", "X Versao", "http://example.com/"], /nome de cabeçalho inválido/],
     ["expressão de versão inválida", ["--versao-texto", "([", "http://example.com/"], /expressão regular inválida/],

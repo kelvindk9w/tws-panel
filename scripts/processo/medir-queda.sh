@@ -29,6 +29,11 @@
 #                            sufixo s, m ou h (90, 90s, 5m, 1h). Sem ela, mede
 #                            até o Ctrl+C.
 #   -t, --timeout SEG        tempo máximo de cada requisição (padrão 5).
+#   --limite-travado SEG     a partir de quanto tempo sem resposta a requisição
+#                            em andamento no fim da medição conta como site
+#                            travado (veja "Fim da medição"). Padrão: o maior
+#                            entre 1 s e o dobro da última resposta 2xx daquela
+#                            URL. Nunca passa do --timeout.
 #   -L, --seguir             segue redirecionamentos. Sem ela, um 301/302 conta
 #                            como falha: aponte para uma URL que responda 2xx.
 #   -k, --inseguro           aceita certificado TLS inválido (VPS de testes ainda
@@ -59,9 +64,11 @@
 # resumo vai para a saída padrão. Os horários seguem o fuso da máquina (TZ).
 #
 # Fim da medição: a requisição em andamento no Ctrl+C ou no fim da --duracao
-# não vira sucesso nem falha. Se ela estava sem resposta havia 1 s ou mais (ou
-# o --timeout, se menor), o site travou: o tempo desde a última 2xx entra no
-# maior intervalo e nas janelas, como intervalo aberto, e conta como queda.
+# não vira sucesso nem falha. Se ela estava sem resposta havia mais que o
+# limite de travado (o maior entre 1 s e o dobro da última resposta 2xx da
+# URL, ou o --limite-travado; nunca acima do --timeout), o site travou: o tempo
+# desde a última 2xx entra no maior intervalo e nas janelas, como intervalo
+# aberto, e conta como queda. Um site lento, mas saudável, não é acusado.
 #
 # Código de saída: 0 nenhuma queda · 1 alguma falha, nenhuma requisição
 # concluída ou requisição travada no fim · 2 erro de uso.
@@ -71,7 +78,9 @@ set -euo pipefail
 PREFIXO="[medir-queda]"
 MAX_URLS=20
 MAX_JANELAS=50
-# Requisição sem resposta há pelo menos isto no fim da medição conta como queda (ou o --timeout, se menor).
+# Limite de travado: requisição sem resposta há pelo menos isto no fim da medição conta como queda. Padrão: o
+# maior entre LIMITE_PENDENTE_PADRAO_MS e o dobro da última resposta 2xx da URL (um site lento, mas saudável, não é
+# acusado); nunca acima do --timeout.
 LIMITE_PENDENTE_PADRAO_MS=1000
 
 log()  { printf '%s %s\n' "$PREFIXO" "$*" >&2; }
@@ -176,6 +185,7 @@ INTERVALO_TXT="0.1"
 DURACAO_TXT=""
 DURACAO_DADA=0
 TIMEOUT_TXT="5"
+LIMITE_TXT=""
 SEGUIR=0
 INSEGURO=0
 VERSAO_CABECALHO=""
@@ -193,6 +203,8 @@ while [ "$#" -gt 0 ]; do
     --duracao=*) DURACAO_TXT="${1#*=}"; DURACAO_DADA=1; shift ;;
     -t|--timeout) precisa_valor "$@"; TIMEOUT_TXT="$2"; shift 2 ;;
     --timeout=*) TIMEOUT_TXT="${1#*=}"; shift ;;
+    --limite-travado) precisa_valor "$@"; LIMITE_TXT="$2"; [ -n "$2" ] || uso "--limite-travado vazio"; shift 2 ;;
+    --limite-travado=*) LIMITE_TXT="${1#*=}"; [ -n "$LIMITE_TXT" ] || uso "--limite-travado vazio"; shift ;;
     -L|--seguir) SEGUIR=1; shift ;;
     -k|--inseguro) INSEGURO=1; shift ;;
     --versao-cabecalho) precisa_valor "$@"; VERSAO_CABECALHO="$2"; [ -n "$2" ] || uso "--versao-cabecalho vazio"; shift 2 ;;
@@ -219,8 +231,13 @@ seg_para_ms "$TIMEOUT_TXT" || uso "timeout inválido: '$TIMEOUT_TXT' (segundos, 
 TIMEOUT_MS="$MS"
 [ "$TIMEOUT_MS" -ge 100 ] || uso "timeout muito curto: '$TIMEOUT_TXT' (mínimo 0.1 s)"
 [ "$TIMEOUT_MS" -le 600000 ] || uso "timeout muito longo: '$TIMEOUT_TXT' (máximo 600 s)"
-LIMITE_PENDENTE_MS="$LIMITE_PENDENTE_PADRAO_MS"
-[ "$TIMEOUT_MS" -ge "$LIMITE_PENDENTE_MS" ] || LIMITE_PENDENTE_MS="$TIMEOUT_MS"
+# 0 = limite automático, calculado por URL no resumo.
+LIMITE_FIXO_MS=0
+if [ -n "$LIMITE_TXT" ]; then
+  seg_para_ms "$LIMITE_TXT" || uso "limite de travado inválido: '$LIMITE_TXT' (segundos, ex.: 3)"
+  LIMITE_FIXO_MS="$MS"
+  [ "$LIMITE_FIXO_MS" -ge 100 ] || uso "limite de travado muito curto: '$LIMITE_TXT' (mínimo 0.1 s)"
+fi
 
 DURACAO_MS=0
 if [ "$DURACAO_DADA" = 1 ]; then
@@ -433,6 +450,7 @@ resumir() {
   local total=0 ok=0 falhas=0 ini fim tipo status versao
   local ultimo_ok="$INICIO_MS" maior=-1 maior_ini=0 maior_fim=0 maior_aberto=0
   local em_falha=0 jan_falhas=0 jan_n=0 gap t lista chave pend_ini=0 pend_ms=0 pend_queda=0
+  local ult_ok_dur=0 limite_pend
   local versao_atual="" versao_t=0 versao_inicial=""
   local -A tipos=() jan_tipos=()
   local -a janelas=() mudancas=() ordem=()
@@ -474,6 +492,7 @@ resumir() {
       total=$((total + 1))
       if [ "$tipo" = ok ]; then
         ok=$((ok + 1))
+        ult_ok_dur=$((fim - ini))
         gap=$((fim - ultimo_ok))
         if [ "$gap" -gt "$maior" ]; then maior="$gap"; maior_ini="$ultimo_ok"; maior_fim="$fim"; fi
         if [ "$em_falha" = 1 ]; then fechar_janela "$fim" 0; fi
@@ -502,11 +521,20 @@ resumir() {
     done < "$registros"
   fi
 
-  # Uma requisição sem resposta há LIMITE_PENDENTE_MS ou mais no fim da medição é o site travado: conta
-  # como queda. Abaixo disso, é só a requisição normal que estava em andamento.
+  # Uma requisição sem resposta há pelo menos o limite de travado no fim da medição é o site travado: conta
+  # como queda. Abaixo disso, é só a requisição normal que estava em andamento. O limite acompanha o tempo
+  # normal de resposta da URL (o dobro da última 2xx, no mínimo LIMITE_PENDENTE_PADRAO_MS), ou é o
+  # --limite-travado; nunca passa do --timeout.
+  if [ "$LIMITE_FIXO_MS" -gt 0 ]; then
+    limite_pend="$LIMITE_FIXO_MS"
+  else
+    limite_pend=$((2 * ult_ok_dur))
+    [ "$limite_pend" -ge "$LIMITE_PENDENTE_PADRAO_MS" ] || limite_pend="$LIMITE_PENDENTE_PADRAO_MS"
+  fi
+  [ "$limite_pend" -le "$TIMEOUT_MS" ] || limite_pend="$TIMEOUT_MS"
   if [ "$pend_ini" -gt 0 ]; then
     pend_ms=$((FIM_GERAL_MS - pend_ini))
-    if [ "$pend_ms" -ge "$LIMITE_PENDENTE_MS" ]; then pend_queda=1; fi
+    if [ "$pend_ms" -ge "$limite_pend" ]; then pend_queda=1; fi
   fi
   # Sem 2xx do último sucesso até o fim da medição: o intervalo fica aberto.
   gap=$((FIM_GERAL_MS - ultimo_ok))
@@ -526,8 +554,9 @@ resumir() {
   fi
   printf '  Requisições: %d · sucessos (2xx): %d · falhas: %d\n' "$total" "$ok" "$falhas"
   if [ "$pend_queda" = 1 ]; then
+    duracao "$limite_pend"; t="$DUR"
     duracao "$pend_ms"
-    printf '  Sem resposta no fim da medição: a última requisição esperava havia %s (conta como queda)\n' "$DUR"
+    printf '  Sem resposta no fim da medição: a última requisição esperava havia %s (conta como queda; limite de travado: %s)\n' "$DUR" "$t"
   fi
   if [ "$falhas" = 0 ]; then
     printf '  Falhas por tipo: nenhuma\n'
@@ -575,6 +604,11 @@ INICIO_MS="$AGORA"
 FIM_MS=0
 [ "$DURACAO_MS" -gt 0 ] && FIM_MS=$((INICIO_MS + DURACAO_MS))
 
+# A trava do Ctrl+C vem antes das mensagens e dos medidores: um Ctrl+C logo no começo também mostra o resumo.
+# Os medidores não a herdam (num subshell o trap volta ao padrão, e cada medidor arma o seu).
+INTERROMPIDO=0
+trap 'INTERROMPIDO=1' INT TERM
+
 duracao "$INTERVALO_MS"; intervalo_legivel="$DUR"
 for i in "${!URLS[@]}"; do
   url_visivel "${URLS[$i]}"
@@ -587,19 +621,25 @@ else
   log "medindo até o Ctrl+C, que encerra e mostra o resumo"
 fi
 
-# A trava do Ctrl+C vem antes dos medidores (um Ctrl+C logo no começo também mostra o resumo); eles não a
-# herdam: num subshell o trap volta ao padrão, e cada medidor arma o seu.
-INTERROMPIDO=0
-trap 'INTERROMPIDO=1' INT TERM
 PIDS=()
 for i in "${!URLS[@]}"; do
   medir "$((i + 1))" "${URLS[$i]}" "$PASTA/registros.$((i + 1))" </dev/null &
   PIDS+=("$!")
 done
 
-for pid in "${PIDS[@]}"; do
-  wait "$pid" || true
-  if [ "$INTERROMPIDO" = 1 ]; then break; fi
+# Espera em fatias curtas, conferindo o Ctrl+C a cada uma. Um `wait` direto no medidor não serve: se o Ctrl+C
+# chega antes de o `wait` começar (durante o lançamento), o `wait` não volta, e sem --duracao o medidor
+# nunca termina sozinho.
+algum_vivo() {
+  local p
+  for p in "${PIDS[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+while [ "$INTERROMPIDO" = 0 ] && algum_vivo; do
+  LC_ALL=C sleep 0.2 &
+  wait "$!" || true
 done
 if [ "$INTERROMPIDO" = 1 ]; then
   kill -TERM "${PIDS[@]}" 2>/dev/null || true
@@ -621,7 +661,7 @@ duracao "$TIMEOUT_MS"
 printf 'Uma requisição a cada %s por URL; timeout de %s.\n' "$intervalo_legivel" "$DUR"
 
 # Queda numa URL (resumir põe em QUEDA): alguma falha, nenhuma requisição concluída ou uma requisição sem
-# resposta há LIMITE_PENDENTE_MS ou mais no fim da medição.
+# resposta há pelo menos o limite de travado no fim da medição.
 HOUVE_FALHA=0
 QUEDA=0
 for i in "${!URLS[@]}"; do
