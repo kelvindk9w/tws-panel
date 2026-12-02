@@ -97,7 +97,7 @@ de segurança, e não há linhas de versões antigas mantidas. Rode sempre a ver
   o repositório troca o digest. Quando a imagem fixada do webmail muda, o painel recria o container
   do webmail sozinho depois de uma atualização (dados e configuração ficam no volume).
 - **Alertas de dependências são públicos e acompanhados.** O Dependabot abre pull requests semanais de
-  atualização (versões major em PRs separados), e os alertas abertos aparecem na aba Security do
+  atualização de versão (minor e patch agrupados; versões major são atualizadas à mão, não por esses PRs), e os alertas abertos aparecem na aba Security do
   repositório. Falha em dependência usada só em desenvolvimento não é alcançável por entrada externa; se você
   puder mostrar que uma falha de dependência é explorável por este projeto, relate como descrito acima.
 - **Hardening com rollback automático** nas três fases que mexem no acesso (usuário, SSH e
