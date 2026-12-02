@@ -22,7 +22,7 @@
 # dos dois FROM (e NODE_BUILD_IMAGE em packages/core/src/images.ts) pelo da tag
 # node:22-bookworm-slim, conferido com `docker buildx imagetools inspect`.
 # ---------- Stage 1: build ----------
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS build
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS build
 WORKDIR /app
 
 RUN corepack enable
@@ -50,16 +50,12 @@ COPY scripts scripts
 RUN pnpm build
 
 # ---------- Stage 2: runtime ----------
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS runtime
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
     PORT=9000 \
     PAAS_DATA_DIR=/data \
-    # Corepack com cache compartilhado e legível por qualquer usuário: o pnpm
-    # é preparado EM BUILD, então em runtime NADA precisa ser baixado ou
-    # gravado fora de /data (requisito do rootfs read-only + usuário não-root).
-    COREPACK_HOME=/opt/corepack \
     # O CLI do Docker e o buildx gravam configuração (config.json, instances, defaults, activity) e o BuildKit
     # precisa dela até para baixar o frontend de um "# syntax=docker/dockerfile:1". O rootfs e o HOME (/app) são
     # somente leitura: apontam para o volume de estado, gravável e persistente (criado e entregue ao usuário tws abaixo).
@@ -106,10 +102,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates 7zip \
     && rm -rf /var/lib/apt/lists/*
 
-# pnpm preparado em build (sem download em runtime) + usuário não-root.
-RUN corepack enable \
-    && corepack prepare pnpm@10.34.7 --activate \
-    && chmod -R a+rX /opt/corepack \
+# Imagem de execução SEM gerenciador de pacotes + usuário não-root.
+# O painel sobe direto pelo node (CMD abaixo) e nada em tempo de execução chama
+# npm, npx, corepack, pnpm ou yarn: o healthcheck e os scripts de manutenção
+# (reset-2fa, reativar-acesso-ip, restaurar-painel, install.sh) usam `node`, `sh`
+# ou `7zz`; os comandos de instalação dos projetos dos usuários rodam em
+# containers de build separados, nunca neste. Tirá-los reduz a superfície de
+# ataque e tira do scan as dependências que eles embutem (ex.: cross-spawn e tar
+# vendorizados no npm), que não são geridas pelo nosso pnpm-lock.yaml.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+        /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+        /opt/yarn-v* /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && groupadd --system --gid 10001 tws && useradd --system --uid 10001 --gid tws --home /app tws \
     && mkdir -p /data && chown -R tws:tws /data
 
@@ -129,4 +132,9 @@ USER tws
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||9000)+'/api/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["pnpm", "--filter", "@paas/server", "start"]
+# Mesmo que o script "start" do apps/server (tsx src/index.ts), sem o pnpm: o
+# tsx entra como carregador do node (forma documentada `node --import tsx`), na
+# pasta do servidor (o tsx lê o tsconfig.json da pasta atual). O node é o PID 1
+# e o servidor trata SIGTERM/SIGINT (apps/server/src/index.ts).
+WORKDIR /app/apps/server
+CMD ["node", "--import", "tsx", "src/index.ts"]
