@@ -61,7 +61,7 @@ export interface DeployFinished {
   projectType?: string | null;
   /** O projeto já tinha uma versão publicada antes deste deploy. */
   hadPublished?: boolean;
-  /** O deploy falhou e o painel religou de fato o container anterior (rollback do servidor Next.js). */
+  /** O deploy falhou e a versão anterior segue no ar (troca sem queda desfeita, ou container anterior religado no Next.js e no Dockerfile). */
   previousRestored?: boolean;
   /**
    * O deploy não falhou por si: o painel foi atualizado/reiniciado no meio dele. restored = a versão anterior foi
@@ -74,9 +74,9 @@ export interface DeployFinished {
  * O que acontece com o site depois de um deploy que falhou, dito pelo que o painel de fato faz:
  * a troca sem queda (Next.js, Dockerfile e estático, quando ligada e possível) só tira a versão anterior do
  * ar depois que a nova responde, então uma falha deixa o site com ela (`previousRestored`); o servidor Next.js
- * também religa o container anterior se a nova falha no modo antigo. Nos demais casos (compose, ajuste
- * desligado) o container antigo sai antes de o novo subir, então o site pode estar fora do ar até um deploy
- * bem-sucedido.
+ * e o Dockerfile também guardam o container anterior (parado) no modo antigo e o religam se a nova falha. Nos
+ * demais casos (compose, estático com o ajuste desligado) o container antigo sai antes de o novo subir, então o
+ * site pode estar fora do ar até um deploy bem-sucedido.
  */
 export function failedDeployOutcome(e: Pick<DeployFinished, "projectType" | "hadPublished" | "previousRestored" | "interrupted">): string {
   if (e.interrupted === "restored") return "O deploy foi interrompido pela atualização do painel. A versão anterior foi religada e o site segue com ela; faça o deploy de novo.";
@@ -86,6 +86,8 @@ export function failedDeployOutcome(e: Pick<DeployFinished, "projectType" | "had
   if (e.interrupted === "unknown") return "O deploy foi interrompido pela atualização do painel. Confira o endereço do site e faça o deploy de novo.";
   if (e.hadPublished === false) return "O site ainda não foi publicado: ele só entra no ar depois de um deploy bem-sucedido.";
   if (e.projectType === "node-server" && e.previousRestored === true) return "A versão anterior foi religada e o site segue com ela.";
+  // Dockerfile: com a troca sem queda a anterior pode nem ter saído do ar; sem ela, foi parada e religada
+  if (e.projectType === "dockerfile" && e.previousRestored === true) return "A versão anterior segue no ar (mantida pela troca sem queda ou religada) e o site continua com ela.";
   if (e.previousRestored === true) return "A versão anterior segue no ar: a troca sem queda foi desfeita e o site continua com ela.";
   return "O site pode estar fora do ar até um deploy bem-sucedido: confira o endereço. Se a falha foi antes de o container novo subir, a versão anterior segue no ar.";
 }
