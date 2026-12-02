@@ -222,8 +222,9 @@ TARGET_DIR="${TARGET_ARG:-${PAAS_DIR:-/opt/tws-panel}}"
 # --- 0a. Arquitetura da VPS -------------------------------------------------------
 # A imagem do painel só funciona em x86_64 (amd64): o Dockerfile baixa o docker,
 # o compose e o buildx da versão para essa arquitetura. Numa VPS ARM (aarch64/
-# arm64) esses programas não executam e o painel não funciona. Por isso a conferência vem antes de tudo — antes do sudo, do pré-flight e de
-# qualquer instalação — e o --force não a pula: não há o que forçar.
+# arm64) esses programas não executam e o painel não funciona. Por isso a
+# conferência vem antes de tudo — antes do sudo, do pré-flight e de qualquer
+# instalação — e o --force não a pula: não há o que forçar.
 check_architecture() { # check_architecture — encerra com erro fora do x86_64
   local arch
   arch="$(uname -m 2>/dev/null || true)"
