@@ -57,18 +57,312 @@ export function backupFileStamp(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}`;
 }
 
-const FILE_RE = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})(?:-(\d{1,3}))?\.7z$/;
+// ---------------------------------------------------------------------------
+// Escopo do backup: completo (o padrão) ou só os bancos de dados
+// ---------------------------------------------------------------------------
 
-/** Nome gerado pelo painel (sem barra, sem "..", sempre .7z). */
+/**
+ * O que um backup leva:
+ *  - full: tudo o que o item tem marcado (bancos, volumes, pastas…) — o padrão;
+ *  - database: só os dumps dos bancos de dados do projeto.
+ *
+ * Registro, manifesto ou nome de arquivo sem a informação (os anteriores a
+ * esta opção) valem como `full`.
+ */
+export type BackupScope = "full" | "database";
+export const BACKUP_SCOPES: readonly BackupScope[] = ["full", "database"];
+export const DEFAULT_BACKUP_SCOPE: BackupScope = "full";
+/** Sufixo do nome do arquivo de um backup só do banco, antes da extensão: `AAAA-MM-DD_HH-MM-banco.7z`. */
+export const BACKUP_DATABASE_FILE_SUFFIX = "-banco";
+
+export function isBackupScope(value: unknown): value is BackupScope {
+  return value === "full" || value === "database";
+}
+
+/**
+ * Escopo de um registro (BackupRecord) ou de um manifesto (manifesto.json).
+ * Sem o campo (registro ou manifesto antigo) ou com um valor que esta versão
+ * não conhece: `full`.
+ */
+export function backupScopeOf(source: { scope?: unknown } | null | undefined): BackupScope {
+  const scope = source?.scope;
+  return isBackupScope(scope) ? scope : DEFAULT_BACKUP_SCOPE;
+}
+
+// ---------------------------------------------------------------------------
+// Nome do arquivo
+// ---------------------------------------------------------------------------
+
+/**
+ * `AAAA-MM-DD_HH-MM[-N][-banco].7z`: data e hora locais, o número de colisão
+ * opcional (2, 3…, quando já existe um arquivo com o mesmo minuto) e o sufixo
+ * do backup só do banco. A colisão vem ANTES do `-banco`, para o sufixo do
+ * escopo ficar sempre colado na extensão.
+ */
+const FILE_RE = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})(?:-(\d{1,3}))?(-banco)?\.7z$/;
+/** Maior número de colisão que o nome comporta (três dígitos). */
+export const MAX_BACKUP_FILE_SEQ = 999;
+
+/** O que o nome de um arquivo de backup diz. */
+export interface ParsedBackupFileName {
+  /** Data e hora do nome, no fuso local (o da VPS). */
+  stamp: Date;
+  /** Número de colisão; 1 quando o nome não tem (o primeiro do minuto). */
+  seq: number;
+  scope: BackupScope;
+}
+
+function daysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/**
+ * Lê um nome gerado pelo painel; null para qualquer outra coisa: outra
+ * extensão, caminho, sufixo desconhecido (`-db`, `-BANCO`, `-banco-2`), data
+ * ou hora impossível (mês 13, 31 de abril, 24h, minuto 60).
+ */
+export function parseBackupFileName(name: string): ParsedBackupFileName | null {
+  const m = FILE_RE.exec(name);
+  if (!m) return null;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number) as [number, number, number, number, number];
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59) return null;
+  return {
+    stamp: new Date(year, month - 1, day, hour, minute),
+    seq: m[6] === undefined ? 1 : Number(m[6]),
+    scope: m[7] === undefined ? "full" : "database",
+  };
+}
+
+/** Nome gerado pelo painel (sem barra, sem "..", sempre .7z), de qualquer escopo. */
 export function isValidBackupFileName(name: string): boolean {
-  return FILE_RE.test(name);
+  return parseBackupFileName(name) !== null;
 }
 
 /** Data de um arquivo de backup pelo nome; null se não for um nome do painel. */
 export function parseBackupFileStamp(name: string): Date | null {
-  const m = FILE_RE.exec(name);
-  if (!m) return null;
-  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+  return parseBackupFileName(name)?.stamp ?? null;
+}
+
+/** Escopo de um arquivo pelo nome (`-banco` = só o banco); null se não for um nome do painel. */
+export function backupScopeFromFileName(name: string): BackupScope | null {
+  return parseBackupFileName(name)?.scope ?? null;
+}
+
+/**
+ * Monta o nome do arquivo: `stamp` vem de backupFileStamp; `seq` 1 (padrão)
+ * não leva número, 2 a 999 levam `-N`. Lança RangeError para um carimbo ou
+ * número que não formariam um nome válido.
+ */
+export function backupFileName(stamp: string, scope: BackupScope = DEFAULT_BACKUP_SCOPE, seq = 1): string {
+  if (!Number.isInteger(seq) || seq < 1 || seq > MAX_BACKUP_FILE_SEQ) throw new RangeError(`Número de colisão inválido no nome do backup: ${seq}`);
+  const name = `${stamp}${seq === 1 ? "" : `-${seq}`}${scope === "database" ? BACKUP_DATABASE_FILE_SUFFIX : ""}.7z`;
+  if (!isValidBackupFileName(name)) throw new RangeError(`Carimbo inválido no nome do backup: ${JSON.stringify(stamp)}`);
+  return name;
+}
+
+/**
+ * Ordena do mais antigo ao mais novo. O nome tem a hora LOCAL (que muda com o
+ * fuso da VPS) e o número de colisão (`-2`) ordena ANTES do original como
+ * texto, então o nome sozinho não serve: manda a data UTC que o painel
+ * registrou (`when`); sem ela, a data do nome; no empate, o número de colisão
+ * (sem número = 1); por fim, o próprio nome. Mesma regra do `orderBackups`
+ * do serviço, lendo o número de colisão também nos nomes com `-banco`.
+ */
+export function orderBackupFiles(names: readonly string[], when: (name: string) => number | null): string[] {
+  const time = (n: string): number => when(n) ?? parseBackupFileStamp(n)?.getTime() ?? 0;
+  const seq = (n: string): number => parseBackupFileName(n)?.seq ?? 1;
+  return [...names].sort((a, b) => time(a) - time(b) || seq(a) - seq(b) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+// ---------------------------------------------------------------------------
+// Retenção: as N mais novas de CADA escopo
+// ---------------------------------------------------------------------------
+
+/**
+ * O que a retenção apaga numa lista (`files` do mais antigo ao mais novo):
+ * as cópias além das `keep` mais novas, MENOS a última cópia completa se
+ * nenhuma das que ficam for completa (cópias incompletas seguidas nunca
+ * levam embora a última completa). `protect` (o arquivo recém-criado) nunca
+ * é apagado. Mesma regra do `retentionVictims` do serviço, sem olhar o escopo.
+ */
+export function backupRetentionVictims(files: readonly string[], keep: number, isComplete: (file: string) => boolean, protect?: string): string[] {
+  const victims = files.slice(0, Math.max(0, files.length - keep));
+  const candidates = (list: string[]): string[] => list.filter((f) => f !== protect);
+  if (files.slice(victims.length).some(isComplete)) return candidates(victims);
+  const lastComplete = [...victims].reverse().find(isComplete);
+  return candidates(lastComplete ? victims.filter((f) => f !== lastComplete) : victims);
+}
+
+/**
+ * Retenção contando cada escopo à parte: `keep` backups completos E `keep`
+ * backups só do banco. Um backup só do banco nunca faz apagar um completo
+ * (e vice-versa). O escopo sai do nome do arquivo (`-banco`); nome que não
+ * é de backup do painel não conta e nunca é apagado. Numa lista só de
+ * backups completos o resultado é igual ao de backupRetentionVictims.
+ */
+export function scopedRetentionVictims(files: readonly string[], keep: number, isComplete: (file: string) => boolean, protect?: string): string[] {
+  const victims = new Set<string>();
+  for (const scope of BACKUP_SCOPES) {
+    const group = files.filter((f) => backupScopeFromFileName(f) === scope);
+    for (const f of backupRetentionVictims(group, keep, isComplete, protect)) victims.add(f);
+  }
+  return files.filter((f) => victims.has(f));
+}
+
+/** Limites de cópias de um item (os mesmos de BackupTargetSettings). */
+export interface BackupRetentionLimits {
+  localKeep: number;
+  remoteKeep: number;
+}
+
+export interface BackupRetentionInput extends BackupRetentionLimits {
+  /** Cópias na VPS, do mais antigo ao mais novo (ver orderBackupFiles). */
+  local: readonly string[];
+  /** Cópias no armazenamento externo, do mais antigo ao mais novo. */
+  remote: readonly string[];
+  /** A cópia está completa (sem a marca de incompleta). Sem informação = completa. */
+  isComplete: (where: BackupCopyWhere, file: string) => boolean;
+  /** Arquivo recém-criado: nunca é apagado. */
+  protect?: string;
+}
+
+/** O que apagar na VPS e fora, cada escopo contado à parte. */
+export function planBackupRetention(input: BackupRetentionInput): Record<BackupCopyWhere, string[]> {
+  return {
+    local: scopedRetentionVictims(input.local, input.localKeep, (f) => input.isComplete("local", f), input.protect),
+    remote: scopedRetentionVictims(input.remote, input.remoteKeep, (f) => input.isComplete("remote", f), input.protect),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Progresso por bytes (barra com taxa e previsão de término)
+// ---------------------------------------------------------------------------
+
+/** Fases com bytes para medir: dump dos bancos, compactação, envio e conferência da cópia externa. */
+export type BackupProgressPhase = "dump" | "compress" | "upload" | "verify";
+export const BACKUP_PROGRESS_PHASES: readonly BackupProgressPhase[] = ["dump", "compress", "upload", "verify"];
+
+/** Progresso da fase atual de um backup (o que a tela mostra). */
+export interface BackupProgress {
+  phase: BackupProgressPhase;
+  /** Bytes feitos na fase. */
+  bytesDone: number;
+  /** Total da fase; null = desconhecido. */
+  bytesTotal: number | null;
+  /** O total é uma estimativa (ex.: tamanho do banco antes do dump) e pode ser ultrapassado. */
+  totalEstimated: boolean;
+  /** Taxa em bytes por segundo (média móvel exponencial); null = ainda sem amostra. */
+  bytesPerSecond: number | null;
+  /** Segundos que faltam; null = sem previsão (pouca amostra, total desconhecido, taxa zero). */
+  etaSeconds: number | null;
+}
+
+/** Só há previsão depois deste tempo de amostra na fase. */
+export const BACKUP_PROGRESS_MIN_SAMPLE_MS = 5_000;
+/** Meia-vida da média móvel: uma amostra de 10 s atrás pesa metade de uma de agora. */
+export const BACKUP_PROGRESS_HALF_LIFE_MS = 10_000;
+
+/** Uma leitura do medidor de bytes. */
+export interface BackupProgressSample {
+  phase: BackupProgressPhase;
+  bytesDone: number;
+  /** null, 0, negativo ou não numérico = desconhecido. */
+  bytesTotal: number | null;
+  totalEstimated: boolean;
+  /** Relógio em milissegundos (Date.now() ou o relógio do teste). */
+  atMs: number;
+}
+
+/** Estado da taxa entre uma leitura e outra (o serviço guarda e devolve a cada leitura). */
+export interface BackupProgressMeter {
+  phase: BackupProgressPhase;
+  phaseStartedAtMs: number;
+  lastAtMs: number;
+  lastBytes: number;
+  bytesPerSecond: number | null;
+}
+
+export interface BackupProgressOptions {
+  minSampleMs?: number;
+  halfLifeMs?: number;
+}
+
+function cleanBytes(n: number | null | undefined): number {
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function cleanTotal(n: number | null | undefined): number | null {
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Próxima leitura: atualiza a taxa (média móvel exponencial com peso pelo
+ * tempo entre as leituras) e calcula a previsão. Fase nova (ou primeira
+ * leitura) zera a taxa. Relógio parado ou voltando não mexe no medidor (os
+ * bytes entram na leitura seguinte); bytes voltando (a fase recomeçou) não
+ * mexem na taxa, e a contagem segue do valor novo.
+ * A previsão só sai com pelo mínimo de amostra na fase, taxa positiva e
+ * total conhecido; nunca é negativa nem infinita. Total estimado já
+ * ultrapassado: sem previsão (a estimativa errou).
+ */
+export function nextBackupProgress(
+  meter: BackupProgressMeter | null,
+  sample: BackupProgressSample,
+  options: BackupProgressOptions = {},
+): { meter: BackupProgressMeter; progress: BackupProgress } {
+  const minSampleMs = options.minSampleMs ?? BACKUP_PROGRESS_MIN_SAMPLE_MS;
+  const halfLifeMs = options.halfLifeMs ?? BACKUP_PROGRESS_HALF_LIFE_MS;
+  const at = Number.isFinite(sample.atMs) ? sample.atMs : (meter?.lastAtMs ?? 0);
+  const bytesDone = cleanBytes(sample.bytesDone);
+  const bytesTotal = cleanTotal(sample.bytesTotal);
+
+  let next: BackupProgressMeter;
+  if (!meter || meter.phase !== sample.phase) {
+    next = { phase: sample.phase, phaseStartedAtMs: at, lastAtMs: at, lastBytes: bytesDone, bytesPerSecond: null };
+  } else {
+    const dt = at - meter.lastAtMs;
+    const delta = bytesDone - meter.lastBytes;
+    if (dt <= 0) {
+      next = meter;
+    } else if (delta < 0) {
+      next = { ...meter, lastAtMs: at, lastBytes: bytesDone };
+    } else {
+      const instant = (delta * 1000) / dt;
+      const alpha = 1 - Math.exp((-dt * Math.LN2) / halfLifeMs);
+      const rate = meter.bytesPerSecond === null ? instant : meter.bytesPerSecond + alpha * (instant - meter.bytesPerSecond);
+      next = { ...meter, lastAtMs: at, lastBytes: bytesDone, bytesPerSecond: Number.isFinite(rate) ? rate : meter.bytesPerSecond };
+    }
+  }
+
+  let etaSeconds: number | null = null;
+  const rate = next.bytesPerSecond;
+  if (bytesTotal !== null && rate !== null && rate > 0 && at - next.phaseStartedAtMs >= minSampleMs) {
+    const remaining = bytesTotal - bytesDone;
+    if (remaining <= 0) etaSeconds = sample.totalEstimated && remaining < 0 ? null : 0;
+    else {
+      const eta = Math.ceil(remaining / rate);
+      etaSeconds = Number.isFinite(eta) && eta >= 0 ? eta : null;
+    }
+  }
+
+  return {
+    meter: next,
+    progress: {
+      phase: sample.phase,
+      bytesDone,
+      bytesTotal,
+      totalEstimated: bytesTotal !== null && sample.totalEstimated,
+      bytesPerSecond: rate,
+      etaSeconds,
+    },
+  };
+}
+
+/** Fração feita (0 a 1) para a barra; null com total desconhecido. Total estimado ultrapassado fica em 1. */
+export function backupProgressFraction(progress: Pick<BackupProgress, "bytesDone" | "bytesTotal">): number | null {
+  const total = cleanTotal(progress.bytesTotal);
+  if (total === null) return null;
+  return Math.min(1, cleanBytes(progress.bytesDone) / total);
 }
 
 /** Quantas horas para trás os backups guardados alcançam. */
@@ -330,6 +624,10 @@ export interface BackupRecord {
   verify?: { items: BackupVerifyItem[]; summary: BackupVerifySummary };
   /** Backup: resultado do teste de restauração deste arquivo (null/ausente = não testado). */
   restoreCheck?: BackupRestoreCheckMark | null;
+  /** Backup: o que ele leva. Ausente (registros anteriores a esta opção) = completo; leia com backupScopeOf. */
+  scope?: BackupScope;
+  /** Backup em andamento: progresso por bytes da fase atual (ausente/null = sem medição). */
+  progress?: BackupProgress | null;
 }
 
 export interface BackupTargetSettings {
