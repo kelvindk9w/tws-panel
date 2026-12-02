@@ -120,7 +120,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 | Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | despachada |
 | `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
 | Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | integrada na `dev` em 2026-12-02 (aprovada em `79fe8e6f`; merge `478637e9`); fora da `sandbox` e da `main` |
-| A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | despachada |
+| A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | integrada na `dev` em 2026-12-02 (aprovada em `bd09c09f`; merge `2b875d0b`); fora da `sandbox` e da `main` |
 
 ### Fila depois (ainda não despachada)
 
@@ -162,6 +162,9 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   registrar o tratamento de SIGTERM antes do `listen` (`apps/server/src/index.ts:55`) ou usar
   `init: true` no compose; o `NODE_BUILD_IMAGE` está com o digest antigo.
 - **Nota do CHANGELOG da v0.2.0:** a imagem não traz mais npm, npx, corepack, pnpm nem yarn.
+
+- **Pendência do A2:** trocar a leitura do número de colisão em `backup-service.ts` (~648), que não
+  reconhece `-2-banco`, e atualizar `comoFuncionaSistema/backups/index.json` (~128).
 
 ### Lacunas de segurança triadas
 
