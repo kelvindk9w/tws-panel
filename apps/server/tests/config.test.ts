@@ -39,6 +39,7 @@ const KEYS = [
   "PAAS_HOST_CGROUP",
   "PAAS_DEPLOY_HISTORY_PER_PROJECT",
   "PAAS_DEPLOY_HISTORY_MAX",
+  "PAAS_MAIL_MEMORY_LIMIT",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -134,6 +135,21 @@ describe("loadConfig", () => {
     expect(loadConfig().allowedOrigins).toEqual([]);
     setEnv("ALLOWED_ORIGINS", " https://painel.exemplo.com , http://localhost:5173 ");
     expect(loadConfig().allowedOrigins).toEqual(["https://painel.exemplo.com", "http://localhost:5173"]);
+  });
+
+  it("PAAS_MAIL_MEMORY_LIMIT: ausente = teto de 1 GiB no Stalwart; valor válido vale; inválido não impede a subida", () => {
+    unsetEnv("PAAS_MAIL_MEMORY_LIMIT");
+    expect(loadConfig().mailMemory).toEqual({ limitMb: 1024 });
+    setEnv("PAAS_MAIL_MEMORY_LIMIT", "1.5g");
+    expect(loadConfig().mailMemory).toEqual({ limitMb: 1536 });
+    setEnv("PAAS_MAIL_MEMORY_LIMIT", "off");
+    expect(loadConfig().mailMemory).toEqual({ limitMb: null });
+    setEnv("PAAS_MAIL_MEMORY_LIMIT", "muito");
+    const bad = loadConfig().mailMemory!;
+    expect(bad.limitMb).toBe(1024);
+    expect(bad.warning).toMatch(/PAAS_MAIL_MEMORY_LIMIT="muito" não é um tamanho válido/);
+    setEnv("PAAS_MAIL_MEMORY_LIMIT", "64m");
+    expect(loadConfig().mailMemory).toMatchObject({ limitMb: 256, warning: expect.stringMatching(/usando 256m/) });
   });
 
   it("com PAAS_PROJECTS_DIR, o diretório dos projetos é o valor da variável", () => {

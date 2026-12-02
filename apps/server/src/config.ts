@@ -14,6 +14,7 @@ import {
   type TerminalRootMode,
   HOST_HELPER_IMAGE,
 } from "@paas/core";
+import { parseMailMemoryLimit, type MailMemoryLimit } from "@paas/mailer";
 
 import {
   DEPLOY_HISTORY_PER_PROJECT_DEFAULT,
@@ -94,6 +95,12 @@ export interface ServerConfig {
    * 0 desliga a captura). Ausente = 9100.
    */
   mailHookPort?: number;
+  /**
+   * Teto de memória do container do Stalwart (PAAS_MAIL_MEMORY_LIMIT; ex.: 1g, 768m; vazio = 1 GiB; "0"/"off" = sem
+   * teto). Valor inválido não impede a subida: vira o padrão (ou o limite mais próximo) com `warning` no log.
+   * Ausente = padrão. Ver packages/mailer/src/memory-limit.ts.
+   */
+  mailMemory?: MailMemoryLimit;
   /**
    * Porta do `ask` do Caddy (emissão sob demanda dos domínios dinâmicos): servidor à parte,
    * só na rede interna do Docker (PAAS_ASK_PORT; 0 desliga). Padrão 9101.
@@ -386,6 +393,7 @@ export function loadConfig(): ServerConfig {
     },
     mailHostname: process.env.PAAS_MAIL_HOSTNAME?.trim() || null,
     mailHookPort: envInt("PAAS_MAIL_HOOK_PORT", 9100),
+    mailMemory: parseMailMemoryLimit(process.env.PAAS_MAIL_MEMORY_LIMIT),
     askPort: envInt("PAAS_ASK_PORT", 9101),
     mcpSetupLevel: mcpSetupLevelFromEnv(),
     publicIp: process.env.PAAS_PUBLIC_IP?.trim() || null,

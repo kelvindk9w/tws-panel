@@ -15,6 +15,16 @@ export {
   SEND_HOOK_TIMEOUT,
 } from "./server.js";
 export {
+  parseMailMemoryLimit,
+  memoryLimitArgs,
+  memoryLimitPlan,
+  MAIL_MEMORY_LIMIT_DEFAULT_MB,
+  MAIL_MEMORY_LIMIT_MIN_MB,
+  MAIL_MEMORY_LIMIT_MAX_MB,
+  type MailMemoryLimit,
+  type MemoryLimitOutcome,
+} from "./memory-limit.js";
+export {
   adminAccessCondition,
   sameAdminAccess,
   ADMIN_DENIED_STATUS,

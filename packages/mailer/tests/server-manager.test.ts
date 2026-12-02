@@ -697,3 +697,80 @@ describe("StalwartManager.waitReady — 403 também é servidor de pé", () => {
     }
   });
 });
+
+/**
+ * Teto de memória (CVE-2025-61600 e parecidas: "memória sem limite"). Container novo nasce com ele; o que já existe
+ * ganha por `docker update`, sem reiniciar e sem recriar (os dados ficam onde estão).
+ */
+describe("StalwartManager — teto de memória", () => {
+  const GiB = 1024 * 1024 * 1024;
+  const limited = (opts: { memoryLimitMb?: number | null }) =>
+    new StalwartManager({ configDir: path.join(dir, "stalwart"), hostname: "mail.exemplo.com", adminSecret: "s3gredo", ports, ...opts });
+
+  it("container novo nasce com 1 GiB de memória e de swap por padrão, antes da imagem", async () => {
+    responder = daemon(null);
+    await manager().start();
+    const create = calls.find((a) => a[0] === "create")!;
+    expect(create.join(" ")).toContain("--memory 1024m --memory-swap 1024m");
+    expect(create.indexOf("--memory")).toBeLessThan(create.length - 1);
+    expect(create.at(-1)).toMatch(/^stalwartlabs\//);
+  });
+
+  it("teto configurado entra no create; sem teto (null), nenhum --memory", async () => {
+    responder = daemon(null);
+    await limited({ memoryLimitMb: 768 }).start();
+    expect(calls.find((a) => a[0] === "create")!.join(" ")).toContain("--memory 768m --memory-swap 768m");
+
+    calls.length = 0;
+    await limited({ memoryLimitMb: null }).start();
+    expect(calls.find((a) => a[0] === "create")!).not.toContain("--memory");
+  });
+
+  it("container existente sem teto (instalação antiga): docker update com o teto, sem reiniciar nem recriar", async () => {
+    responder = (a) => (a[0] === "inspect" ? ok("0|0\n") : ok());
+    expect(await manager().ensureMemoryLimit()).toBe("applied");
+    expect(calls).toEqual([
+      ["inspect", "-f", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", "paas-stalwart"],
+      ["update", "--memory", "1024m", "--memory-swap", "1024m", "paas-stalwart"],
+    ]);
+    expect(calls.map((c) => c[0])).not.toContain("restart");
+    expect(calls.map((c) => c[0])).not.toContain("rm");
+  });
+
+  it("já com o teto pedido: só lê (idempotente)", async () => {
+    responder = (a) => (a[0] === "inspect" ? ok(`${GiB}|${GiB}`) : ok());
+    expect(await manager().ensureMemoryLimit()).toBe("unchanged");
+    expect(ordem()).toEqual(["inspect"]);
+  });
+
+  it("teto trocado no .env: aplica o novo", async () => {
+    responder = (a) => (a[0] === "inspect" ? ok(`${GiB}|${GiB}`) : ok());
+    expect(await limited({ memoryLimitMb: 2048 }).ensureMemoryLimit()).toBe("applied");
+    expect(calls[1]).toEqual(["update", "--memory", "2048m", "--memory-swap", "2048m", "paas-stalwart"]);
+  });
+
+  it("pedido sem teto: container sem limite fica como está; com limite, não tenta tirar (kept)", async () => {
+    responder = (a) => (a[0] === "inspect" ? ok("0|0") : ok());
+    expect(await limited({ memoryLimitMb: null }).ensureMemoryLimit()).toBe("unchanged");
+    responder = (a) => (a[0] === "inspect" ? ok(`${GiB}|${GiB}`) : ok());
+    expect(await limited({ memoryLimitMb: null }).ensureMemoryLimit()).toBe("kept");
+    expect(ordem()).toEqual(["inspect", "inspect"]);
+  });
+
+  it("container que não existe: missing, sem update", async () => {
+    responder = () => fail("Error: No such object: paas-stalwart");
+    expect(await manager().ensureMemoryLimit()).toBe("missing");
+    expect(ordem()).toEqual(["inspect"]);
+  });
+
+  it("falha de leitura, resposta estranha e falha do update viram erro claro", async () => {
+    responder = () => fail("Cannot connect to the Docker daemon");
+    await expect(manager().ensureMemoryLimit()).rejects.toThrow(/falha ao ler o limite de memória de paas-stalwart: Cannot connect/);
+
+    responder = () => ok("<no value>");
+    await expect(manager().ensureMemoryLimit()).rejects.toThrow(/resposta inesperada ao ler o limite de memória/);
+
+    responder = (a) => (a[0] === "inspect" ? ok("0|0") : fail("Minimum memory limit allowed is 6MB\n"));
+    await expect(manager().ensureMemoryLimit()).rejects.toThrow(/falha ao aplicar o limite de memória em paas-stalwart: Minimum memory limit allowed is 6MB$/);
+  });
+});
