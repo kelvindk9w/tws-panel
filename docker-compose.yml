@@ -48,6 +48,9 @@ services:
       # Porta INTERNA do ouvido do aviso de envio do Stalwart (registro de envios por SMTP).
       # Nunca é publicada no host. 0 desliga o registro. Detalhes: comoFuncionaSistema/email/saidas.json.
       PAAS_MAIL_HOOK_PORT: ${PAAS_MAIL_HOOK_PORT:-9100}
+      # Teto de memória do container do servidor de e-mail (Stalwart), ex.: 768m, 1g, 1.5g. Vazio = 1g; 0 ou off = sem teto.
+      # Vale para o container novo e, no que já existe, sem reiniciar. Detalhes: comoFuncionaSistema/email/iniciar-servidor.json.
+      PAAS_MAIL_MEMORY_LIMIT: ${PAAS_MAIL_MEMORY_LIMIT:-}
       SETUP_TOKEN: ${SETUP_TOKEN:-}
       SETUP_TOKEN_FILE: /data/setup-token
       PAAS_TARGET: ${PAAS_TARGET:-host}

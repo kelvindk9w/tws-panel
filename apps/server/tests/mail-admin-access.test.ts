@@ -35,6 +35,9 @@ vi.mock("@paas/mailer", async (importOriginal) => {
       starts.push(this.opts);
     }
     async waitReady() {}
+    async ensureMemoryLimit() {
+      return "unchanged";
+    }
     async resolveAdminAccess(panel: string) {
       resolves.push(panel);
       if (decision instanceof Error) throw decision;

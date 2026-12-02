@@ -98,6 +98,22 @@ Por padrão o Laravel escreve os erros em `storage/logs/laravel.log`, dentro do 
 projeto não os vê. Defina `LOG_CHANNEL=stderr` nas Variáveis e as exceções passam a aparecer na aba Logs. É
 só uma sugestão, não um erro.
 
+## O servidor de e-mail reiniciou sozinho
+
+O container do servidor de e-mail (`paas-stalwart`) tem um teto de memória de 1 GiB. Se ele passar disso (um ataque
+que tenta esgotar a memória pelo IMAP, por exemplo), o sistema encerra só esse container e o Docker o sobe de novo em
+seguida. As mensagens e as caixas ficam guardadas; quem estava conectado só precisa reconectar. Sem o teto, o mesmo
+ataque poderia deixar a VPS inteira sem memória, com o painel e os projetos juntos.
+
+Para conferir se foi isso, rode na VPS:
+
+```bash
+docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.HostConfig.Memory}}' paas-stalwart
+```
+
+`true` no primeiro valor quer dizer que o último encerramento foi por falta de memória. Se isso acontecer com uso
+normal, e não num ataque, abra uma issue com o número de caixas e o volume de mensagens.
+
 ## Logs do servidor
 
 Se o problema parecer do servidor de e-mail ou do proxy, veja [Logs do servidor](server-logs.md).

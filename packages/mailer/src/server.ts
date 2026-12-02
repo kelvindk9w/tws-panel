@@ -44,6 +44,13 @@ import {
   type StalwartAdminAccess,
 } from "./admin-access.js";
 import { run } from "./exec.js";
+import {
+  MAIL_MEMORY_LIMIT_DEFAULT_MB,
+  memoryLimitArgs,
+  memoryLimitPlan,
+  parseMemoryInspect,
+  type MemoryLimitOutcome,
+} from "./memory-limit.js";
 import { certificateId, type MailCertificate } from "./tls-certificates.js";
 
 export const STALWART_IMAGE = STALWART_IMAGE_REF;
@@ -116,6 +123,11 @@ export interface StalwartManagerOptions {
    * admin-access.ts e resolveAdminAccess().
    */
   adminAccess?: StalwartAdminAccess | null;
+  /**
+   * Teto de memória do container, em MiB (ver memory-limit.ts). Ausente = padrão (1024); null = sem teto. Vale no
+   * `docker create` e, no container que já existe, por `ensureMemoryLimit()` (sem reiniciar).
+   */
+  memoryLimitMb?: number | null;
 }
 
 /**
@@ -323,6 +335,8 @@ export class StalwartManager {
       `${PAAS_LABEL_MANAGED}=true`,
       "--label",
       "paas.role=stalwart",
+      // teto de memória: um ataque de "memória sem limite" derruba só o Stalwart (o Docker o reinicia), não a VPS
+      ...memoryLimitArgs(this.memoryLimitMb()),
       // limite do log (json-file com rotação): vale ao criar; o Stalwart que já existe só ganha quando for recriado
       ...dockerLogArgs(),
       this.image,
@@ -342,6 +356,45 @@ export class StalwartManager {
     if (start.code !== 0) {
       throw new Error(`falha ao iniciar ${this.containerName}: ${start.stderr}`);
     }
+  }
+
+  private memoryLimitMb(): number | null {
+    return this.opts.memoryLimitMb === undefined ? MAIL_MEMORY_LIMIT_DEFAULT_MB : this.opts.memoryLimitMb;
+  }
+
+  /**
+   * Garante o teto de memória no container que já existe (instalação anterior ao teto, ou valor trocado no .env).
+   * `docker update` vale na hora, com o container rodando ou parado, sem reiniciar e sem mexer nos dados.
+   * Idempotente: só chama o update quando o teto atual é outro. Falha de leitura ou do update vira erro. Depois do
+   * update relê: memória ainda 0 = kernel sem controle de memória ("unsupported"; quem chama não insiste).
+   */
+  async ensureMemoryLimit(): Promise<MemoryLimitOutcome> {
+    const inspect = await run("docker", [
+      "inspect",
+      "-f",
+      "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}",
+      this.containerName,
+    ]);
+    if (inspect.code !== 0) {
+      if (/no such (object|container)/i.test(inspect.stderr)) return "missing";
+      throw new Error(`falha ao ler o limite de memória de ${this.containerName}: ${inspect.stderr.trim()}`);
+    }
+    const limitMb = this.memoryLimitMb();
+    const plan = memoryLimitPlan(inspect.stdout, limitMb);
+    if (plan === null) {
+      throw new Error(`resposta inesperada ao ler o limite de memória de ${this.containerName}: ${inspect.stdout.trim()}`);
+    }
+    // "update" só sai com teto pedido (sem teto é "unchanged" ou "kept")
+    if (plan !== "update") return plan;
+    const update = await run("docker", ["update", ...memoryLimitArgs(limitMb), this.containerName]);
+    if (update.code !== 0) {
+      throw new Error(`falha ao aplicar o limite de memória em ${this.containerName}: ${update.stderr.trim()}`);
+    }
+    // kernel sem controle de memória: o Docker aceita o update, avisa e grava memória 0 (moby,
+    // verifyPlatformContainerResources). Relê para não dizer "aplicado" sem teto nenhum.
+    const after = await run("docker", ["inspect", "-f", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", this.containerName]);
+    const reread = after.code === 0 ? parseMemoryInspect(after.stdout) : null;
+    return reread?.memory === 0 ? "unsupported" : "applied";
   }
 
   private allAliases(): string[] {

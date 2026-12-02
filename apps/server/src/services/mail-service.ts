@@ -55,6 +55,7 @@ import {
   mtaStsHostFor,
   mtaStsServedPolicy,
   maskEnv,
+  MAIL_MEMORY_LIMIT_DEFAULT_MB,
   publicResolver,
   systemResolver,
   readCaddyCertificate,
@@ -309,6 +310,11 @@ export class MailService {
   private loadedPromise: Promise<void> | null = null;
   private syncing: Promise<{ result: TlsSyncResult; certificates: MailCertificate[] }> | null = null;
   private networkReady: Promise<void> | null = null;
+  /** Avisos do teto de memória já dados (um por processo). */
+  private memoryWarned = false;
+  private memoryKeptWarned = false;
+  /** Kernel sem controle de memória: não adianta reaplicar o teto neste processo. */
+  private memoryUnsupported = false;
 
   constructor(
     private readonly config: ServerConfig,
@@ -655,8 +661,48 @@ export class MailService {
       reportDomain: this.reportDomain(),
       sendHook: this.sendHook(),
       adminAccess: this.adminAccess(),
+      ...(this.config.mailMemory ? { memoryLimitMb: this.config.mailMemory.limitMb } : {}),
       ...(this.inContainer ? { apiBaseUrl: this.apiBaseUrl() } : {}),
     });
+  }
+
+  /**
+   * Teto de memória no container que já existe (instalação anterior a ele, ou valor trocado no .env): `docker update`
+   * vale na hora, sem reiniciar o Stalwart. Idempotente (só age quando o teto é outro). Nunca derruba quem chamou:
+   * falha vai para o log e é tentada de novo na próxima sincronização. O aviso de valor inválido no .env sai uma vez.
+   * Kernel sem controle de memória (o Docker aceita o update e descarta o limite): avisa uma vez e não tenta mais
+   * neste processo — senão cada sincronização refaria o update e diria "aplicado" sem teto nenhum.
+   */
+  private async applyMemoryLimit(manager: StalwartManager): Promise<void> {
+    const warning = this.config.mailMemory?.warning;
+    if (warning && !this.memoryWarned) {
+      this.memoryWarned = true;
+      this.log(warning);
+    }
+    if (this.memoryUnsupported) return;
+    try {
+      const outcome = await manager.ensureMemoryLimit();
+      if (outcome === "unsupported") {
+        this.memoryUnsupported = true;
+        this.log(
+          "o kernel desta VPS não aplica limite de memória a containers (cgroup de memória ausente): o servidor de e-mail segue SEM teto de memória; o painel não tenta de novo até reiniciar",
+        );
+        return;
+      }
+      const limitMb = this.config.mailMemory ? this.config.mailMemory.limitMb : MAIL_MEMORY_LIMIT_DEFAULT_MB;
+      if (outcome === "applied") {
+        this.log(`limite de memória do servidor de e-mail aplicado: ${limitMb} MiB (sem reiniciar)`);
+      } else if (outcome === "kept" && !this.memoryKeptWarned) {
+        this.memoryKeptWarned = true;
+        this.log(
+          "PAAS_MAIL_MEMORY_LIMIT pede servidor de e-mail sem limite de memória, mas o container já tem um: o Docker não o tira de um container existente; ele continua até o container ser recriado",
+        );
+      }
+    } catch (err) {
+      this.log("não deu para aplicar o limite de memória do servidor de e-mail", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private client(): StalwartClient {
@@ -702,6 +748,8 @@ export class MailService {
     // seguinte (syncTls) decide o reinício.
     const wasRunning = (await manager.status()).running;
     await manager.start();
+    // container que já existia (criado antes do teto): ganha o teto aqui; o criado agora já nasce com ele
+    await this.applyMemoryLimit(manager);
     if (this.inContainer) await manager.connectContainer(PANEL_CONTAINER);
     await manager.waitReady();
     if (!wasRunning) {
@@ -845,6 +893,8 @@ export class MailService {
     await this.ensureNetworkAccess();
     const certificates = await this.currentCertificates();
     if (!(await this.manager().status()).running) return { result: "none", certificates };
+    // instalação existente ganha o teto de memória na primeira sincronização depois da atualização (1 min após o boot)
+    await this.applyMemoryLimit(this.manager());
     await this.ensureDmarcAliases();
     await this.refreshAdminAccess();
 
