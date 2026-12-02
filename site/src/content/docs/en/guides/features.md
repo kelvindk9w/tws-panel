@@ -89,7 +89,10 @@ the detail on each part. The examples use placeholder values (`example.com`, `20
   version, checking health, switching traffic, shutting the previous one down. The **Zero-downtime switch** setting
   lives under General, per project: on for Next.js and static sites, off for Dockerfile (the panel cannot know what
   the process does: bots, queues and SQLite do not accept two copies). Off, the old behavior applies, with the
-  "Atualizando" notice. It switches itself off, without failing the deploy, when the current version publishes a
+  "Atualizando" notice; for Next.js and Dockerfile the previous version is not killed: it is stopped gracefully
+  (`docker stop`, which sends the normal shutdown signal and waits Docker's default grace period) and kept; if the
+  new one fails to start or fails the health check at the end of the deploy, the previous one is started again, and
+  on success it is deleted. It switches itself off, without failing the deploy, when the current version publishes a
   host port or uses a shared writable folder/volume. For a few moments two containers run (memory doubles); the
   panel does not check the VPS's free memory. If you changed the Port of a Next.js project, the switch is not used on that deploy (the proxy stays on the old port until the new one responds). Stopping, starting or removing the project during a deploy is refused until it finishes. Compose does not take part.
 - **Without the switch** (setting off, first deploy, compose) the site is down for a while. Visitors see
@@ -109,10 +112,10 @@ the detail on each part. The examples use placeholder values (`example.com`, `20
   container stopped outside the panel (for example a manual `docker stop`) makes each visit wait about
   20 seconds before the unavailable page. WebSocket connections survive proxy reloads for up to 5 minutes.
 - **"Deploy failed" email.** With the zero-downtime switch the previous version never leaves service before the new
-  one is healthy; the Next.js server also re-enables the previous version when a deploy fails in the old mode. The
-  email only says the previous version is still serving when that actually happened. For compose, or Dockerfile and
-  static sites with the switch off, the old container is removed before the new one starts: the email says the site
-  may be offline until a successful deploy.
+  one is healthy; the Next.js server and Dockerfile projects also re-enable the previous version when a deploy fails
+  in the old mode (when the container starts or at the health check). The email only says the previous version is
+  still serving when that actually happened. For compose, or static sites with the switch off, the old container is
+  removed before the new one starts: the email says the site may be offline until a successful deploy.
 
 **Day to day.** Each project has its own menu: Overview, Deploys, Domains, Git, Variables,
 Email, Sends, Logs, Resources, Backups and Settings.

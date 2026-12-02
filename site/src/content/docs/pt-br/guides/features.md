@@ -91,7 +91,10 @@ o detalhe de cada parte. Os exemplos usam valores fictícios (`example.com`, `20
   é marcado como falho. A página do deploy mostra as fases: subindo nova versão, verificando saúde, trocando tráfego,
   desligando versão anterior. O ajuste **Troca sem queda** fica em Geral, em cada projeto: vem ligado em Next.js e
   estáticos e desligado em Dockerfile (o painel não sabe o que o processo faz: bot, fila e SQLite não aceitam duas
-  cópias). Desligado, o comportamento é o antigo, com o aviso "Atualizando". Ela se desliga sozinha, sem falhar o deploy,
+  cópias). Desligado, o comportamento é o antigo, com o aviso "Atualizando"; no Next.js e no Dockerfile a versão
+  anterior não é derrubada: ela é parada com calma (o `docker stop`, que manda o sinal normal de desligar e espera o
+  prazo padrão do Docker) e guardada; se a nova não subir ou reprovar no health check do fim do deploy, a anterior é
+  religada, e se der certo ela é apagada. Ela se desliga sozinha, sem falhar o deploy,
   quando a versão atual publica uma porta no servidor ou usa pasta/volume gravável compartilhado. Por alguns instantes
   há dois containers rodando (a memória dobra); o painel não confere a memória livre da VPS. Se você mudou a Porta de um projeto Next.js, a troca não é usada naquele deploy (o proxy segue na porta antiga até a nova responder). Parar, iniciar ou remover o projeto durante um deploy é recusado até ele terminar. Compose não participa.
 - **Sem troca sem queda** (ajuste desligado, primeiro deploy, compose) o site fica fora do ar por um tempo.
@@ -111,11 +114,11 @@ o detalhe de cada parte. Os exemplos usam valores fictícios (`example.com`, `20
   container parado fora do painel (por exemplo, `docker stop` manual) faz cada visita esperar cerca de
   20 segundos antes da página de indisponível. Conexões WebSocket sobrevivem aos ajustes do proxy por até
   5 minutos.
-- **E-mail de "deploy falhou".** Só o servidor Next.js gerado pelo painel religa a versão anterior
-  quando o deploy falha na subida do container no modo antigo; com a troca sem queda a versão anterior nem chega a sair do
-  ar. O e-mail só diz que a anterior segue no ar quando isso de fato aconteceu. Em compose, ou com a troca desligada em
-  Dockerfile e site estático, o container antigo sai antes do novo subir: o e-mail avisa que o site pode estar fora do ar
-  até um deploy bem-sucedido.
+- **E-mail de "deploy falhou".** O servidor Next.js gerado pelo painel e o Dockerfile religam a versão anterior
+  quando o deploy falha no modo antigo (na subida do container ou no health check); com a troca sem queda a versão
+  anterior nem chega a sair do ar. O e-mail só diz que a anterior segue no ar quando isso de fato aconteceu. Em compose,
+  ou com a troca desligada em site estático, o container antigo sai antes do novo subir: o e-mail avisa que o site pode
+  estar fora do ar até um deploy bem-sucedido.
 
 **No dia a dia.** Cada projeto tem o seu menu: Visão geral, Deploys, Domínios, Git, Variáveis,
 E-mail, Envios, Logs, Recursos, Backups e Configurações.
