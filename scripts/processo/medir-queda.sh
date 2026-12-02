@@ -58,13 +58,21 @@
 # Saída: o andamento e cada falha vão para a saída de erro (o terminal); o
 # resumo vai para a saída padrão. Os horários seguem o fuso da máquina (TZ).
 #
-# Código de saída: 0 nenhuma falha · 1 houve alguma falha · 2 erro de uso.
+# Fim da medição: a requisição em andamento no Ctrl+C ou no fim da --duracao
+# não vira sucesso nem falha. Se ela estava sem resposta havia 1 s ou mais (ou
+# o --timeout, se menor), o site travou: o tempo desde a última 2xx entra no
+# maior intervalo e nas janelas, como intervalo aberto, e conta como queda.
+#
+# Código de saída: 0 nenhuma queda · 1 alguma falha, nenhuma requisição
+# concluída ou requisição travada no fim · 2 erro de uso.
 # =============================================================================
 set -euo pipefail
 
 PREFIXO="[medir-queda]"
 MAX_URLS=20
 MAX_JANELAS=50
+# Requisição sem resposta há pelo menos isto no fim da medição conta como queda (ou o --timeout, se menor).
+LIMITE_PENDENTE_PADRAO_MS=1000
 
 log()  { printf '%s %s\n' "$PREFIXO" "$*" >&2; }
 erro() { printf '%s[erro] %s\n' "$PREFIXO" "$*" >&2; }
@@ -127,12 +135,18 @@ tempo_para_ms() {
   MS=$((MS * mult))
 }
 
-# URL para mostrar: sem usuário e senha embutidos (https://usuario:senha@...).
+# URL para mostrar: sem usuário e senha embutidos (https://usuario:senha@...). A parte de usuário e
+# máquina vai até o primeiro /, ? ou #; dentro dela, tudo até o ÚLTIMO @ é usuário e senha (a senha
+# pode ter @). Um @ depois disso (no caminho ou na consulta) não é senha e fica como está.
 URL_VISIVEL=""
 url_visivel() {
+  local autoridade
   URL_VISIVEL="$1"
-  if [[ "$URL_VISIVEL" =~ ^(https?://)[^/@]*@(.*)$ ]]; then
-    URL_VISIVEL="${BASH_REMATCH[1]}***@${BASH_REMATCH[2]}"
+  if [[ "$URL_VISIVEL" =~ ^(https?://)([^/?#]*)(.*)$ ]]; then
+    autoridade="${BASH_REMATCH[2]}"
+    if [[ "$autoridade" == *@* ]]; then
+      URL_VISIVEL="${BASH_REMATCH[1]}***@${autoridade##*@}${BASH_REMATCH[3]}"
+    fi
   fi
 }
 
@@ -205,6 +219,8 @@ seg_para_ms "$TIMEOUT_TXT" || uso "timeout inválido: '$TIMEOUT_TXT' (segundos, 
 TIMEOUT_MS="$MS"
 [ "$TIMEOUT_MS" -ge 100 ] || uso "timeout muito curto: '$TIMEOUT_TXT' (mínimo 0.1 s)"
 [ "$TIMEOUT_MS" -le 600000 ] || uso "timeout muito longo: '$TIMEOUT_TXT' (máximo 600 s)"
+LIMITE_PENDENTE_MS="$LIMITE_PENDENTE_PADRAO_MS"
+[ "$TIMEOUT_MS" -ge "$LIMITE_PENDENTE_MS" ] || LIMITE_PENDENTE_MS="$TIMEOUT_MS"
 
 DURACAO_MS=0
 if [ "$DURACAO_DADA" = 1 ]; then
@@ -241,7 +257,10 @@ fi
 # arquivo de registros: "início fim tipo status versão" (ms, ms, ok ou tipo da
 # falha, status HTTP ou 000, versão ou "-"). O resumo sai desses arquivos.
 # -----------------------------------------------------------------------------
-PASTA="$(mktemp -d "${TMPDIR:-/tmp}/medir-queda.XXXXXX")"
+if ! PASTA="$(mktemp -d "${TMPDIR:-/tmp}/medir-queda.XXXXXX")"; then
+  erro "não foi possível criar a pasta temporária em ${TMPDIR:-/tmp}"
+  exit 2
+fi
 trap 'rm -rf "$PASTA"' EXIT
 
 # Classifica a resposta: TIPO (ok ou tipo da falha) a partir do código do curl,
@@ -255,7 +274,7 @@ classificar() {
     7) TIPO="conexao_recusada"; return ;;
     6) TIPO="dns"; return ;;
     35|51|53|54|58|59|60|64|66|77|80|82|83|90|91|98) TIPO="tls"; return ;;
-    52|55|56) TIPO="conexao_interrompida"; return ;;
+    18|52|55|56) TIPO="conexao_interrompida"; return ;;
     *) TIPO="curl_$rc"; return ;;
   esac
   if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then TIPO="ok"; return; fi
@@ -310,11 +329,13 @@ medir() {
   local curl_pid="" sono_pid="" rc status ini fim base k alvo espera limite limite_txt
   local ok_anterior=1 falhas_seguidas=0 ultimo_ok=0 versao_atual="" espera_txt
   trap - EXIT
-  # O Ctrl+C chega ao script principal; ele encerra os medidores com TERM. A requisição em andamento é
-  # descartada (não vira registro).
-  trap 'if [ -n "$curl_pid" ]; then kill "$curl_pid" 2>/dev/null || true; fi; if [ -n "$sono_pid" ]; then kill "$sono_pid" 2>/dev/null || true; fi; exit 0' TERM
+  # O Ctrl+C chega ao script principal; ele encerra os medidores com TERM. A requisição em andamento não
+  # vira sucesso nem falha: fica registrada como "pendente" (com o horário em que começou), e o resumo
+  # conta o tempo que ela passou sem resposta.
+  trap 'if [ -n "$curl_pid" ]; then printf "%s 0 pendente 000 -\n" "$ini" >> "$registros"; kill "$curl_pid" 2>/dev/null || true; fi; if [ -n "$sono_pid" ]; then kill "$sono_pid" 2>/dev/null || true; fi; exit 0' TERM
 
-  local -a args=(-q -sS -o "$corpo" -D "$cab" -w '%{http_code}'
+  # --globoff: [] e {} da URL são texto (ex.: ?filtro[status]=x), não listas de endereços do curl.
+  local -a args=(-q -sS --globoff -o "$corpo" -D "$cab" -w '%{http_code}'
     -H 'Cache-Control: no-cache' -A 'medir-queda (tws-panel)')
   [ "$SEGUIR" = 1 ] && args+=(-L --max-redirs 10)
   [ "$INSEGURO" = 1 ] && args+=(-k)
@@ -344,8 +365,11 @@ medir() {
     [[ "$status" =~ ^[0-9]{3}$ ]] || status="000"
     agora_ms
     fim="$AGORA"
-    # Cortada pelo fim da medição antes do --timeout: não é falha do site; fica de fora, como no Ctrl+C.
-    if [ "$rc" = 28 ] && [ "$limite" -lt "$TIMEOUT_MS" ]; then break; fi
+    # Cortada pelo fim da medição antes do --timeout: ainda não é timeout; fica "pendente", como no Ctrl+C.
+    if [ "$rc" = 28 ] && [ "$limite" -lt "$TIMEOUT_MS" ]; then
+      printf '%s 0 pendente 000 -\n' "$ini" >> "$registros"
+      break
+    fi
 
     classificar "$rc" "$status" "$cab" "$corpo"
     if [ "$TIPO" = ok ]; then
@@ -408,14 +432,14 @@ resumir() {
   local n="$1" url="$2" registros="$3"
   local total=0 ok=0 falhas=0 ini fim tipo status versao
   local ultimo_ok="$INICIO_MS" maior=-1 maior_ini=0 maior_fim=0 maior_aberto=0
-  local em_falha=0 jan_falhas=0 jan_n=0 gap t lista chave
+  local em_falha=0 jan_falhas=0 jan_n=0 gap t lista chave pend_ini=0 pend_ms=0 pend_queda=0
   local versao_atual="" versao_t=0 versao_inicial=""
   local -A tipos=() jan_tipos=()
   local -a janelas=() mudancas=() ordem=()
 
   # Fecha a janela com falha que terminou em "$1" (aberta=1: sem 2xx até o fim da medição).
   fechar_janela() {
-    local fim_j="$1" aberta="$2" texto
+    local fim_j="$1" aberta="$2" texto nota=""
     jan_n=$((jan_n + 1))
     if [ "$jan_n" -le "$MAX_JANELAS" ]; then
       lista=""
@@ -424,13 +448,17 @@ resumir() {
         lista="${lista:+$lista, }$chave ${jan_tipos[$chave]}"
         unset "jan_tipos[$chave]"
       done
+      [ -z "$lista" ] || lista=" ($lista)"
+      if [ "$aberta" = 1 ]; then
+        nota=" (fim da medição, sem voltar a 2xx)"
+        if [ "$pend_queda" = 1 ]; then
+          duracao "$pend_ms"
+          nota=" (fim da medição, sem resposta: a última requisição esperava havia $DUR)"
+        fi
+      fi
       hora "$ultimo_ok"; texto="$jan_n) $HORA a "
       hora "$fim_j"; duracao "$((fim_j - ultimo_ok))"
-      if [ "$aberta" = 1 ]; then
-        texto+="$HORA (fim da medição, sem voltar a 2xx) · $DUR sem 2xx · $(falhas_txt "$jan_falhas") ($lista)"
-      else
-        texto+="$HORA · $DUR sem 2xx · $(falhas_txt "$jan_falhas") ($lista)"
-      fi
+      texto+="$HORA$nota · $DUR sem 2xx · $(falhas_txt "$jan_falhas")$lista"
       janelas+=("$texto")
     fi
     jan_tipos=()
@@ -441,6 +469,8 @@ resumir() {
   if [ -f "$registros" ]; then
     while read -r ini fim tipo status versao; do
       [[ "$ini" =~ ^[0-9]+$ && "$fim" =~ ^[0-9]+$ ]] || continue
+      # Requisição sem resposta no fim da medição (Ctrl+C ou fim da --duracao): sempre a última.
+      if [ "$tipo" = pendente ]; then pend_ini="$ini"; continue; fi
       total=$((total + 1))
       if [ "$tipo" = ok ]; then
         ok=$((ok + 1))
@@ -472,12 +502,20 @@ resumir() {
     done < "$registros"
   fi
 
+  # Uma requisição sem resposta há LIMITE_PENDENTE_MS ou mais no fim da medição é o site travado: conta
+  # como queda. Abaixo disso, é só a requisição normal que estava em andamento.
+  if [ "$pend_ini" -gt 0 ]; then
+    pend_ms=$((FIM_GERAL_MS - pend_ini))
+    if [ "$pend_ms" -ge "$LIMITE_PENDENTE_MS" ]; then pend_queda=1; fi
+  fi
   # Sem 2xx do último sucesso até o fim da medição: o intervalo fica aberto.
   gap=$((FIM_GERAL_MS - ultimo_ok))
-  if [ "$em_falha" = 1 ] || [ "$ok" = 0 ]; then
+  if [ "$em_falha" = 1 ] || [ "$ok" = 0 ] || [ "$pend_queda" = 1 ]; then
     if [ "$gap" -gt "$maior" ]; then maior="$gap"; maior_ini="$ultimo_ok"; maior_fim="$FIM_GERAL_MS"; maior_aberto=1; fi
   fi
-  if [ "$em_falha" = 1 ]; then fechar_janela "$FIM_GERAL_MS" 1; fi
+  if [ "$em_falha" = 1 ] || [ "$pend_queda" = 1 ]; then fechar_janela "$FIM_GERAL_MS" 1; fi
+  QUEDA=0
+  if [ "$falhas" -gt 0 ] || [ "$total" = 0 ] || [ "$pend_queda" = 1 ]; then QUEDA=1; fi
 
   url_visivel "$url"
   printf '\n[%s] %s\n' "$n" "$URL_VISIVEL"
@@ -487,6 +525,10 @@ resumir() {
     return
   fi
   printf '  Requisições: %d · sucessos (2xx): %d · falhas: %d\n' "$total" "$ok" "$falhas"
+  if [ "$pend_queda" = 1 ]; then
+    duracao "$pend_ms"
+    printf '  Sem resposta no fim da medição: a última requisição esperava havia %s (conta como queda)\n' "$DUR"
+  fi
   if [ "$falhas" = 0 ]; then
     printf '  Falhas por tipo: nenhuma\n'
   else
@@ -545,14 +587,16 @@ else
   log "medindo até o Ctrl+C, que encerra e mostra o resumo"
 fi
 
+# A trava do Ctrl+C vem antes dos medidores (um Ctrl+C logo no começo também mostra o resumo); eles não a
+# herdam: num subshell o trap volta ao padrão, e cada medidor arma o seu.
+INTERROMPIDO=0
+trap 'INTERROMPIDO=1' INT TERM
 PIDS=()
 for i in "${!URLS[@]}"; do
   medir "$((i + 1))" "${URLS[$i]}" "$PASTA/registros.$((i + 1))" </dev/null &
   PIDS+=("$!")
 done
 
-INTERROMPIDO=0
-trap 'INTERROMPIDO=1' INT TERM
 for pid in "${PIDS[@]}"; do
   wait "$pid" || true
   if [ "$INTERROMPIDO" = 1 ]; then break; fi
@@ -576,17 +620,13 @@ if [ "$INTERROMPIDO" = 1 ]; then printf ', encerrada pelo Ctrl+C\n'; else printf
 duracao "$TIMEOUT_MS"
 printf 'Uma requisição a cada %s por URL; timeout de %s.\n' "$intervalo_legivel" "$DUR"
 
+# Queda numa URL (resumir põe em QUEDA): alguma falha, nenhuma requisição concluída ou uma requisição sem
+# resposta há LIMITE_PENDENTE_MS ou mais no fim da medição.
 HOUVE_FALHA=0
+QUEDA=0
 for i in "${!URLS[@]}"; do
-  registros="$PASTA/registros.$((i + 1))"
-  resumir "$((i + 1))" "${URLS[$i]}" "$registros"
-  # Nenhuma requisição concluída também é queda (a única ficou sem resposta até o fim).
-  if [ ! -s "$registros" ]; then HOUVE_FALHA=1; fi
-  if [ -f "$registros" ]; then
-    while read -r _ _ tipo _; do
-      if [ "$tipo" != ok ]; then HOUVE_FALHA=1; break; fi
-    done < "$registros"
-  fi
+  resumir "$((i + 1))" "${URLS[$i]}" "$PASTA/registros.$((i + 1))"
+  if [ "$QUEDA" = 1 ]; then HOUVE_FALHA=1; fi
 done
 
 [ "$HOUVE_FALHA" = 0 ] || exit 1

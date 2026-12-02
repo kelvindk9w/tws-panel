@@ -153,8 +153,13 @@ describe("medir-queda.sh: janela de queda", () => {
 
     expect(r.code).toBe(1);
     const b = bloco(r.stdout, 1);
-    expect(contagem(b, "conexao_recusada")).toBeGreaterThan(3);
-    expect(totais(b).falhas).toBe(contagem(b, "conexao_recusada"));
+    // Fechar o servidor com uma requisição em andamento derruba essa uma no meio (conexao_interrompida); as
+    // seguintes, com a porta fechada, são recusadas.
+    const recusadas = contagem(b, "conexao_recusada");
+    const interrompidas = contagem(b, "conexao_interrompida");
+    expect(recusadas).toBeGreaterThan(3);
+    expect(interrompidas).toBeLessThanOrEqual(2);
+    expect(totais(b).falhas).toBe(recusadas + interrompidas);
     const gap = maiorIntervalo(b);
     expect(gap.de).toBeLessThanOrEqual(fechouEm + 50);
     expect(gap.de).toBeGreaterThanOrEqual(fechouEm - 600);
@@ -238,6 +243,33 @@ describe("medir-queda.sh: tipos de falha", () => {
     expect(r.stderr).toMatch(/\[2\] falha: tls \(sem resposta HTTP\)/);
   });
 
+  it("conta como conexao_interrompida a resposta cortada no meio do corpo", async () => {
+    const { url } = await servidor((_req, res) => {
+      res.writeHead(200, { "Content-Length": "100" });
+      res.write("só um pedaço");
+      setTimeout(() => res.socket?.destroy(), 20);
+    });
+    const r = await rodar(["-d", "0.6", "-i", "0.05", url]);
+
+    expect(r.code).toBe(1);
+    const b = bloco(r.stdout, 1);
+    expect(totais(b).ok).toBe(0);
+    expect(contagem(b, "conexao_interrompida")).toBe(totais(b).total);
+  });
+
+  it("trata [] e {} da URL como texto, não como lista de endereços", async () => {
+    const vistas = new Set<string>();
+    const { url } = await servidor((req, res) => {
+      vistas.add(req.url ?? "");
+      res.writeHead(200).end("ok");
+    });
+    const r = await rodar(["-d", "0.6", "-i", "0.05", `${url}x{a,b,c}?filtro[status]=ativo`]);
+
+    expect(r.code).toBe(0);
+    expect(totais(bloco(r.stdout, 1)).falhas).toBe(0);
+    expect([...vistas]).toEqual(["/x{a,b,c}?filtro[status]=ativo"]);
+  });
+
   it("redirecionamento conta como falha sem -L e como sucesso com -L", async () => {
     const { url } = await servidor((req, res) => {
       if (req.url === "/") return void res.writeHead(302, { Location: "/destino" }).end();
@@ -308,6 +340,59 @@ describe("medir-queda.sh: fim da medição", () => {
     expect(r.stderr).toMatch(/medindo até o Ctrl\+C/);
   });
 
+  it("site que trava no fim da medição: o tempo sem resposta entra no maior intervalo e conta como queda", async () => {
+    let travaEm = 0;
+    const { url } = await servidor((_req, res) => {
+      if (Date.now() < travaEm) res.writeHead(200).end("ok");
+      // depois disso, nunca responde
+    });
+    travaEm = Date.now() + 1000;
+    const r = await rodar(["-d", "3", "-i", "0.05", url]);
+
+    expect(r.code).toBe(1);
+    const b = bloco(r.stdout, 1);
+    expect(totais(b).falhas).toBe(0);
+    expect(totais(b).ok).toBeGreaterThan(5);
+    expect(b).toMatch(/Sem resposta no fim da medição: a última requisição esperava havia \d+,\d{3} s \(conta como queda\)/);
+    const gap = maiorIntervalo(b);
+    expect(gap.de).toBeLessThanOrEqual(travaEm + 50);
+    expect(gap.de).toBeGreaterThanOrEqual(travaEm - 600);
+    expect(gap.ms).toBeGreaterThanOrEqual(1500);
+    expect(b).toMatch(/\(fim da medição, sem voltar a 2xx\)/);
+    expect(b).toMatch(/Janelas com falha: 1 /);
+    expect(b).toMatch(/1\) \S+ \S+ a \S+ \S+ \(fim da medição, sem resposta: a última requisição esperava havia \d+,\d{3} s\)/);
+  });
+
+  it("o mesmo vale para o Ctrl+C durante uma requisição presa", async () => {
+    let travaEm = 0;
+    const { url } = await servidor((_req, res) => {
+      if (Date.now() < travaEm) res.writeHead(200).end("ok");
+    });
+    travaEm = Date.now() + 800;
+    const r = await rodar(["-i", "0.05", "-t", "30", url], { sinalApos: 2600 });
+
+    expect(r.ms).toBeLessThan(6000);
+    expect(r.code).toBe(1);
+    const b = bloco(r.stdout, 1);
+    expect(r.stdout).toMatch(/encerrada pelo Ctrl\+C/);
+    expect(b).toMatch(/Sem resposta no fim da medição/);
+    expect(maiorIntervalo(b).ms).toBeGreaterThanOrEqual(1300);
+  });
+
+  it("a requisição normal em andamento no fim não conta como queda", async () => {
+    // Toda resposta leva 300 ms: no fim sempre há uma em andamento, mas bem abaixo do limite de 1 s.
+    const { url } = await servidor((_req, res) => {
+      setTimeout(() => res.writeHead(200).end("ok"), 300);
+    });
+    const r = await rodar(["-d", "1.5", "-i", "0.05", url]);
+
+    expect(r.code).toBe(0);
+    const b = bloco(r.stdout, 1);
+    expect(b).not.toMatch(/Sem resposta no fim da medição/);
+    expect(b).toMatch(/Janelas com falha: nenhuma/);
+    expect(b).not.toMatch(/fim da medição/);
+  });
+
   it("com --duracao, uma requisição presa não atrasa o fim nem vira timeout", async () => {
     const preso = await servidor(() => {
       /* nunca responde */
@@ -327,6 +412,17 @@ describe("medir-queda.sh: fim da medição", () => {
     expect(r.code).toBe(0);
     expect(r.stdout + r.stderr).not.toContain("senha-secreta");
     expect(r.stdout).toContain(`[1] http://***@127.0.0.1:${porta}/saude`);
+  });
+
+  it("esconde a senha inteira mesmo com @ dentro dela, e não confunde @ da consulta com senha", async () => {
+    const { porta } = await servidor((_req, res) => res.writeHead(200).end("ok"));
+    const r = await rodar(["-d", "0.4", `http://operador:se@gr@do@127.0.0.1:${porta}/`, `http://127.0.0.1:${porta}?a=b@c`]);
+
+    const tudo = r.stdout + r.stderr;
+    expect(tudo).not.toMatch(/se@gr|gr@do|operador/);
+    expect(r.stdout).toContain(`[1] http://***@127.0.0.1:${porta}/\n`);
+    expect(r.stdout).toContain(`[2] http://127.0.0.1:${porta}?a=b@c\n`);
+    expect(r.stderr).toContain(`[2] http://127.0.0.1:${porta}?a=b@c (`);
   });
 });
 
@@ -369,6 +465,13 @@ describe("medir-queda.sh: uso e validação", () => {
     expect(r.code).toBe(2);
     expect(r.stderr).toMatch(mensagem);
     expect(r.stderr).toMatch(/veja: .*--help/);
+    expect(r.stdout).toBe("");
+  });
+
+  it("para com código 2 quando não consegue criar a pasta temporária", async () => {
+    const r = await rodar(["-d", "0.3", "http://example.com/"], { env: { TMPDIR: path.join(dir, "nao-existe") } });
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/não foi possível criar a pasta temporária/);
     expect(r.stdout).toBe("");
   });
 
