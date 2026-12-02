@@ -184,10 +184,12 @@ scripts/processo/medir-queda.sh -d 10m --versao-cabecalho X-Versao \
 
 - Sem `-d`, mede até o **Ctrl+C**, que encerra e imprime o resumo.
 - **Site travado no fim.** A requisição em andamento no fim (pelo Ctrl+C ou pela duração) não vira
-  sucesso nem falha. Se ela estava sem resposta havia **1 s ou mais** (ou o `-t`, se menor), o site
-  travou: o tempo desde a última 2xx entra no maior intervalo e nas janelas como intervalo aberto
-  ("sem resposta no fim da medição") e conta como queda. Abaixo disso, é só a requisição normal que
-  estava em curso.
+  sucesso nem falha. Se ela estava sem resposta havia mais que o **limite de travado**, o site travou:
+  o tempo desde a última 2xx entra no maior intervalo e nas janelas como intervalo aberto ("sem
+  resposta no fim da medição") e conta como queda. Abaixo disso, é só a requisição normal que estava
+  em curso. O limite acompanha o tempo normal de resposta de cada URL: o maior entre **1 s** e o
+  **dobro da última resposta 2xx** dela, nunca acima do `-t`. Assim, um site lento, mas saudável, não
+  é acusado. `--limite-travado SEG` fixa outro valor.
 - Cada falha sai na saída de erro com o horário, o status HTTP e o tipo: `timeout`,
   `conexao_recusada`, `conexao_interrompida`, `tls`, `dns`, `http_NNN` e as páginas do próprio painel
   (`pagina_atualizando`, `pagina_indisponivel`, `pagina_manutencao`), reconhecidas pelo cabeçalho
