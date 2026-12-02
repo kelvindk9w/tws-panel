@@ -679,6 +679,18 @@ If your app sends email, enable the project's **Email** tab (it needs the [mail 
 configured). On every deploy the panel hands the app `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`,
 `MAIL_FROM` and `MAIL_FROM_NAME` (the display name; if you do not set one, the project name is used).
 
+**The sender is the mailbox itself.** The mail server accepts a message only when the address in its `From`
+header (and in `Sender`, if present) is the same address the app sends from (the envelope sender, `MAIL FROM`),
+and that address must belong to the mailbox (the mailbox or one of its aliases, such as the `MAIL_FROM` the panel
+hands over). The display name can be anything, and upper or lower case does not matter. Otherwise the server
+refuses the message with `550 5.7.1` and a short reason, and the app gets the error right away. Most libraries
+already use the same address in both places; if yours sets the envelope sender separately (a "return path" or
+"sender" option), set it to `MAIL_FROM` too.
+
+Need replies to go to someone else, such as the visitor who filled in a contact form? Keep `From` as `MAIL_FROM`
+and put the visitor's address in the `Reply-To` header: the reply goes to them, and the server accepts the message.
+Writing the visitor's address in `From` is refused.
+
 Does your app read **other names** (`MAIL_HOST`, `SMTP_SENHA`, `EMAIL_DE`)? In **Link to project variables**,
 choose, for each app name, the email value it receives. In the compose file, write the app's name as required
 (for example `MAIL_HOST: ${MAIL_HOST:?}`): the link counts as filled in. The link wins over a value saved
