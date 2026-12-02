@@ -163,14 +163,14 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   `init: true` no compose; o `NODE_BUILD_IMAGE` está com o digest antigo.
 - **Nota do CHANGELOG da v0.2.0:** a imagem não traz mais npm, npx, corepack, pnpm nem yarn.
 
-- **A2 reprovada no ciclo 1** pelo revisor e em correção.
+- **A2 concluída:** `feat/backup-so-banco-servico` integrada na `dev` em 2026-12-02 (reprovada no ciclo 1, aprovada no ciclo 2 em `d6d6f63d`; merge `910d9127c5e72b1f09c29ffd4112ef9e879169cb`); fora da `sandbox` e da `main`. **Próxima: A3** (tela "Só o banco").
 - **Dockerfile com a Porta trocada** (`fix/dockerfile-guarda-anterior`): integrada na `dev` em
   2026-12-02 (aprovada em `3df4ff49`, ciclo 2; merge `eeb04f26ddf99fd54bd36aa96fa3cf5d0f59578e`). Pendência que ficou: se o deploy
   reprova, a versão anterior volta na porta antiga, mas o Caddy aponta para a nova, e o aviso "segue
   no ar" fica falso.
 - **Restauração com manifesto forjado** (item `database` com motor `redis`): grava em `/data` de um
   serviço que não foi conferido na detecção. É anterior à A2.
-- **A3:** a tela deve preferir um backup completo em "Restaurar de outro servidor" (`points[0]` pode
+- **A3:** mostrar o botão só quando a detecção guardada tiver banco; em "Restaurar de outro servidor", não deixar um `-banco` como escolha padrão. A tela deve preferir um backup completo em "Restaurar de outro servidor" (`points[0]` pode
   ser `-banco`).
 - **Teste `env-clear-import` ("mais de 1000 variáveis"):** dar um prazo próprio ou deixá-lo mais leve
   (estoura o tempo com a máquina carregada).
