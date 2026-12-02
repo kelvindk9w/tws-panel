@@ -8,7 +8,7 @@
   "autenticacao": {
     "exigida": true,
     "tipo": "token",
-    "detalhe": "Só Authorization: Bearer tws_pat_... (nunca cookie, nunca token na URL). MCP desligado = 404. Com PAAS_MCP_SETUP_LEVEL, o setup token vale durante a instalação, mesmo com o MCP desligado. O 401 não leva WWW-Authenticate."
+    "detalhe": "Só Authorization: Bearer tws_pat_... (nunca cookie, nunca token na URL). MCP desligado = 404. Com PAAS_MCP_SETUP_LEVEL, a credencial derivada do setup token (nunca o setup token cru) vale durante a instalação, mesmo com o MCP desligado; as chamadas internas das ferramentas levam essa mesma credencial e passam pela mesma política dos tokens de API (alcance, lista de exclusão, nível e campos). O 401 não leva WWW-Authenticate."
   },
   "rateLimit": "120 por minuto, chaveado pelo hash do cabeçalho Authorization (balde próprio por token; as chamadas internas das ferramentas usam outro balde por credencial)",
   "parametros": {
@@ -88,7 +88,7 @@
     "1. plugins/auth.ts autentica o token e monta a sessão sintética com as opções mcp.",
     "2. McpProtocol.handle despacha o método JSON-RPC.",
     "3. tools/list devolve só as ferramentas visíveis ao token (nível, alcance, opções).",
-    "4. tools/call valida os argumentos, aplica a aprovação (se sensível), chama a rota HTTP via app.inject com o token do chamador e audita."
+    "4. tools/call valida os argumentos, aplica a aprovação (se sensível), chama a rota HTTP via app.inject com o Authorization do chamador (na instalação, a credencial derivada) mais a marca interna, e audita. A rota passa pela política de token do plugins/auth.ts como qualquer chamada com token."
   ],
   "dependencias": [
     {
@@ -120,7 +120,9 @@
   "testes": [
     "apps/server/tests/mcp-fase1.test.ts",
     "apps/server/tests/mcp-ferramentas.test.ts",
-    "apps/server/tests/mcp-aprovacao.test.ts"
+    "apps/server/tests/mcp-aprovacao.test.ts",
+    "apps/server/tests/mcp-setup.test.ts",
+    "apps/server/tests/mcp-setup-chamada-interna.test.ts"
   ],
   "observacoes": [
     "Saída com tokens tws_pat_ e o token do próprio chamador é mascarada e truncada em 60.000 caracteres."
