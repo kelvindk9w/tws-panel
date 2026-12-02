@@ -117,7 +117,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 | Tarefa | Branch | Situação |
 | --- | --- | --- |
 | Trivy do CI: tirar o `cross-spawn` 7.0.6 (CRITICAL) da imagem final, vindo do npm/pnpm, e incorporar os bumps dos PRs do Dependabot #46, #47 e #48 (o #48 foi aberto contra a `main` por engano) | `chore/ci-trivy-dependencias` | integrada na `dev` em 2026-12-02 (aprovada em `afd8894d`; merge `fba8186a`); fora da `sandbox` e da `main` |
-| Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | despachada |
+| Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | parcialmente integrada na `dev` em 2026-12-02: só o limite de memória do Stalwart (aprovada em `1efab213`; merge `bc02f57c65f83b3a7f0fa0612d9f8969fd726bb5`); a troca de versão não está nela |
 | `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
 | Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | integrada na `dev` em 2026-12-02 (aprovada em `79fe8e6f`; merge `478637e9`); fora da `sandbox` e da `main` |
 | A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | integrada na `dev` em 2026-12-02 (aprovada em `bd09c09f`; merge `2b875d0b`); fora da `sandbox` e da `main` |
@@ -166,10 +166,23 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - **Pendência do A2:** trocar a leitura do número de colisão em `backup-service.ts` (~648), que não
   reconhece `-2-banco`, e atualizar `comoFuncionaSistema/backups/index.json` (~128).
 
+- **Sugestões do revisor (MCP, chamada interna):** conferir no primeiro teste que nenhum job de
+  segurança foi criado; um teste com a instalação pendente sem `PAAS_MCP_SETUP_LEVEL`; um teste e uma
+  linha na documentação sobre o ator `setup-token` na Auditoria; o comentário de
+  `deriveMcpSetupCredential` em `setup-token.ts` ficou desatualizado; o `x-setup-token` sobrou em
+  `internal-call.ts`.
+
+- **Sugestão do revisor (MCP, argumentos de caminho):** "dois pontos" usado para `..` na mensagem e no
+  rótulo do teste `mcp-argumentos-id.test.ts:20`.
+
+- **Troca de versão do Stalwart (não está na `fix/stalwart-0-13`):** T2 `fix/stalwart-0-15`
+  (0.11.8 para 0.15.5, aguardando decisão do Kelvin) e T3 (para 1.x, depois do lançamento). Aviso: na
+  versão nova os caches padrão somam cerca de 2,4 GiB, e o teto de 1 GiB terá de ser revisto.
+
 ### Lacunas de segurança triadas
 
-- Em andamento: `fix/mcp-chamada-interna` e `fix/mcp-argumentos-caminho`.
-- Depois da tarefa do limite de memória do e-mail: `fix/email-cabecalho-remetente`.
+- `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho`: integrada em 2026-12-02 (aprovada em `742191d4`; merge `1fefa21c55a291082c0c5adbbfe277ee0cb6cf98`).
+- `fix/email-cabecalho-remetente` (lacuna d): o limite de memória do e-mail já está integrado; pode começar.
 - Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
   `fix/banco-copy-programa` e um registro final no threat model.
 

@@ -63,6 +63,14 @@ standard ports — which must be **open at the provider and in UFW**:
 Open a ticket asking for it to be unblocked before setting up email — without it, you won't
 receive messages from other servers.
 
+**Mail server memory (optional):** the Stalwart container has a 1 GiB memory cap, so an attack that tries to exhaust
+memory takes down only the mail server (Docker starts it again), not the whole VPS. To change it, set
+`PAAS_MAIL_MEMORY_LIMIT` in `.env` (for example `PAAS_MAIL_MEMORY_LIMIT=2g`; `m` and `g` are accepted, including
+`1.5g`) and run `sudo docker compose up -d`. The panel applies the new value without restarting the mail server.
+`0` or `off` remove the cap only from a new container: Docker does not remove the limit from an existing one.
+An invalid value never blocks startup: the panel uses 1 GiB (or the nearest limit, between `256m` and `64g`) and logs
+a warning.
+
 ### 1.2 `PAAS_PUBLIC_IP`
 
 Set the VPS's real public IP in the server environment:

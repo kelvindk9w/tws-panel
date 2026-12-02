@@ -96,6 +96,22 @@ By default Laravel writes errors to `storage/logs/laravel.log` inside the contai
 tab cannot see them. Set `LOG_CHANNEL=stderr` in the Variables and exceptions show up in the Logs tab. This is
 only a suggestion, not an error.
 
+## The mail server restarted on its own
+
+The mail server container (`paas-stalwart`) has a 1 GiB memory cap. If it goes past that (an attack that tries to
+exhaust memory over IMAP, for example), the system stops only that container and Docker starts it again right away.
+Messages and mailboxes are kept; connected clients just reconnect. Without the cap, the same attack could leave the
+whole VPS out of memory, taking the panel and the projects down with it.
+
+To check whether that happened, run on the VPS:
+
+```bash
+docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.HostConfig.Memory}}' paas-stalwart
+```
+
+`true` as the first value means the last stop was caused by running out of memory. If it happens under normal use,
+not during an attack, open an issue with the number of mailboxes and the message volume.
+
 ## Server logs
 
 If the problem looks like the mail server or the proxy, see [Server logs](server-logs.md).
