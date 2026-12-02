@@ -66,6 +66,7 @@ variável (ele não chama nem `docker info` para decidir). No servidor, o arquiv
 | `apps/server/tests/terminal-service-pty.docker-real.test.ts` | o terminal com PTY de verdade (`docker exec` com Tty) |
 | `packages/deploy/tests/compose-hostil.docker-real.test.ts` | compose hostis pelo `docker compose config` |
 | `packages/deploy/tests/compose-override.docker-real.test.ts` | o `paas.override.yml` aceito pelo `docker compose config` |
+| `packages/deploy/tests/troca-sem-queda.docker-real.test.ts` | a troca sem queda medida com Caddy e app reais (~20 req/s pelo Caddy): 0 falhas em 4 reloads seguidos e no `performSwap` do v1 para o v2, com versões que só avançam; a linha de base sem troca (para e sobe) tem de mostrar a página "Atualizando". Imprime os números de cada cenário |
 | `packages/security/tests/phase*.docker-real.test.ts` | as fases do hardening num Ubuntu 24.04 em container |
 
 O `packages/mailer/tests/stalwart-deliverability.integration.test.ts` pede, além disso, `STALWART_INTEGRATION=1` e as
@@ -82,7 +83,8 @@ pnpm test:docker-real    # cada pacote roda só os *.docker-real.test.ts, com PA
 
 O job `ci` roda a suíte com a barreira (`pnpm test:coverage`, com `PAAS_TEST_DOCKER_LOG` definido) e reprova se o
 registro não terminar vazio (o passo lista cada tentativa e o teste que a fez). Depois, num passo separado, baixa o
-`postgres:16-alpine` (a validação do backup nunca baixa imagem) e roda `pnpm test:docker-real`. O CI
+`postgres:16-alpine` (a validação do backup nunca baixa imagem) e as imagens do Caddy e do Node que a medição da troca
+sem queda usa (lidas de `packages/core/src/images.ts`), e roda `pnpm test:docker-real`. O CI
 pode ligar a variável porque cada job do GitHub Actions roda numa máquina virtual nova
 ([About GitHub-hosted runners](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners): "each
 GitHub-hosted runner is a new virtual machine (VM) hosted by GitHub"), sem dado de ninguém, e a imagem
