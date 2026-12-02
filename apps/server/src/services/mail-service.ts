@@ -313,6 +313,8 @@ export class MailService {
   /** Avisos do teto de memória já dados (um por processo). */
   private memoryWarned = false;
   private memoryKeptWarned = false;
+  /** Kernel sem controle de memória: não adianta reaplicar o teto neste processo. */
+  private memoryUnsupported = false;
 
   constructor(
     private readonly config: ServerConfig,
@@ -668,6 +670,8 @@ export class MailService {
    * Teto de memória no container que já existe (instalação anterior a ele, ou valor trocado no .env): `docker update`
    * vale na hora, sem reiniciar o Stalwart. Idempotente (só age quando o teto é outro). Nunca derruba quem chamou:
    * falha vai para o log e é tentada de novo na próxima sincronização. O aviso de valor inválido no .env sai uma vez.
+   * Kernel sem controle de memória (o Docker aceita o update e descarta o limite): avisa uma vez e não tenta mais
+   * neste processo — senão cada sincronização refaria o update e diria "aplicado" sem teto nenhum.
    */
   private async applyMemoryLimit(manager: StalwartManager): Promise<void> {
     const warning = this.config.mailMemory?.warning;
@@ -675,8 +679,16 @@ export class MailService {
       this.memoryWarned = true;
       this.log(warning);
     }
+    if (this.memoryUnsupported) return;
     try {
       const outcome = await manager.ensureMemoryLimit();
+      if (outcome === "unsupported") {
+        this.memoryUnsupported = true;
+        this.log(
+          "o kernel desta VPS não aplica limite de memória a containers (cgroup de memória ausente): o servidor de e-mail segue SEM teto de memória; o painel não tenta de novo até reiniciar",
+        );
+        return;
+      }
       const limitMb = this.config.mailMemory ? this.config.mailMemory.limitMb : MAIL_MEMORY_LIMIT_DEFAULT_MB;
       if (outcome === "applied") {
         this.log(`limite de memória do servidor de e-mail aplicado: ${limitMb} MiB (sem reiniciar)`);

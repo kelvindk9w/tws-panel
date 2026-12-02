@@ -171,6 +171,28 @@ describe("MailService — teto de memória do Stalwart", () => {
     expect(kept).toHaveLength(1);
   });
 
+  it("kernel sem controle de memória: avisa uma vez e as sincronizações seguintes não chamam o update nem escrevem no log", async () => {
+    await seed();
+    outcome = "unsupported";
+    const service = make({ limitMb: 1024 });
+    await service.syncTls();
+    // a primeira tentativa é a que descobre (o Docker aceita o update e descarta o limite)
+    expect(ensured).toHaveLength(1);
+    expect(messages()).toEqual([expect.stringMatching(/kernel desta VPS não aplica limite de memória/)]);
+    expect(messages().join("\n")).not.toContain("aplicado");
+
+    logs = [];
+    await service.syncTls();
+    await service.syncTls();
+    expect(ensured).toHaveLength(1);
+    expect(logs).toEqual([]);
+
+    // nem o iniciar servidor insiste
+    await service.startServer();
+    expect(ensured).toHaveLength(1);
+    expect(logs).toEqual([]);
+  });
+
   it("iniciar o servidor: o container que já existia ganha o teto logo depois do start, antes de esperar a API", async () => {
     await seed();
     outcome = "applied";

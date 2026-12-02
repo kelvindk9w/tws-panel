@@ -11,6 +11,7 @@ import {
   memoryLimitArgs,
   memoryLimitPlan,
   parseMailMemoryLimit,
+  parseMemoryInspect,
 } from "../src/memory-limit.js";
 
 describe("parseMailMemoryLimit — valores aceitos", () => {
@@ -96,10 +97,15 @@ describe("memoryLimitPlan — o que fazer com o container existente", () => {
     expect(memoryLimitPlan(`${GiB}|${GiB}\n`, 1024)).toBe("unchanged");
   });
 
-  it("sem teto (instalação antiga), outro teto ou swap diferente: update", () => {
+  it("kernel sem controle de swap: o Docker grava swap -1 e limita só a memória — conta como teto aplicado", () => {
+    expect(memoryLimitPlan(`${GiB}|-1`, 1024)).toBe("unchanged");
+  });
+
+  it("sem teto (instalação antiga), outro teto, swap diferente ou kernel sem controle de memória (0|-1): update", () => {
     expect(memoryLimitPlan("0|0", 1024)).toBe("update");
+    expect(memoryLimitPlan("0|-1", 1024)).toBe("update");
     expect(memoryLimitPlan(`${GiB / 2}|${GiB / 2}`, 1024)).toBe("update");
-    expect(memoryLimitPlan(`${GiB}|-1`, 1024)).toBe("update");
+    expect(memoryLimitPlan(`${GiB / 2}|-1`, 1024)).toBe("update");
     expect(memoryLimitPlan(`${GiB}|${2 * GiB}`, 1024)).toBe("update");
   });
 
@@ -112,5 +118,14 @@ describe("memoryLimitPlan — o que fazer com o container existente", () => {
     for (const out of ["", "abc", "1|", "|1", "1|2|3", "<no value>|0"]) {
       expect(memoryLimitPlan(out, 1024), out).toBeNull();
     }
+  });
+});
+
+describe("parseMemoryInspect", () => {
+  it("lê memória e swap (swap -1 = sem controle); formato estranho = null", () => {
+    expect(parseMemoryInspect(" 1073741824|-1\n")).toEqual({ memory: 1073741824, swap: -1 });
+    expect(parseMemoryInspect("0|0")).toEqual({ memory: 0, swap: 0 });
+    expect(parseMemoryInspect("-1|0")).toBeNull();
+    expect(parseMemoryInspect("")).toBeNull();
   });
 });

@@ -726,12 +726,25 @@ describe("StalwartManager — teto de memória", () => {
     expect(calls.find((a) => a[0] === "create")!).not.toContain("--memory");
   });
 
+  /** inspect devolve `antes` até o update e `depois` a partir dele (o que o Docker gravou). */
+  const updating = (antes: string, depois: string) => {
+    let updated = false;
+    return (a: string[]): Result => {
+      if (a[0] === "update") {
+        updated = true;
+        return ok();
+      }
+      return a[0] === "inspect" ? ok(updated ? depois : antes) : ok();
+    };
+  };
+
   it("container existente sem teto (instalação antiga): docker update com o teto, sem reiniciar nem recriar", async () => {
-    responder = (a) => (a[0] === "inspect" ? ok("0|0\n") : ok());
+    responder = updating("0|0\n", `${GiB}|${GiB}\n`);
     expect(await manager().ensureMemoryLimit()).toBe("applied");
     expect(calls).toEqual([
       ["inspect", "-f", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", "paas-stalwart"],
       ["update", "--memory", "1024m", "--memory-swap", "1024m", "paas-stalwart"],
+      ["inspect", "-f", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", "paas-stalwart"],
     ]);
     expect(calls.map((c) => c[0])).not.toContain("restart");
     expect(calls.map((c) => c[0])).not.toContain("rm");
@@ -743,8 +756,32 @@ describe("StalwartManager — teto de memória", () => {
     expect(ordem()).toEqual(["inspect"]);
   });
 
+  it("kernel sem controle de swap: depois do update o Docker grava swap -1; a próxima leitura já conta como aplicado", async () => {
+    responder = updating("0|0", `${GiB}|-1`);
+    expect(await manager().ensureMemoryLimit()).toBe("applied");
+    calls.length = 0;
+    responder = (a) => (a[0] === "inspect" ? ok(`${GiB}|-1`) : ok());
+    expect(await manager().ensureMemoryLimit()).toBe("unchanged");
+    expect(ordem()).toEqual(["inspect"]);
+  });
+
+  it("kernel sem controle de memória: o Docker aceita o update mas grava memória 0 → unsupported, nunca 'aplicado'", async () => {
+    responder = updating("0|0", "0|-1");
+    expect(await manager().ensureMemoryLimit()).toBe("unsupported");
+    expect(ordem()).toEqual(["inspect", "update", "inspect"]);
+  });
+
+  it("releitura depois do update que falha ou vem estranha: o update deu certo, conta como aplicado", async () => {
+    let n = 0;
+    responder = (a) => (a[0] === "inspect" ? (n++ === 0 ? ok("0|0") : fail("timeout")) : ok());
+    expect(await manager().ensureMemoryLimit()).toBe("applied");
+    n = 0;
+    responder = (a) => (a[0] === "inspect" ? (n++ === 0 ? ok("0|0") : ok("<no value>")) : ok());
+    expect(await manager().ensureMemoryLimit()).toBe("applied");
+  });
+
   it("teto trocado no .env: aplica o novo", async () => {
-    responder = (a) => (a[0] === "inspect" ? ok(`${GiB}|${GiB}`) : ok());
+    responder = updating(`${GiB}|${GiB}`, `${2 * GiB}|${2 * GiB}`);
     expect(await limited({ memoryLimitMb: 2048 }).ensureMemoryLimit()).toBe("applied");
     expect(calls[1]).toEqual(["update", "--memory", "2048m", "--memory-swap", "2048m", "paas-stalwart"]);
   });

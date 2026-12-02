@@ -18,6 +18,7 @@ export {
   parseMailMemoryLimit,
   memoryLimitArgs,
   memoryLimitPlan,
+  parseMemoryInspect,
   MAIL_MEMORY_LIMIT_DEFAULT_MB,
   MAIL_MEMORY_LIMIT_MIN_MB,
   MAIL_MEMORY_LIMIT_MAX_MB,

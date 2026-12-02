@@ -8,10 +8,14 @@
  *
  * Valor: PAAS_MAIL_MEMORY_LIMIT no .env (ex.: 768m, 1g, 1.5g, 2g). Vazio = 1 GiB. "0" ou "off" = sem teto (o
  * container novo nasce sem limite; um que já tem limite o mantém, porque o Docker não tira o limite de um container
- * existente — `docker update --memory 0` é ignorado, conferido no Docker 29). A documentação do Stalwart diz que 1 GB
- * de RAM costuma bastar para 5 a 10 usuários (https://stalw.art/docs/0.15/install/requirements/); o servidor do
- * painel é pequeno (caixas dos projetos), então 1 GiB sobra no uso normal e ainda corta um ataque.
+ * existente — `docker update --memory 0` é ignorado, conferido no Docker 29). Por que 1 GiB: a página de requisitos
+ * da documentação da linha 0.15 do Stalwart dizia que 1 GB de RAM costuma bastar para 5 a 10 usuários (versão antiga
+ * da documentação, que saiu do ar; a página atual não traz mais o número). O servidor do painel é pequeno (caixas dos
+ * projetos), então 1 GiB sobra no uso normal e ainda corta um ataque.
  * Swap: o mesmo valor em `--memory-swap` (o container não usa swap além do teto), como os outros containers do painel.
+ * Kernel sem os controles do cgroup (moby, daemon/daemon_unix.go, verifyPlatformContainerResources): sem controle de
+ * swap o Docker grava o swap como -1 e limita só a memória (conta como teto aplicado); sem controle de memória ele
+ * descarta o limite e grava memória 0 — aí não há teto possível, e quem chama avisa uma vez em vez de insistir.
  */
 
 /** Teto padrão, em MiB. */
@@ -74,18 +78,26 @@ export type MemoryLimitOutcome =
   /** pedido "sem teto", mas o container tem um: o Docker não tira; fica o que está até o container ser recriado */
   | "kept"
   /** o container não existe (ainda não foi criado) */
-  | "missing";
+  | "missing"
+  /** o update foi aceito, mas o kernel não controla memória: o Docker descartou o limite (memória continua 0) */
+  | "unsupported";
 
-/**
- * Decide o que fazer a partir de `{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}` (bytes; 0 = sem teto).
- * Devolve null quando a saída não é desse formato (quem chama trata como erro de leitura).
- */
-export function memoryLimitPlan(inspectOut: string, limitMb: number | null): "unchanged" | "update" | "kept" | null {
+/** Lê `{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}` (bytes; memória 0 = sem teto; swap -1 = sem controle). */
+export function parseMemoryInspect(inspectOut: string): { memory: number; swap: number } | null {
   const match = /^(\d+)\|(-?\d+)$/.exec(inspectOut.trim());
   if (!match) return null;
-  const memory = Number(match[1]);
-  const swap = Number(match[2]);
-  if (limitMb === null) return memory === 0 ? "unchanged" : "kept";
+  return { memory: Number(match[1]), swap: Number(match[2]) };
+}
+
+/**
+ * Decide o que fazer a partir da saída do inspect (ver parseMemoryInspect). Memória igual à pedida com swap igual
+ * OU -1 (kernel sem controle de swap: o Docker limita só a memória) já é o teto pedido. Devolve null quando a saída não
+ * é desse formato (quem chama trata como erro de leitura).
+ */
+export function memoryLimitPlan(inspectOut: string, limitMb: number | null): "unchanged" | "update" | "kept" | null {
+  const current = parseMemoryInspect(inspectOut);
+  if (!current) return null;
+  if (limitMb === null) return current.memory === 0 ? "unchanged" : "kept";
   const bytes = limitMb * 1024 * 1024;
-  return memory === bytes && swap === bytes ? "unchanged" : "update";
+  return current.memory === bytes && (current.swap === bytes || current.swap === -1) ? "unchanged" : "update";
 }
