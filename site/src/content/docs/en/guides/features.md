@@ -409,6 +409,16 @@ In **Settings → Backups** and in each project's **Backups** tab.
 **When.** Once a day, every 12 hours or every 6 hours, starting at 03:00 in the VPS time zone, with
 the number of copies kept on the VPS and externally. **Back up now** at any time.
 
+**Database only.** In the project's **Backups** tab, next to **Back up now**, the **Database only**
+button makes a quick backup of just the selected databases, without volumes, files or code. Use it
+to save the database before changing it (a migration, a cleanup, an import) without waiting for the
+large volumes to be copied. The file has `-banco` in its name and the **Database only** badge in the
+history; it goes to external storage and is verified like the full backup, but it does not replace
+the scheduled full backup. The button only shows up with at least one database selected; if another
+backup is running, the request is queued. When restoring, the dialog comes with the most recent
+**full** backup selected; if you choose a **Database only** one, only the databases go back, and
+volumes, files and code stay as they are.
+
 **Test the backup restore in a disposable copy.** In the project's **Backups** tab, **on by
 default**, at most once a day. After the backup, the panel starts a **disposable container** with
 the **same image** (the same version) as the project's database, **with no network** and **none of

@@ -406,6 +406,15 @@ Em **Configurações → Backups** e na aba **Backups** de cada projeto.
 **Quando.** Uma vez por dia, a cada 12 ou a cada 6 horas, a partir das 03:00 no fuso da VPS, com
 o número de cópias que ficam na VPS e fora. **Fazer backup agora** a qualquer momento.
 
+**Só o banco.** Na aba **Backups** do projeto, ao lado de **Fazer backup agora**, o botão **Só o
+banco** faz um backup rápido só dos bancos de dados marcados, sem volumes, arquivos e código. Serve
+para guardar o banco antes de mexer nele (uma migração, uma limpeza, uma importação) sem esperar a
+cópia dos volumes grandes. O arquivo leva `-banco` no nome e o selo **Só banco** no histórico; ele vai
+para o armazenamento externo e é conferido como o completo, mas não substitui o backup completo
+agendado. O botão só aparece com pelo menos um banco marcado; se outro backup estiver rodando, o
+pedido entra na fila. Ao restaurar, a janela já vem com o backup **completo** mais recente marcado;
+escolhendo um **Só banco**, voltam só os bancos, e volumes, arquivos e código ficam como estão.
+
 **Testar a restauração do backup numa cópia descartável.** Na aba **Backups** do projeto, **ligado
 por padrão**, no máximo uma vez por dia. Depois do backup, o painel sobe um **container descartável**
 com a **mesma imagem** (a mesma versão) do banco do projeto, **sem rede** e **sem nenhum volume do

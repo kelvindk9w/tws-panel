@@ -102,7 +102,8 @@
     "reserva o deploy do projeto durante a restauração (e durante a cópia de um backup)"
   ],
   "chamadoPor": [
-    "apps/web/src/pages/settings/BackupSettings.tsx"
+    "apps/web/src/pages/settings/BackupSettings.tsx",
+    "apps/web/src/components/project/ProjectBackupsCard.tsx (RestoreDialog)"
   ],
   "testes": [
     "apps/server/tests/routes-backups.test.ts",
@@ -113,7 +114,8 @@
     "apps/web/tests/panel-restore-dialog.test.tsx",
     "apps/server/tests/backup-service.test.ts (restauração do banco: troca no Postgres, cópia de segurança, parada no primeiro erro e volta ao estado de antes; limpeza das cópias velhas; reserva do deploy), apps/server/tests/backup-hold-app.test.ts (reserva do deploy pelo app de verdade)",
     "apps/server/tests/routes-backups.test.ts (senha obrigatória nos três alvos; token de API recusado em todos)",
-    "apps/web/tests/backup-settings.test.tsx, apps/web/tests/panel-restore-dialog.test.tsx (senha e código nos diálogos; campo do código sem atraso)"
+    "apps/web/tests/backup-settings.test.tsx, apps/web/tests/panel-restore-dialog.test.tsx (senha e código nos diálogos; campo do código sem atraso)",
+    "apps/web/tests/backup-so-banco.test.tsx (botão Só o banco, 409/400, fila, selo, último completo, escolha padrão e aviso na restauração)"
   ],
   "observacoes": [
     "Os destinos não vêm do manifesto (ele está dentro do arquivo e pode ter sido trocado por quem tem acesso ao bucket): pastas e volumes só são restaurados se baterem com a detecção de agora do projeto ou com as pastas extras cadastradas; o Redis volta sempre em /data; o código volta para a pasta do projeto (srcDir). O que não bate vira aviso e é pulado.",
@@ -123,6 +125,7 @@
     "16/10/2026 — revisão rigorosa, achado 22: a fase 'waiting' tem prazo (restartTimeoutMs, 5 min): se o painel segue respondendo 'vai reiniciar' e nunca reinicia, a janela para e manda reiniciar o container (docker restart). 401 sem queda anterior é 'Sua sessão expirou' (aviso), não reinício; 404 continua valendo como reinício. 'O painel voltou' sem registro da subida é confirmação parcial: tom de aviso, sem selo de sucesso.",
     "Lote 8 (restauração entre servidores, 2026-10-20) — ver relatório interno lote8-restauracao. (1) Projeto upload/existing em VPS nova com `redeploy`: o código volta ANTES da publicação, para a pasta de origem do cadastro (project.source), só dentro da pasta de projetos e fora de .paas; pasta que já tem arquivos não é tocada; o destino nunca vem do manifesto. (2) Restaurar o PAINEL ajusta a cópia preparada (adaptRestoredPanel): mantém o armazenamento (destination) configurado nesta VPS, recoloca a senha/agenda do backup, grava `restoreHold` (agenda de projetos e e-mail em pausa até restaurar os dados do item, backup à mão ou 7 dias; projeto criado depois não é pausado) e, se o domínio do painel ainda não aponta para esta VPS (PanelDomainService.pointsHere), desfaz `ipAccessDisabled` no panel-domain.json preparado, com aviso no registro. (3) Painel sem projetos, sem backup feito aqui e com backups de `_painel/` já no armazenamento: o agendado não envia (BackupTargetStatus.pausedReason). Não vale para scripts/restaurar-painel.sh.",
     "Reautenticação em todos os alvos (project, painel, e-mail), com a senha de login e, com 2FA, o código. Token de API NÃO restaura nada: a rota está na lista de exclusão da política de tokens (DENIED_ROUTES, 'denied' na tabela) e a própria rota também responde 403 token_forbidden. No diálogo, o campo do código já aparece enquanto o painel confere se há 2FA e o botão espera a resposta (não gasta tentativa à toa). Proposta, fora deste lote: uma reautenticação forte reutilizável (válida por poucos minutos) para download, revelação da senha dos backups e painel de banco.",
-    "Não verificado com Docker real neste ambiente: o comportamento do psql --single-transaction com dumps do pg_dump (inclui CREATE EXTENSION), do mysql/mongorestore diante de erro e do dump de 'servidor vazio' foi coberto por dublê de Docker; testar na VPS (ver o relatório do lote 0)."
+    "Não verificado com Docker real neste ambiente: o comportamento do psql --single-transaction com dumps do pg_dump (inclui CREATE EXTENSION), do mysql/mongorestore diante de erro e do dump de 'servidor vazio' foi coberto por dublê de Docker; testar na VPS (ver o relatório do lote 0).",
+    "Tela (A3, 02/12/2026), RestoreDialog: a data marcada sozinha é a do backup COMPLETO mais recente (defaultRestorePoint; ponto sem scope vale como completo), nunca um -banco mais novo; isso vale para os pontos do projeto e para 'Restaurar de outro servidor' (catálogo). Um -banco só é escolhido pela pessoa ou quando não há nenhum completo — aí a janela avisa 'Não há backup completo para restaurar…'. Cada ponto -banco tem o selo 'Só banco' e, com um deles escolhido, a janela avisa que só os bancos de dados marcados quando ele foi feito voltam; volumes, arquivos e código ficam como estão."
   ]
 }
