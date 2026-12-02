@@ -17,6 +17,8 @@
 # nada manualmente — este script cuida de tudo.
 #
 # O que faz:
+#   0a. ARQUITETURA: só x86_64 (amd64). Em outra (ARM: aarch64/arm64), para na
+#      hora, antes de pedir sudo ou instalar qualquer coisa — nem com --force segue.
 #   1. PRÉ-FLIGHT (somente leitura, antes de instalar qualquer coisa):
 #      SO, RAM/disco, Docker/containers, portas 80/443/25/465/587/143/993/8080 e
 #      serviços conhecidos (nginx, apache, caddy, postfix, mysql, postgres).
@@ -217,6 +219,21 @@ done
 [ "${PAAS_FORCE:-0}" = "1" ] && FORCE=1
 TARGET_DIR="${TARGET_ARG:-${PAAS_DIR:-/opt/tws-panel}}"
 
+# --- 0a. Arquitetura da VPS -------------------------------------------------------
+# A imagem do painel só funciona em x86_64 (amd64): o Dockerfile baixa o docker,
+# o compose e o buildx da versão para essa arquitetura. Numa VPS ARM (aarch64/
+# arm64) esses programas não executam e o painel não funciona. Por isso a conferência vem antes de tudo — antes do sudo, do pré-flight e de
+# qualquer instalação — e o --force não a pula: não há o que forçar.
+check_architecture() { # check_architecture — encerra com erro fora do x86_64
+  local arch
+  arch="$(uname -m 2>/dev/null || true)"
+  case "$arch" in
+    x86_64|amd64) return 0 ;;
+  esac
+  die "Arquitetura não suportada: ${arch:-desconhecida}. O TWS Panel só roda em VPS x86_64 (também chamada de amd64, Intel ou AMD): a imagem do painel usa programas feitos para essa arquitetura e não funciona em VPS ARM (aarch64/arm64). Contrate uma VPS x86_64 e rode o instalador nela. Nada foi instalado ou alterado."
+}
+check_architecture
+
 # --- 0. Pré-requisitos básicos ----------------------------------------------
 # Precisamos de root (apt, docker, volumes). Se o operador rodou o script com
 # o usuário comum, reexecutamos via sudo preservando as variáveis de ambiente
@@ -226,7 +243,9 @@ TARGET_DIR="${TARGET_ARG:-${PAAS_DIR:-/opt/tws-panel}}"
 # ajuste fino). O sudo descarta o resto: uma que faltasse aqui seria ignorada em
 # silêncio (era o que acontecia com PAAS_ACCESS). TWS_SYNC_REEXEC fica de fora de
 # propósito: é interna, marcada só depois de já estar como root (sync_repo).
-PRESERVED_ENV="PAAS_FORCE,PAAS_ACCESS,PAAS_DEPLOY_WAIT_TIMEOUT,PAAS_DEPLOY_WAIT_INTERVAL,PAAS_DIR,PAAS_PORT,PAAS_PROJECTS_DIR,PAAS_TERMINAL_USER,PAAS_ROOT_MODE,PAAS_SSH_KEY,PAAS_GIT_FETCH_TIMEOUT,PAAS_SETUP_CHECK_INTERVAL,TWS_REPO_URL,SETUP_TOKEN"
+# SSH_CONNECTION não é do painel: é a sessão SSH de quem instala, e a porta dela
+# vai no -p do comando do túnel impresso no final (passo 7).
+PRESERVED_ENV="PAAS_FORCE,PAAS_ACCESS,PAAS_DEPLOY_WAIT_TIMEOUT,PAAS_DEPLOY_WAIT_INTERVAL,PAAS_DIR,PAAS_PORT,PAAS_PROJECTS_DIR,PAAS_TERMINAL_USER,PAAS_ROOT_MODE,PAAS_SSH_KEY,PAAS_GIT_FETCH_TIMEOUT,PAAS_SETUP_CHECK_INTERVAL,TWS_REPO_URL,SETUP_TOKEN,SSH_CONNECTION"
 if [ "$(id -u)" -ne 0 ]; then
   command -v sudo >/dev/null 2>&1 || die "Este script precisa de root. Rode como root ou instale o sudo (apt install sudo)."
   log "Privilégios de administrador necessários — reexecutando via sudo…"
@@ -505,6 +524,8 @@ if [ "${ID:-}" = "ubuntu" ] && { [ "${VERSION_ID:-}" = "22.04" ] || [ "${VERSION
 else
   flag "SO: ${PRETTY_NAME:-desconhecido} — instalador testado apenas em Ubuntu 22.04/24.04"
 fi
+# A arquitetura já foi conferida no passo 0a (fora do x86_64 o instalador nem chega aqui).
+ok "Arquitetura: $(uname -m) (suportada)"
 
 # RAM total mínima: 1.5 GB (o painel é leve, mas os builds Docker precisam de folga).
 RAM_MB="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
@@ -1822,7 +1843,48 @@ else
 fi
 SSH_KEY_OPT=""
 [ -n "$SSH_KEY" ] && SSH_KEY_OPT="-i ~/.ssh/$SSH_KEY "
-TUNNEL_CMD="ssh ${SSH_KEY_OPT}-L $PORT:localhost:$PORT $TUNNEL_USER@$PUBLIC_IP"
+
+# Porta do SSH no comando do túnel. Sem o -p, o ssh do computador do operador
+# tenta a 22 — e há provedores que bloqueiam a 22 no firewall de rede deles,
+# obrigando a mover o SSH (para a 2222, por exemplo). A detecção é a mesma do
+# hardening (detect_ssh_ports, em scripts/hardening/lib.sh: a configuração
+# efetiva do sshd, o que está escutando e o ssh.socket), rodada num bash à parte
+# para que as funções do lib.sh (log, warn, die…) não troquem as deste script.
+# Escolha, nesta ordem:
+#   1. a porta da sessão SSH de quem está instalando ($SSH_CONNECTION, que o
+#      sudo automático do passo 0 preserva): ela comprovadamente funciona de fora;
+#   2. a 22, se o SSH atende nela (sem -p, o comando fica como sempre foi);
+#   3. a primeira porta detectada.
+ssh_port_for_tunnel() { # ssh_port_for_tunnel <porta-da-sessão|""> [portas detectadas...]
+  local session="$1" p
+  shift
+  case "$session" in
+    ''|0*|*[!0-9]*) ;;
+    *) printf '%s' "$session"; return 0 ;;
+  esac
+  for p in "$@"; do
+    [ "$p" = "22" ] && { printf '22'; return 0; }
+  done
+  printf '%s' "${1:-22}"
+}
+SSH_PORTS_DETECTED="$(bash -c 'lib="$1"; set --; . "$lib" >/dev/null 2>&1 && detect_ssh_ports' _ \
+  "$APP_DIR/scripts/hardening/lib.sh" 2>/dev/null || true)"
+SSH_SESSION_PORT="$(printf '%s' "${SSH_CONNECTION:-}" | awk '{print $4}')"
+# shellcheck disable=SC2086 # uma porta por palavra, de propósito
+TUNNEL_SSH_PORT="$(ssh_port_for_tunnel "$SSH_SESSION_PORT" $SSH_PORTS_DETECTED)"
+SSH_PORT_OPT=""
+[ "$TUNNEL_SSH_PORT" != "22" ] && SSH_PORT_OPT="-p $TUNNEL_SSH_PORT "
+# Mais de uma porta (ex.: a 22 e a 2222 juntas, enquanto a nova é testada): diz
+# qual o comando usa, para quem entra pela outra trocar.
+SSH_PORT_NOTE=""
+case "$SSH_PORTS_DETECTED" in
+  *" "*)
+    SSH_PORT_NOTE="     O SSH desta VPS atende nas portas ${SSH_PORTS_DETECTED// /, }; o comando acima usa a $TUNNEL_SSH_PORT.
+     Se você entra na VPS por outra, use o número dela no -p (sem -p, o ssh usa a 22)." ;;
+esac
+PUTTY_PORT_HINT=""
+[ "$TUNNEL_SSH_PORT" != "22" ] && PUTTY_PORT_HINT=" Em Session, Port $TUNNEL_SSH_PORT."
+TUNNEL_CMD="ssh ${SSH_PORT_OPT}${SSH_KEY_OPT}-L $PORT:localhost:$PORT $TUNNEL_USER@$PUBLIC_IP"
 
 # O túnel tem duas pontas, e a da ESQUERDA é uma porta do computador do
 # operador — que este script não tem como inspecionar. Quando ela já está
@@ -1835,7 +1897,7 @@ LOCAL_PORT_NOTE="     Se o ssh recusar com \"bind [127.0.0.1]:$PORT: Address alr
      ocupada é a do SEU computador (o número da ESQUERDA, antes dos dois-pontos) —
      não a da VPS. Troque só ele por outro qualquer, por exemplo:
 
-${CYAN}${BOLD}       ssh ${SSH_KEY_OPT}-L $LOCAL_ALT:localhost:$PORT $TUNNEL_USER@$PUBLIC_IP${RESET}
+${CYAN}${BOLD}       ssh ${SSH_PORT_OPT}${SSH_KEY_OPT}-L $LOCAL_ALT:localhost:$PORT $TUNNEL_USER@$PUBLIC_IP${RESET}
 
      e, no passo 2, use o endereço com ESSE número no lugar do que está lá:
 
@@ -1926,7 +1988,9 @@ alcançado pelo túnel — criptografado, e invisível para o resto da internet.
   1) Numa janela NOVA do terminal, no SEU COMPUTADOR (não na VPS), deixe aberto:
 
 ${CYAN}${BOLD}      $TUNNEL_CMD${RESET}
-
+${SSH_PORT_NOTE:+
+$SSH_PORT_NOTE
+}
 $LOCAL_PORT_NOTE
 ${TUNNEL_NOTE:+
 $TUNNEL_NOTE
@@ -1941,7 +2005,7 @@ ${CYAN}${BOLD}      http://localhost:$PORT/$TOKEN_QS${RESET}
 
      (Windows: PowerShell já traz o comando ssh acima pronto para uso; no
      PuTTY, configure em Connection → SSH → Tunnels: Source port $PORT,
-     Destination localhost:$PORT, Local.)
+     Destination localhost:$PORT, Local.$PUTTY_PORT_HINT)
 
 EOF
 fi
