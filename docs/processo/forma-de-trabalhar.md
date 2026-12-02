@@ -11,6 +11,7 @@ O estado do trabalho de longa duração fica em [`docs/plano/estado.md`](../plan
 - [Papéis](#papéis)
 - [Ciclo de uma tarefa até a dev](#ciclo-de-uma-tarefa-até-a-dev)
 - [Etapa sandbox: VPS de testes](#etapa-sandbox-vps-de-testes)
+- [Medir queda](#medir-queda)
 - [Lançamento: PR sandbox → main](#lançamento-pr-sandbox--main)
 - [Retorno da main para a dev e a sandbox](#retorno-da-main-para-a-dev-e-a-sandbox)
 - [Conflitos e situações fora do normal](#conflitos-e-situações-fora-do-normal)
@@ -167,6 +168,73 @@ pré-flight do instalador achou um conflito e pediu confirmação; `5` o instala
   despacha uma tarefa `fix/` pelo ciclo normal até a `dev`; depois a etapa sandbox roda de novo.
 - **Enquanto o PR `sandbox → main` estiver aberto, a `sandbox` não avança.** Um avanço mudaria o
   conteúdo do PR depois da validação.
+
+## Medir queda
+
+Para conferir na VPS de testes que um deploy, ou uma atualização do painel, não derruba os projetos,
+deixe o [`scripts/processo/medir-queda.sh`](../../scripts/processo/medir-queda.sh) rodando durante a
+operação, na sua máquina ou na própria VPS. Ele só faz requisições HTTP (depende de `bash`, `curl` e
+coreutils) e mede várias URLs ao mesmo tempo, cada uma no seu ritmo (padrão: uma requisição a cada
+0,1 s):
+
+```bash
+scripts/processo/medir-queda.sh -d 10m --versao-cabecalho X-Versao \
+  https://app1.example.com/ https://app2.example.com/api/health > resumo.txt 2> falhas.log
+```
+
+- Sem `-d`, mede até o **Ctrl+C**, que encerra e imprime o resumo.
+- **Site travado no fim.** A requisição em andamento no fim (pelo Ctrl+C ou pela duração) não vira
+  sucesso nem falha. Se ela estava sem resposta havia mais que o **limite de travado**, o site travou:
+  o tempo desde a última 2xx entra no maior intervalo e nas janelas como intervalo aberto ("sem
+  resposta no fim da medição") e conta como queda. Abaixo disso, é só a requisição normal que estava
+  em curso. O limite acompanha o tempo normal de resposta de cada URL: o maior entre **1 s** e o
+  **dobro da última resposta 2xx** dela, nunca acima do `-t`. Assim, um site lento, mas saudável, não
+  é acusado. `--limite-travado SEG` fixa outro valor.
+- Cada falha sai na saída de erro com o horário, o status HTTP e o tipo: `timeout`,
+  `conexao_recusada`, `conexao_interrompida`, `tls`, `dns`, `http_NNN` e as páginas do próprio painel
+  (`pagina_atualizando`, `pagina_indisponivel`, `pagina_manutencao`), reconhecidas pelo cabeçalho
+  `X-Tws-Painel` que o proxy põe nelas (e a "Atualizando" também pelo título).
+- O resumo (saída padrão) traz, por URL: requisições, sucessos e falhas por tipo; o **maior intervalo
+  sem resposta 2xx**, da última 2xx antes da falha à primeira depois, com os horários; cada janela com
+  falha; e, com `--versao-cabecalho NOME` ou `--versao-texto REGEX`, quando a versão mudou.
+- Só 2xx conta como sucesso: aponte para uma URL que responda 2xx (ou use `-L` para seguir
+  redirecionamentos). `-k` aceita certificado inválido; `-t` muda o timeout (padrão 5 s).
+- A URL vai ao curl como está: `[]` e `{}` são texto (`?filtro[status]=x` funciona). Senha embutida
+  na URL não aparece na saída; um `@` dentro da senha tem de ir como `%40`.
+- Código de saída: `0` nenhuma queda; `1` alguma falha, nenhuma requisição concluída ou site travado
+  no fim; `2` erro de uso. Todas as opções: `--help`.
+- Nunca grave no repositório nem no PR o `resumo.txt` com o endereço real dos projetos: no PR, cite
+  só os números (falhas, maior intervalo).
+
+Exemplo de resumo: o primeiro projeto mostrou a página "Atualizando" e depois um 502 durante a troca
+(2,3 s sem 2xx); o segundo não caiu.
+
+```text
+Medição de queda — resumo
+De 2026-12-02 18:41:46.599 a 2026-12-02 18:41:51.520 (4,921 s), encerrada pela duração
+Uma requisição a cada 0,100 s por URL; timeout de 5,000 s.
+
+[1] https://app1.example.com/
+  Requisições: 50 · sucessos (2xx): 28 · falhas: 22
+  Falhas por tipo:
+    pagina_atualizando: 18 (página "Atualizando" do painel)
+    http_502: 4 (resposta HTTP 502)
+  Maior intervalo sem resposta 2xx: 2,302 s, de 2026-12-02 18:41:47.309 a 2026-12-02 18:41:49.611
+  Janelas com falha: 1 (da última resposta 2xx antes da falha à primeira depois)
+    1) 2026-12-02 18:41:47.309 a 2026-12-02 18:41:49.611 · 2,302 s sem 2xx · 22 falhas (pagina_atualizando 18, http_502 4)
+  Versão:
+    primeira resposta com versão às 2026-12-02 18:41:46.611: 1.4.0
+    mudou de 1.4.0 para 1.5.0 às 2026-12-02 18:41:49.611 (a última resposta com 1.4.0 foi às 2026-12-02 18:41:47.309)
+
+[2] https://app2.example.com/api/health
+  Requisições: 50 · sucessos (2xx): 50 · falhas: 0
+  Falhas por tipo: nenhuma
+  Maior intervalo sem resposta 2xx: 0,104 s, de 2026-12-02 18:41:51.211 a 2026-12-02 18:41:51.315
+  Janelas com falha: nenhuma
+  Versão:
+    primeira resposta com versão às 2026-12-02 18:41:46.612: 2.0.1
+    não mudou durante a medição
+```
 
 ## Lançamento: PR sandbox → main
 
