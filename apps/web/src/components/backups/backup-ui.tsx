@@ -10,6 +10,7 @@ import {
   MIN_BACKUP_PASSWORD_LENGTH,
   backupCoverageHours,
   backupPasswordStrength,
+  backupScopeOf,
   buildRecoveryKit,
   type BackupCheckResult,
   type BackupFrequencyHours,
@@ -17,6 +18,7 @@ import {
   type BackupRecord,
   type BackupRemoteState,
   type BackupRestoreCheckMark,
+  type BackupScope,
   type RestoreCheckReasonCode,
   type BackupsStatus,
   type BackupTargetSettings,
@@ -35,7 +37,7 @@ import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
 import { cn } from "@/lib/utils";
 import { ReconciliationNotice } from "@/components/restore/ReconciliationNotice";
-import { AlertTriangle, CheckCircle2, Download, Loader2, RotateCcw, ShieldCheck, Sparkles } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Database, Download, Loader2, RotateCcw, ShieldCheck, Sparkles } from "lucide-react";
 
 export function errorText(err: unknown): string {
   return apiErrorText(err, "backups.error.generic");
@@ -119,6 +121,20 @@ export function RecordBadge({ record }: { record: BackupRecord }) {
     <Badge variant={b.variant}>
       {(record.status === "running" || record.status === "queued") && <Loader2 className="h-3 w-3 animate-spin" />}
       {t(b.label)}
+    </Badge>
+  );
+}
+
+/**
+ * Selo "Só banco" de um backup só do banco de dados (registro ou ponto de
+ * restauração); nada para o completo, que é o normal.
+ */
+export function ScopeBadge({ scope }: { scope: BackupScope | undefined }) {
+  const { t } = useI18n();
+  if (backupScopeOf({ scope }) !== "database") return null;
+  return (
+    <Badge variant="secondary" data-testid="scope-badge">
+      {t("backups.scope.databaseBadge")}
     </Badge>
   );
 }
@@ -419,6 +435,7 @@ export function RecordLine({ record, showTarget = true, onVerify }: { record: Ba
         {checkable && <BackupChecks record={record} onVerify={onVerify} />}
       </span>
       <span className="flex shrink-0 flex-wrap items-start gap-1 sm:justify-end">
+        {record.operation === "backup" && <ScopeBadge scope={record.scope} />}
         <RecordBadge record={record} />
         {rb && (
           <Badge variant={rb.variant} data-testid="remote-badge">
@@ -703,6 +720,15 @@ type PanelWatch =
   | { phase: "relogin" | "expired" | "success" | "back" }
   | { phase: "undone"; error: string | null };
 
+/**
+ * Data que a restauração escolhe sozinha: o backup COMPLETO mais recente (a
+ * lista vem do mais novo para o mais antigo). Um só do banco só é escolhido
+ * quando não há nenhum completo; trocar para ele é escolha da pessoa.
+ */
+export function defaultRestorePoint(points: readonly BackupPoint[]): BackupPoint | null {
+  return points.find((p) => backupScopeOf(p) === "full") ?? points[0] ?? null;
+}
+
 /** Erros seguidos ao acompanhar uma restauração (que não é a do painel) antes de desistir. */
 const MAX_POLL_ERRORS = 30;
 
@@ -797,7 +823,7 @@ export function RestoreDialog({
 
   useEffect(() => {
     if (!points || fileName) return;
-    const first = points[0];
+    const first = defaultRestorePoint(points);
     if (first) {
       setFileName(first.fileName);
       setSource(first.local ? "local" : "remote");
@@ -874,6 +900,9 @@ export function RestoreDialog({
   }, [record, watch, pollMs]);
 
   const chosen = points?.find((p) => p.fileName === fileName) ?? null;
+  const chosenDatabaseOnly = chosen !== null && backupScopeOf(chosen) === "database";
+  // sem nenhum completo, a escolha padrão caiu num só do banco: a tela avisa
+  const onlyDatabasePoints = points !== null && points.length > 0 && points.every((p) => backupScopeOf(p) === "database");
   const word = confirmWord(target);
   const serverWord = serverConfirmWord(target);
   const typed = lowerCase(confirm.trim());
@@ -949,11 +978,26 @@ export function RestoreDialog({
                     <span className="min-w-0 flex-1">
                       {when(p.at)} <span className="text-muted-foreground">· {formatBytes(p.sizeBytes)}</span>
                     </span>
+                    <ScopeBadge scope={p.scope} />
                     {p.local && <Badge variant="secondary">{t("backups.restore.badgeVps")}</Badge>}
                     {p.remote && <Badge variant="secondary">{t("backups.restore.badgeExternal")}</Badge>}
                   </label>
                 ))}
               </fieldset>
+            )}
+            {onlyDatabasePoints && (
+              <p data-testid="restore-only-database-points" className="flex items-start gap-2 text-sm text-amber-400">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden /> {t("backups.restore.onlyDatabasePoints")}
+              </p>
+            )}
+            {chosenDatabaseOnly && (
+              <p
+                data-testid="restore-database-only"
+                role="note"
+                className="flex items-start gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 p-3 text-sm text-sky-200"
+              >
+                <Database className="mt-0.5 h-4 w-4 shrink-0" aria-hidden /> {t("backups.restore.databaseOnly")}
+              </p>
             )}
             {chosen && chosen.local && chosen.remote && (
               <div className="flex flex-wrap gap-3 text-sm">

@@ -675,6 +675,50 @@ describe("Configurações → Backups", () => {
     expect(await within(row).findByText("Conecte o armazenamento externo primeiro.")).toBeInTheDocument();
   });
 
+  it("backup só do banco: selo 'Só banco' na lista de projetos e no histórico, nunca no completo", async () => {
+    const db = record({ id: "db1", target: "project:p1", targetName: "Loja", fileName: "2026-10-14_10-00-banco.7z", scope: "database" });
+    const full = record({ id: "full2", target: "project:p2", targetName: "Blog", fileName: "2026-10-14_03-00.7z", scope: "full" });
+    state.targets = state.targets.map((t) => (t.id === "project:p1" ? { ...t, lastBackup: db } : t.id === "project:p2" ? { ...t, lastBackup: full } : t));
+    state.history = [db, full];
+    renderPage();
+    const card = await screen.findByTestId("projects-card");
+    const [loja, blog] = within(card).getAllByRole("listitem");
+    expect(within(loja!).getByTestId("scope-badge")).toHaveTextContent("Só banco");
+    expect(within(blog!).queryByTestId("scope-badge")).not.toBeInTheDocument();
+    const lines = within(screen.getByTestId("backup-history")).getAllByTestId("backup-record");
+    expect(within(lines[0]!).getByTestId("scope-badge")).toBeInTheDocument();
+    expect(within(lines[1]!).queryByTestId("scope-badge")).not.toBeInTheDocument();
+  });
+
+  it("restaurar de outro servidor: a data marcada é a do completo mais recente, não a do -banco mais novo", async () => {
+    state.destination = { type: "s3", provider: "r2", endpoint: "https://x", region: "auto", bucket: "b", accessKeyHint: "…1", connectedAt: "", testedAt: null };
+    state.encryption = { ...state.encryption, passwordSet: true };
+    const points = [
+      { fileName: "2026-10-14_10-00-banco.7z", at: "2026-10-14T13:00:00Z", sizeBytes: 500, local: false, remote: true, scope: "database" as const },
+      { fileName: "2026-10-13_03-00.7z", at: "2026-10-13T06:00:00Z", sizeBytes: 9000, local: false, remote: true, scope: "full" as const },
+    ];
+    apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) =>
+      path === "/api/backups/catalog" ? { ...CATALOG, projects: [{ ...CATALOG.projects[0]!, points }] } : handler(path, init),
+    );
+    renderPage();
+    const card = await screen.findByTestId("other-server-card");
+    fireEvent.click(within(card).getByRole("button", { name: "Começar" }));
+    fireEvent.click(await within(card).findByRole("button", { name: /Ver o que existe no armazenamento/ }));
+    const catalog = await within(card).findByTestId("catalog");
+    fireEvent.click(within(catalog).getByRole("button", { name: "Restaurar" }));
+    const dialog = await screen.findByTestId("restore-dialog");
+    const radios = within(dialog).getAllByRole("radio", { name: /\d/ });
+    expect(radios[1]).toBeChecked();
+    expect(within(radios[0]!.closest("label")!).getByTestId("scope-badge")).toHaveTextContent("Só banco");
+    expect(within(dialog).queryByTestId("restore-database-only")).not.toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText(/Para confirmar, digite/), { target: { value: "loja" } });
+    fireEvent.change(within(dialog).getByLabelText("Sua senha de login"), { target: { value: "MinhaSenha123" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restaurar" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.key === "POST /api/backups/targets/project:p1/restore")?.body).toMatchObject({ fileName: "2026-10-13_03-00.7z", source: "remote" }),
+    );
+  });
+
   it("falha ao carregar: mensagem e Tentar de novo", async () => {
     failures["GET /api/backups"] = new ApiRequestError(500, "internal_error", "Não foi possível concluir agora.");
     renderPage();
