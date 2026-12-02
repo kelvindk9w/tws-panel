@@ -84,13 +84,39 @@ const UNTRUSTED =
 const fail = (status: number, error: string, message: string, extra?: Record<string, unknown>): ToolResult => ({ ok: false, status, error, message, ...(extra ? { extra } : {}) });
 const ok = (data: unknown): ToolResult => ({ ok: true, data });
 
-const projectIdProp: McpSchema = { type: "string", minLength: 1, maxLength: 64, description: "Project id (from list_projects)." };
+/**
+ * Formato de todo id do painel que vira pedaço do caminho de uma rota interna (projeto, job de deploy, job de segurança):
+ * letras, números, `_` e `-`, até 64 caracteres. O mesmo das rotas de backup (routes/backups.ts). Os ids reais cabem nele:
+ * projeto e job de deploy são 16 caracteres hexadecimais, o apelido (slug) do projeto é `[a-z0-9-]` e o job de segurança
+ * é um UUID.
+ */
+export const MCP_ID_PATTERN = "^[A-Za-z0-9_-]{1,64}$";
+const projectIdProp: McpSchema = { type: "string", minLength: 1, maxLength: 64, pattern: MCP_ID_PATTERN, description: "Project id (from list_projects)." };
+const jobIdProp = (description: string): McpSchema => ({ type: "string", minLength: 1, maxLength: 64, pattern: MCP_ID_PATTERN, description });
 const idArgs: McpSchema = { type: "object", required: ["projectId"], additionalProperties: false, properties: { projectId: projectIdProp } };
 const noArgs: McpSchema = { type: "object", additionalProperties: false, properties: {} };
 const RANGE: McpSchema = { type: "string", enum: ["1h", "24h", "7d", "30d"], description: "Time window (default 24h)." };
 
-const enc = encodeURIComponent;
 const str = (args: Record<string, unknown>, key: string): string => String(args[key]);
+
+/** Argumento que não serve como pedaço de caminho: a ferramenta devolve `invalid_arguments` sem chamar rota nenhuma. */
+class InvalidPathSegment extends Error {
+  constructor(readonly key: string) {
+    super(`argumentos.${key}: formato inválido`);
+  }
+}
+
+/**
+ * Um argumento como UM segmento do caminho da rota interna. O esquema da ferramenta já exige o formato de id; isto é a
+ * segunda barreira, para o caso de um esquema futuro esquecer o `pattern`: vazio, `.`, `..`, `/` e `\` são recusados
+ * antes de montar a URL (o `encodeURIComponent` não codifica o ponto) e o resto sai codificado.
+ */
+function seg(args: Record<string, unknown>, key: string): string {
+  const value = str(args, key);
+  if (value === "" || value === "." || value === ".." || /[/\\]/.test(value)) throw new InvalidPathSegment(key);
+  return encodeURIComponent(value);
+}
+
 const isPanel = (c: McpCaller) => c.reach.kind === "panel";
 const seesHost = (c: McpCaller) => c.mcp.metrics && (c.reach.kind === "panel" || (c.reach.kind === "projects" && c.reach.hostMetrics === true));
 
@@ -226,7 +252,7 @@ const PANEL_RESOURCES: Record<string, string> = {
   security_history: "/api/security/history",
 };
 
-export const MCP_TOOLS: readonly ToolDef[] = [
+const TOOL_DEFS: readonly ToolDef[] = [
   // ---------------------------------------------------------------- consulta
   {
     name: "get_access_info",
@@ -291,7 +317,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     scope: "read",
     readOnly: true,
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}`),
+    run: (ctx, a) => ctx.route("GET", `/api/projects/${seg(a, "projectId")}`),
   },
   {
     name: "get_project_guardrails",
@@ -300,7 +326,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     scope: "read",
     readOnly: true,
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}/guardrails`),
+    run: (ctx, a) => ctx.route("GET", `/api/projects/${seg(a, "projectId")}/guardrails`),
   },
   {
     name: "list_deploys",
@@ -310,7 +336,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     readOnly: true,
     echoesLogs: true,
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}/jobs`),
+    run: (ctx, a) => ctx.route("GET", `/api/projects/${seg(a, "projectId")}/jobs`),
   },
   {
     name: "get_deploy",
@@ -319,13 +345,13 @@ export const MCP_TOOLS: readonly ToolDef[] = [
       type: "object",
       required: ["projectId", "jobId"],
       additionalProperties: false,
-      properties: { projectId: projectIdProp, jobId: { type: "string", minLength: 1, maxLength: 64 } },
+      properties: { projectId: projectIdProp, jobId: jobIdProp("Deploy job id (from deploy_project or list_deploys).") },
     },
     scope: "read",
     readOnly: true,
     echoesLogs: true,
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}/jobs/${enc(str(a, "jobId"))}`),
+    run: (ctx, a) => ctx.route("GET", `/api/projects/${seg(a, "projectId")}/jobs/${seg(a, "jobId")}`),
   },
   {
     name: "get_logs",
@@ -349,7 +375,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
       const query = new URLSearchParams();
       for (const key of ["service", "tail", "since"]) if (a[key] !== undefined) query.set(key, String(a[key]));
       const qs = query.toString();
-      return ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}/logs${qs ? `?${qs}` : ""}`);
+      return ctx.route("GET", `/api/projects/${seg(a, "projectId")}/logs${qs ? `?${qs}` : ""}`);
     },
   },
   {
@@ -359,7 +385,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     scope: "read",
     readOnly: true,
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}/https`),
+    run: (ctx, a) => ctx.route("GET", `/api/projects/${seg(a, "projectId")}/https`),
   },
   {
     name: "check_dns",
@@ -468,12 +494,12 @@ export const MCP_TOOLS: readonly ToolDef[] = [
   {
     name: "get_security_job",
     description: "Status and log of a security job started by security_apply." + UNTRUSTED,
-    inputSchema: { type: "object", required: ["jobId"], additionalProperties: false, properties: { jobId: { type: "string", minLength: 1, maxLength: 64 } } },
+    inputSchema: { type: "object", required: ["jobId"], additionalProperties: false, properties: { jobId: jobIdProp("Security job id (from security_apply).") } },
     scope: "read",
     readOnly: true,
     gate: isPanel,
     target: (a) => str(a, "jobId"),
-    run: (ctx, a) => ctx.route("GET", `/api/security/jobs/${enc(str(a, "jobId"))}`),
+    run: (ctx, a) => ctx.route("GET", `/api/security/jobs/${seg(a, "jobId")}`),
   },
   // ------------------------------------------------------------- métricas (opção do token)
   {
@@ -492,7 +518,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     scope: "read",
     readOnly: true,
     gate: seesHost,
-    run: (ctx, a) => ctx.route("GET", `/api/metrics/host${a.range !== undefined ? `?range=${enc(str(a, "range"))}` : ""}`),
+    run: (ctx, a) => ctx.route("GET", `/api/metrics/host${a.range !== undefined ? `?range=${encodeURIComponent(str(a, "range"))}` : ""}`),
   },
   {
     name: "get_project_metrics",
@@ -503,7 +529,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     gate: (c) => c.mcp.metrics,
     precheck: (_a, c) => (c.mcp.metrics ? null : fail(403, "metrics_disabled", "Este token não pode consultar métricas.")),
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("GET", `/api/projects/${enc(str(a, "projectId"))}/metrics${a.range !== undefined ? `?range=${enc(str(a, "range"))}` : ""}`),
+    run: (ctx, a) => ctx.route("GET", `/api/projects/${seg(a, "projectId")}/metrics${a.range !== undefined ? `?range=${encodeURIComponent(str(a, "range"))}` : ""}`),
   },
   // ---------------------------------------------------------------- criar e mudar
   {
@@ -569,7 +595,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     },
     target: (a) => str(a, "projectId"),
     run: (ctx, a) =>
-      ctx.route("PATCH", `/api/projects/${enc(str(a, "projectId"))}`, pick(a, ["name", "branch", "domain", "pair", "websocket", "proxyService", "proxyPort"])),
+      ctx.route("PATCH", `/api/projects/${seg(a, "projectId")}`, pick(a, ["name", "branch", "domain", "pair", "websocket", "proxyService", "proxyPort"])),
   },
   {
     name: "set_env_vars",
@@ -660,7 +686,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     scope: "admin",
     readOnly: false,
     target: (a) => `${str(a, "projectId")}:${str(a, "domain")}`,
-    run: (ctx, a) => ctx.route("POST", `/api/projects/${enc(str(a, "projectId"))}/domains`, pick(a, ["domain", "pair"])),
+    run: (ctx, a) => ctx.route("POST", `/api/projects/${seg(a, "projectId")}/domains`, pick(a, ["domain", "pair"])),
   },
   // ---------------------------------------------------------------- publicar e operar
   {
@@ -671,7 +697,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     scope: "write",
     readOnly: false,
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("POST", `/api/projects/${enc(str(a, "projectId"))}/deploy`, {}),
+    run: (ctx, a) => ctx.route("POST", `/api/projects/${seg(a, "projectId")}/deploy`, {}),
   },
   {
     name: "restart_project",
@@ -681,7 +707,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     readOnly: false,
     target: (a) => str(a, "projectId"),
     async run(ctx, a) {
-      const base = `/api/projects/${enc(str(a, "projectId"))}`;
+      const base = `/api/projects/${seg(a, "projectId")}`;
       const stop = await ctx.route("POST", `${base}/stop`, {});
       if (!stop.ok) return stop;
       const start = await ctx.route("POST", `${base}/start`, {});
@@ -707,7 +733,7 @@ export const MCP_TOOLS: readonly ToolDef[] = [
       return { project: await projectLabel(ctx, str(a, "projectId")) };
     },
     target: (a) => str(a, "projectId"),
-    run: (ctx, a) => ctx.route("POST", `/api/projects/${enc(str(a, "projectId"))}/recreate`, {}),
+    run: (ctx, a) => ctx.route("POST", `/api/projects/${seg(a, "projectId")}/recreate`, {}),
   },
   // ---------------------------------------------------------------- segurança do servidor
   {
@@ -750,6 +776,23 @@ export const MCP_TOOLS: readonly ToolDef[] = [
     run: (ctx, a) => ctx.route("POST", "/api/security/apply", { dryRun: true, ...pick(a, ["phase", "dryRun", "sshUser", "sshPublicKey"]) }),
   },
 ];
+
+/** Argumento recusado na montagem do caminho vira o mesmo `invalid_arguments` da validação do esquema (sem chamada interna). */
+function withPathGuard(tool: ToolDef): ToolDef {
+  return {
+    ...tool,
+    async run(ctx, args) {
+      try {
+        return await tool.run(ctx, args);
+      } catch (err) {
+        if (err instanceof InvalidPathSegment) return fail(400, "invalid_arguments", err.message);
+        throw err;
+      }
+    },
+  };
+}
+
+export const MCP_TOOLS: readonly ToolDef[] = TOOL_DEFS.map(withPathGuard);
 
 /** A ferramenta aparece e vale para este token? (nível + alcance + opções) */
 export function toolVisibleTo(tool: ToolDef, caller: McpCaller): boolean {
