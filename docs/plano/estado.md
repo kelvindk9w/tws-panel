@@ -166,9 +166,15 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - **Pendência do A2:** trocar a leitura do número de colisão em `backup-service.ts` (~648), que não
   reconhece `-2-banco`, e atualizar `comoFuncionaSistema/backups/index.json` (~128).
 
+- **Sugestões do revisor (MCP, chamada interna):** conferir no primeiro teste que nenhum job de
+  segurança foi criado; um teste com a instalação pendente sem `PAAS_MCP_SETUP_LEVEL`; um teste e uma
+  linha na documentação sobre o ator `setup-token` na Auditoria; o comentário de
+  `deriveMcpSetupCredential` em `setup-token.ts` ficou desatualizado; o `x-setup-token` sobrou em
+  `internal-call.ts`.
+
 ### Lacunas de segurança triadas
 
-- Em andamento: `fix/mcp-chamada-interna` e `fix/mcp-argumentos-caminho`.
+- `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho` em andamento.
 - Depois da tarefa do limite de memória do e-mail: `fix/email-cabecalho-remetente`.
 - Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
   `fix/banco-copy-programa` e um registro final no threat model.
