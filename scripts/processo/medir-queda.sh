@@ -160,6 +160,7 @@ descrever() {
 # -----------------------------------------------------------------------------
 INTERVALO_TXT="0.1"
 DURACAO_TXT=""
+DURACAO_DADA=0
 TIMEOUT_TXT="5"
 SEGUIR=0
 INSEGURO=0
@@ -174,16 +175,16 @@ while [ "$#" -gt 0 ]; do
     -h|--help) ajuda; exit 0 ;;
     -i|--intervalo) precisa_valor "$@"; INTERVALO_TXT="$2"; shift 2 ;;
     --intervalo=*) INTERVALO_TXT="${1#*=}"; shift ;;
-    -d|--duracao) precisa_valor "$@"; DURACAO_TXT="$2"; shift 2 ;;
-    --duracao=*) DURACAO_TXT="${1#*=}"; shift ;;
+    -d|--duracao) precisa_valor "$@"; DURACAO_TXT="$2"; DURACAO_DADA=1; shift 2 ;;
+    --duracao=*) DURACAO_TXT="${1#*=}"; DURACAO_DADA=1; shift ;;
     -t|--timeout) precisa_valor "$@"; TIMEOUT_TXT="$2"; shift 2 ;;
     --timeout=*) TIMEOUT_TXT="${1#*=}"; shift ;;
     -L|--seguir) SEGUIR=1; shift ;;
     -k|--inseguro) INSEGURO=1; shift ;;
-    --versao-cabecalho) precisa_valor "$@"; VERSAO_CABECALHO="$2"; shift 2 ;;
-    --versao-cabecalho=*) VERSAO_CABECALHO="${1#*=}"; shift ;;
-    --versao-texto) precisa_valor "$@"; VERSAO_TEXTO="$2"; shift 2 ;;
-    --versao-texto=*) VERSAO_TEXTO="${1#*=}"; shift ;;
+    --versao-cabecalho) precisa_valor "$@"; VERSAO_CABECALHO="$2"; [ -n "$2" ] || uso "--versao-cabecalho vazio"; shift 2 ;;
+    --versao-cabecalho=*) VERSAO_CABECALHO="${1#*=}"; [ -n "$VERSAO_CABECALHO" ] || uso "--versao-cabecalho vazio"; shift ;;
+    --versao-texto) precisa_valor "$@"; VERSAO_TEXTO="$2"; [ -n "$2" ] || uso "--versao-texto vazio"; shift 2 ;;
+    --versao-texto=*) VERSAO_TEXTO="${1#*=}"; [ -n "$VERSAO_TEXTO" ] || uso "--versao-texto vazio"; shift ;;
     --) shift; URLS+=("$@"); break ;;
     -*) uso "opção desconhecida: $1" ;;
     *) URLS+=("$1"); shift ;;
@@ -206,7 +207,7 @@ TIMEOUT_MS="$MS"
 [ "$TIMEOUT_MS" -le 600000 ] || uso "timeout muito longo: '$TIMEOUT_TXT' (máximo 600 s)"
 
 DURACAO_MS=0
-if [ -n "$DURACAO_TXT" ]; then
+if [ "$DURACAO_DADA" = 1 ]; then
   tempo_para_ms "$DURACAO_TXT" || uso "duração inválida: '$DURACAO_TXT' (ex.: 90, 90s, 5m, 1h)"
   DURACAO_MS="$MS"
   [ "$DURACAO_MS" -gt 0 ] || uso "a duração precisa ser maior que zero"
