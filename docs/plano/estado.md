@@ -119,7 +119,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 | Trivy do CI: tirar o `cross-spawn` 7.0.6 (CRITICAL) da imagem final, vindo do npm/pnpm, e incorporar os bumps dos PRs do Dependabot #46, #47 e #48 (o #48 foi aberto contra a `main` por engano) | `chore/ci-trivy-dependencias` | despachada |
 | Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | despachada |
 | `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
-| Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | despachada |
+| Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | integrada na `dev` em 2026-12-02 (aprovada em `79fe8e6f`; merge `478637e9`); fora da `sandbox` e da `main` |
 | A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | despachada |
 
 ### Fila depois (ainda não despachada)
@@ -144,6 +144,24 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   painel em 127.0.0.1 gera só aviso; também na 182, faltam duas regras de bloqueio (porta interna
   publicada e conflito com as portas 80/443); na linha 203, a frase sobre o token precisa da
   ressalva "fora da instalação"; em `SECURITY.md:214`, a linha ficou longa.
+
+### Tarefas pequenas pendentes
+
+- **`-p` nos comandos de túnel:** em `scripts/show-token.sh` e em `apps/web/src/lib/terminal-info.ts`,
+  reaproveitando a escolha de porta do instalador. Junto, duas sugestões do revisor: (a) em
+  `packages/security/tests/phase02-socket-porta-script.test.ts`, a função que roda a reversão
+  automática deve definir `PAAS_BACKUPS_MIGRATED=1`, como o helper `lib()`, para não varrer o `/etc`
+  real se o teste rodar como root; (b) a marca `/etc/paas/ssh-socket-port-written` continua depois
+  do `--confirm`.
+- **Testes do web estáveis:** `env-clear-import`, `security-step` e `test-email-card` (entre outros)
+  estouram o tempo sob carga e reprovam o pre-push; passam isolados. Merecem uma tarefa própria.
+
+### Lacunas de segurança triadas
+
+- Em andamento: `fix/mcp-chamada-interna` e `fix/mcp-argumentos-caminho`.
+- Depois da tarefa do limite de memória do e-mail: `fix/email-cabecalho-remetente`.
+- Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
+  `fix/banco-copy-programa` e um registro final no threat model.
 
 ### Pendências do Kelvin
 
