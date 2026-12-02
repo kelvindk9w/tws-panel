@@ -43,6 +43,13 @@ causada pelo teste pode aparecer como tentativa do app.
 | Remetente não permitido | O endereço de `MAIL_FROM_ADDRESS` não pertence à caixa do projeto. Use o endereço da caixa. |
 | Sem autenticação | O app tentou enviar sem usuário e senha. |
 
+O app recebeu `550 5.7.1` com um motivo sobre o cabeçalho `From` ou `Sender`? O servidor confere a própria
+mensagem: o endereço do `From` (e do `Sender`, se houver) precisa ser o mesmo de onde o app envia, e esse endereço
+precisa ser a caixa ou um alias dela. Faça o app usar `MAIL_FROM` no cabeçalho `From` e como remetente do envelope
+(veja [E-mail do projeto](prepare-project.md#e-mail-do-projeto)). Essa recusa acontece depois de a mensagem já ter
+sido avisada ao painel, então ela não aparece nesta lista: o envio aparece na seção de envios sem resultado de
+entrega e termina como **Sem confirmação**.
+
 ## 3. Por que nada chegou?
 
 Sem nenhum envio nas últimas 24 horas, a aba **Envios** mostra o cartão **Por que nada chegou?** com o que

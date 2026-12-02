@@ -675,6 +675,14 @@ Se o seu app envia e-mail, ative a aba **E-mail** do projeto (pede o [servidor d
 configurado). A cada deploy o painel entrega ao app `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`,
 `MAIL_FROM` e `MAIL_FROM_NAME` (o nome de exibição; se você não definir um, vale o nome do projeto).
 
+**O remetente é a própria caixa.** O servidor de e-mail só aceita a mensagem quando o endereço do cabeçalho
+`From` (e do `Sender`, se houver) é o mesmo endereço de onde o app envia (o remetente do envelope, `MAIL FROM`), e
+esse endereço precisa ser da caixa (a própria caixa ou um alias dela, como o `MAIL_FROM` que o painel entrega). O
+nome de exibição pode ser qualquer um, e maiúsculas ou minúsculas não fazem diferença. Fora disso, o servidor
+recusa a mensagem com `550 5.7.1` e um motivo curto, e o app recebe o erro na hora. A maioria das bibliotecas já
+usa o mesmo endereço nos dois lugares; se a sua define o remetente do envelope à parte (opção "return path" ou
+"sender"), use `MAIL_FROM` nela também.
+
 O seu app lê **outros nomes** (`MAIL_HOST`, `SMTP_SENHA`, `EMAIL_DE`)? Em **Ligar às variáveis do projeto**,
 escolha para cada nome do app o valor do e-mail que ele recebe. No compose, escreva o nome do app como
 obrigatória (por exemplo `MAIL_HOST: ${MAIL_HOST:?}`): a ligação conta como preenchida. A ligação vence um valor
