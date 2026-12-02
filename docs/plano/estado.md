@@ -172,9 +172,12 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   `deriveMcpSetupCredential` em `setup-token.ts` ficou desatualizado; o `x-setup-token` sobrou em
   `internal-call.ts`.
 
+- **Sugestão do revisor (MCP, argumentos de caminho):** "dois pontos" usado para `..` na mensagem e no
+  rótulo do teste `mcp-argumentos-id.test.ts:20`.
+
 ### Lacunas de segurança triadas
 
-- `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho` em andamento.
+- `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho`: integrada em 2026-12-02 (aprovada em `742191d4`; merge `1fefa21c55a291082c0c5adbbfe277ee0cb6cf98`).
 - Depois da tarefa do limite de memória do e-mail: `fix/email-cabecalho-remetente`.
 - Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
   `fix/banco-copy-programa` e um registro final no threat model.
