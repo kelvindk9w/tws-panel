@@ -37,6 +37,7 @@
   "testes": [
     "packages/deploy/tests/troca-sem-queda.docker-real.test.ts",
     "packages/deploy/tests/medidor-http.ts",
+    "packages/deploy/tests/medidor-http.test.ts",
     "packages/deploy/tests/blue-green.test.ts",
     "packages/deploy/tests/engine-troca-sem-queda.test.ts",
     "packages/deploy/tests/engine-deploy-interrompido.test.ts",
