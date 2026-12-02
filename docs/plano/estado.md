@@ -145,6 +145,16 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   publicada e conflito com as portas 80/443); na linha 203, a frase sobre o token precisa da
   ressalva "fora da instalação"; em `SECURITY.md:214`, a linha ficou longa.
 
+### Tarefas despachadas e integradas em 2026-12-02 (continuação)
+
+- A3 `feat/backup-so-banco-tela` despachada: tela do "Só o banco" (botão, selos, escolha padrão do
+  completo na restauração e textos).
+- `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público) em andamento.
+- `test/troca-sem-queda-docker-real`: integrada na `dev` (aprovada em `21e58192`, ciclo 3; merge
+  `1abf905f7a1a39653aec4c4b49ee7963486dc514`); fora da `sandbox` e da `main`. Medição: com a troca ligada, 0 falhas e no máximo cerca de
+  60 a 140 ms sem resposta; sem a troca, de 6 a 14 s de "Atualizando".
+- `chore/medidor-de-queda`: aprovada no ciclo 3, é a próxima integração.
+
 ### Tarefas pequenas pendentes
 
 - **`-p` nos comandos de túnel:** em `scripts/show-token.sh` e em `apps/web/src/lib/terminal-info.ts`,
