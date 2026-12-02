@@ -1,7 +1,7 @@
 /**
  * DeployEngine.recoverInterruptedDeploy — no boot, depois de um deploy que a atualização do painel matou:
- * religa o `-app-previous` do Next.js quando o container do projeto não está de pé; os demais tipos
- * (Dockerfile, estático) já tiveram o container antigo removido, então só se constata que o site está fora.
+ * religa o `-app-previous` do Next.js e do Dockerfile quando o container do projeto não está de pé; o estático
+ * já teve o container antigo removido, então só se constata que o site está fora.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@paas/core";
@@ -75,10 +75,41 @@ describe("recoverInterruptedDeploy", () => {
     expect(calls.some((a) => a[0] === "rename" || a[0] === "start" || a[0] === "rm")).toBe(false);
   });
 
-  it("Dockerfile: o antigo já foi removido — não há o que religar, o site está fora", async () => {
+  it("Dockerfile sem anterior guardado (primeiro deploy ou já removido): não há o que religar, o site está fora", async () => {
     respond = docker({});
     expect(await engine.recoverInterruptedDeploy(proj("dockerfile"), () => undefined)).toEqual({ outcome: "down" });
     expect(calls.some((a) => a[0] === "rename" || a[0] === "start")).toBe(false);
+  });
+
+  it("Dockerfile: o anterior guardado parado por ESTE deploy é religado, como no Next.js", async () => {
+    respond = docker({ exist: ["paas-loja-app-previous"] });
+    const logs: string[] = [];
+    const r = await engine.recoverInterruptedDeploy(proj("dockerfile"), (c) => logs.push(c), JOB_START);
+    expect(r.outcome).toBe("restored");
+    expect(calls).toContainEqual(["rename", "paas-loja-app-previous", "paas-loja-app"]);
+    expect(calls).toContainEqual(["start", "paas-loja-app"]);
+    expect(logs.join("")).toContain("religando-o");
+  });
+
+  it("Dockerfile: o anterior ainda rodando (caiu entre o rename e o stop) volta ao nome de sempre, sem parar nada", async () => {
+    respond = docker({ running: ["paas-loja-app-previous"], exist: ["paas-loja-app-previous"] });
+    expect(await engine.recoverInterruptedDeploy(proj("dockerfile"), () => undefined, JOB_START)).toEqual({ outcome: "running" });
+    expect(calls).toContainEqual(["rename", "paas-loja-app-previous", "paas-loja-app"]);
+    expect(calls.some((a) => a[0] === "start" || a[0] === "rm" || a[0] === "stop")).toBe(false);
+  });
+
+  it("Dockerfile: um anterior parado antes de o job começar é sobra de outro deploy e não é religado", async () => {
+    respond = docker({ exist: ["paas-loja-app-previous"], stoppedAt: "2026-10-01T00:00:00.000Z" });
+    const logs: string[] = [];
+    expect(await engine.recoverInterruptedDeploy(proj("dockerfile"), (c) => logs.push(c), JOB_START)).toEqual({ outcome: "down" });
+    expect(logs.join("")).toContain("não é deste deploy");
+    expect(calls.some((a) => a[0] === "rename" || a[0] === "start")).toBe(false);
+  });
+
+  it("Dockerfile com o app de pé: o anterior guardado não é mexido", async () => {
+    respond = docker({ running: ["paas-loja-app"], exist: ["paas-loja-app-previous"] });
+    expect(await engine.recoverInterruptedDeploy(proj("dockerfile"), () => undefined, JOB_START)).toEqual({ outcome: "running" });
+    expect(calls.some((a) => a[0] === "rename" || a[0] === "start" || a[0] === "rm")).toBe(false);
   });
 
   it("estático confere o container -web", async () => {

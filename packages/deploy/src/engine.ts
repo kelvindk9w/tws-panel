@@ -380,7 +380,7 @@ export class DeployEngine {
       throw new Error("Tipo de projeto desconhecido — rode a detecção antes do deploy.");
     }
 
-    this.swapped.delete(project.id);
+    this.keptPrevious.delete(project.id);
     this.restored.delete(project.id);
     onLog(`\n=== Etapa 1/5 · Ingestão do código (${project.ingestMode}) ===\n`);
     const src = await ingestCode(this.ctx, project, onLog);
@@ -511,8 +511,9 @@ export class DeployEngine {
     try {
       await this.proxyAndHealth(project, allProjects, upstream, onLog);
     } catch (err) {
-      // Next.js (ou Dockerfile com troca sem queda): o container antigo foi só parado; se o novo não fica de pé, o site volta como estava
-      if (type === "node-server" || (type === "dockerfile" && this.swapped.has(project.id))) {
+      // Next.js ou Dockerfile que guardou a versão anterior (pela troca sem queda ou parada graciosa): o container antigo
+      // foi só parado; se o novo não fica de pé, o site volta como estava
+      if (type === "node-server" || (type === "dockerfile" && this.keptPrevious.has(project.id))) {
         const restoredPort = await this.rollbackNodeServer(project, onLog);
         if (restoredPort !== null) this.restored.add(project.id);
         // a porta pode ter mudado neste deploy e o Caddy já aponta para a nova: volta para a da versão antiga
@@ -538,7 +539,8 @@ export class DeployEngine {
     if (type === "node-server") {
       delete project.servingPort;
       await this.finishNodeServer(project, onLog);
-    } else if (type === "dockerfile" && this.swapped.has(project.id)) {
+    } else if (type === "dockerfile" && this.keptPrevious.has(project.id)) {
+      // deploy bom: a versão anterior guardada (parada) não é mais necessária
       await run("docker", ["rm", "-f", this.previousName(project)]);
     }
     await this.leaveSharedProxyNetwork(project, onLog);
@@ -560,8 +562,12 @@ export class DeployEngine {
   /** Troca sem queda em curso: projeto → upstream temporário (`<slug>--next:<porta>`) que o Caddy usa enquanto ela durar. */
   private readonly swapUpstream = new Map<string, string>();
 
-  /** Projetos cujo deploy em andamento fez a troca sem queda (a anterior está guardada como `-previous`). */
-  private readonly swapped = new Set<string>();
+  /**
+   * Projetos cujo deploy em andamento guardou a versão anterior como `-previous` (parada): pela troca sem queda ou,
+   * sem ela, pela parada graciosa antes de subir a nova (runDockerfileContainer com keepPrevious). É o que diz ao
+   * Dockerfile que há para onde voltar se a nova falhar; o Next.js sempre tenta o rollback.
+   */
+  private readonly keptPrevious = new Set<string>();
   /** Projetos cujo último deploy falhou e religou a versão anterior (lido uma vez por `takeRestored`). */
   private readonly restored = new Set<string>();
 
@@ -2223,7 +2229,14 @@ export class DeployEngine {
     if (plan) {
       await this.runSwap(project, plan, allProjects!, onLog, port, () => this.runDockerfileContainer(project, image, onLog, extraEnv, timezone, { swap: plan }));
     } else {
-      await this.runDockerfileContainer(project, image, onLog, extraEnv, timezone);
+      // sem a troca: a versão no ar é parada com calma e guardada como `-previous`, como no Next.js; se a nova não
+      // subir (aqui) ou não ficar saudável (deployNow), ela volta
+      try {
+        await this.runDockerfileContainer(project, image, onLog, extraEnv, timezone, { keepPrevious: true });
+      } catch (err) {
+        if (this.keptPrevious.has(project.id) && (await this.rollbackNodeServer(project, onLog)) !== null) this.restored.add(project.id);
+        throw err;
+      }
     }
     return `${project.slug}:${port}`;
   }
@@ -2321,10 +2334,12 @@ export class DeployEngine {
     if (extra.swap) {
       // nada a tirar do ar: a atual segue atendendo até a nova responder
     } else if (extra.keepPrevious) {
-      // o antigo só é parado e renomeado: se o novo falhar, volta (rollbackNodeServer)
+      // o antigo só é parado (docker stop: SIGTERM e o prazo padrão, sem cortar o que está em curso) e renomeado:
+      // se o novo falhar, volta (rollbackNodeServer)
       const previous = this.previousName(project);
       await run("docker", ["rm", "-f", previous]);
       if ((await run("docker", ["rename", app, previous])).code === 0) {
+        this.keptPrevious.add(project.id);
         await run("docker", ["stop", previous], { timeoutMs: 120_000 });
         onLog("Container anterior parado e guardado até a nova versão responder (se ela falhar, ele é religado).\n");
       }
@@ -2652,7 +2667,7 @@ export class DeployEngine {
       );
     // sucesso: o passo final do deploy reaplica o upstream de sempre
     this.swapUpstream.delete(project.id);
-    this.swapped.add(project.id);
+    this.keptPrevious.add(project.id);
   }
 
   /** Deploy no ar e saudável: o container antigo (parado) sai, e só então a imagem anterior pode ser podada. */
@@ -2663,9 +2678,9 @@ export class DeployEngine {
 
   /**
    * Boot do painel, depois de um deploy que o reinício do painel interrompeu. Devolve o que de fato aconteceu com o site:
-   * - `restored`: o container novo não estava de pé e o anterior (guardado parado como `-app-previous`, Next.js) foi religado;
+   * - `restored`: o container novo não estava de pé e o anterior (guardado parado como `-app-previous`, Next.js e Dockerfile) foi religado;
    * - `running`: o container do projeto está rodando (nada a restaurar; a versão em execução pode ser a nova, não confirmada);
-   * - `down`: não há container rodando e não há anterior para religar (Dockerfile/estático já removeram o antigo): só um novo deploy resolve;
+   * - `down`: não há container rodando e não há anterior para religar (estático, que já removeu o antigo, ou anterior que não é deste job): só um novo deploy resolve;
    * - `skipped`: compose (o `up` não remove o que já roda), projeto parado de propósito ou sem tipo detectado.
    */
   async recoverInterruptedDeploy(
@@ -2720,7 +2735,7 @@ export class DeployEngine {
     return { outcome: "down" };
   }
 
-  /** O novo container não subiu ou o site não respondeu: remove o novo e religa o antigo. */
+  /** O novo container não subiu ou o site não respondeu: remove o novo e religa o antigo (Next.js e Dockerfile). */
   private async rollbackNodeServer(project: Project, onLog: LogFn): Promise<number | null> {
     const app = `${containerPrefix(project)}-app`;
     const previous = this.previousName(project);
