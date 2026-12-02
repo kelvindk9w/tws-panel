@@ -1,20 +1,21 @@
 {
   "id": "threat-model",
   "titulo": "Modelo de ameaças do TWS Panel",
-  "versao": "1.0",
-  "atualizadoEm": "2026-10-24",
-  "resumo": "Declaração explícita do que este sistema protege, do que não protege, e de quais privilégios ele exige para funcionar. Um painel PaaS precisa de acesso privilegiado ao host — não há como hospedar containers e configurar firewall sem isso. Este documento existe para que essa escolha seja informada, não descoberta depois.",
+  "versao": "2.0",
+  "atualizadoEm": "2026-12-02",
+  "resumo": "Declaração explícita do que este sistema protege, do que não protege, e de quais privilégios ele exige para funcionar. Um painel PaaS precisa de acesso privilegiado ao host — não há como hospedar containers e configurar firewall sem isso. Este documento existe para que essa escolha seja informada, não descoberta depois. Cada controle citado aponta para o código que o implementa; o que não foi achado no código não aparece como implementado.",
   "porQueEsteDocumentoExiste": [
-    "Projetos desta categoria (Coolify, Dokploy, CapRover, Dokku, Portainer) publicam SECURITY.md, mas nenhum publica modelo de ameaças.",
-    "Em 2026 vários deles sofreram divulgações públicas de falhas críticas — command injection com root, RCE via terminal web, credenciais fixas no instalador.",
-    "Quem avalia um PaaS self-hosted precisa saber o que está aceitando ANTES de instalar, não depois de uma CVE."
+    "Painéis PaaS self-hosted costumam publicar um SECURITY.md, mas raramente um modelo de ameaças que diga o que o produto aceita como risco.",
+    "Painéis desta categoria já tiveram divulgações públicas de falhas críticas — command injection com root, RCE via terminal web, credenciais fixas no instalador.",
+    "Quem avalia um PaaS self-hosted precisa saber o que está aceitando ANTES de instalar, não depois de uma CVE.",
+    "Quem contribui ou audita precisa de um mapa fiel: um modelo de ameaças desatualizado engana mais do que a ausência dele."
   ],
   "premissasDeConfianca": [
     {
       "id": "operador-unico",
       "premissa": "O painel tem uma única conta de administrador e não é multi-tenant.",
-      "implicacao": "Quem autentica no painel é tratado como dono da máquina. Não existe separação de privilégio entre usuários do painel porque não existem múltiplos usuários.",
-      "verificadoEm": "apps/server/src/services/user-store.ts (hasAdmin)"
+      "implicacao": "Quem autentica no painel é tratado como dono da máquina. Não existe separação de privilégio entre usuários do painel porque não existem múltiplos usuários. Programas e IAs entram só por tokens de API com escopo e alcance (ver token-api-abuso e mcp-abuso), nunca como uma segunda conta.",
+      "verificadoEm": "apps/server/src/services/user-store.ts (hasAdmin; create recusa com admin_exists se já existe conta)"
     },
     {
       "id": "host-confiavel",
@@ -24,7 +25,17 @@
     {
       "id": "rede-exposta",
       "premissa": "O painel pode estar exposto à internet pública.",
-      "implicacao": "A superfície HTTP é tratada como hostil: autenticação, rate limit e validação de entrada são obrigatórios em toda rota."
+      "implicacao": "A superfície HTTP é tratada como hostil: autenticação em toda rota fora do login, limite de tentativas e validação de entrada nas rotas que recebem dados."
+    },
+    {
+      "id": "codigo-hospedado-semi-confiavel",
+      "premissa": "O código dos projetos hospedados é do operador, mas pode ser invadido depois de publicado.",
+      "implicacao": "O painel não confia no que o projeto grava na própria pasta (git, compose, .env) nem deixa um projeto alcançar o painel ou outro projeto pela rede do Docker. Isso é isolamento por container e por rede no mesmo kernel, não uma sandbox."
+    },
+    {
+      "id": "ia-pode-ser-enganada",
+      "premissa": "Uma IA conectada por token de API ou pelo MCP age em nome do operador, mas pode ser enganada por texto malicioso (logs, repositórios, páginas).",
+      "implicacao": "O que uma IA pode fazer é limitado pelo escopo e pelo alcance do token, por uma lista fixa de rotas que nenhum token alcança e, no MCP, pela aprovação humana nas ações sensíveis. O texto que o painel devolve à IA é marcado como dado, não instrução, mas o painel não consegue impedir que a IA obedeça a ele."
     }
   ],
   "ativos": [
@@ -35,22 +46,37 @@
     },
     {
       "id": "credenciais-painel",
-      "descricao": "Senha do admin e cookies de sessão",
+      "descricao": "Senha do admin (hash argon2id), cookies e arquivo de sessões, segredo do 2FA (cifrado com AES-256-GCM, chave em data/two-factor-key) e códigos de recuperação (só o hash)",
       "criticidade": "critica"
     },
     {
       "id": "codigo-projetos",
-      "descricao": "Código-fonte dos projetos hospedados, incluindo segredos que contenham",
+      "descricao": "Código-fonte dos projetos hospedados e as variáveis de ambiente deles. No diretório de dados do painel as variáveis ficam cifradas (AES-256-GCM, chave em data/project-env-key); no deploy elas são gravadas em claro, com permissão 0600, nos arquivos de ambiente da pasta do projeto (paas.env, paas.up.env e o override do compose)",
+      "criticidade": "alta"
+    },
+    {
+      "id": "bancos-dos-projetos",
+      "descricao": "Os dados dos bancos PostgreSQL, MySQL e MariaDB dos projetos, que a aba Banco lê e altera como superusuário do banco",
       "criticidade": "alta"
     },
     {
       "id": "credenciais-email",
-      "descricao": "Senhas das caixas e adminSecret do servidor de e-mail",
+      "descricao": "Senhas das caixas e adminSecret do servidor de e-mail (em texto plano, ver segredos-texto-plano)",
       "criticidade": "alta"
     },
     {
       "id": "tokens-de-api",
-      "descricao": "Tokens de API (Configurações → Acesso por IA): cada um é uma credencial de longa duração que age como a conta dentro do seu escopo. Só o hash fica em data/api-tokens.json.",
+      "descricao": "Tokens de API (Configurações → Acesso por IA), usados também pelo MCP: cada um é uma credencial de longa duração que age como a conta dentro do seu escopo e do seu alcance. Só o hash SHA-256 fica em data/api-tokens.json.",
+      "criticidade": "alta"
+    },
+    {
+      "id": "credenciais-de-servicos",
+      "descricao": "Token da Cloudflare, token do GitHub, credenciais de repositório dos projetos, token do Telegram e chave secreta do destino S3/R2 dos backups. Ficam cifrados com AES-256-GCM, com a chave mestra em arquivo no mesmo diretório de dados.",
+      "criticidade": "alta"
+    },
+    {
+      "id": "backups",
+      "descricao": "As cópias de backup do painel e dos projetos. O backup do painel leva o diretório de dados inteiro (menos os próprios backups, api-tokens.json, o conteúdo dos envios de e-mail e as métricas por minuto): todas as chaves mestras junto com o que elas cifram, e os segredos que estão em texto plano. A cópia na VPS é sempre sem senha; a cópia externa (S3/R2) é cifrada quando a cifra está ligada (o padrão).",
       "criticidade": "alta"
     },
     {
@@ -70,41 +96,64 @@
       "privilegio": "Socket do Docker montado com leitura e escrita no container do painel",
       "porQue": "Sem ele o painel não consegue criar, parar ou inspecionar os containers dos projetos.",
       "consequencia": "Acesso ao socket do Docker é equivalente a root no host. Isto é uma propriedade do Docker, não uma falha do painel: qualquer processo que fale com o socket pode montar o sistema de arquivos do host num container e escrever nele.",
-      "mitigacaoPossivel": "Nenhuma que preserve a função. O hardening do container do painel (usuário não-root, cap_drop ALL, read_only) reduz outras superfícies, mas não altera esta.",
-      "onde": "docker-compose.yml"
+      "mitigacaoPossivel": "Nenhuma que preserve a função. O hardening do container do painel (usuário não-root, no-new-privileges, cap_drop ALL, rootfs read_only, porta publicada só em 127.0.0.1) reduz outras superfícies, mas não altera esta. O socket nunca é exposto por TCP. As imagens que o painel roda são fixadas por digest, e um projeto não pode regravar as tags delas.",
+      "onde": "docker-compose.yml, Dockerfile, packages/core/src/images.ts"
+    },
+    {
+      "id": "ponte-do-host",
+      "privilegio": "Execução de comandos como root no host por um container auxiliar descartável e privilegiado (--privileged --pid=host, imagem alpine fixada por digest) que entra nos namespaces do PID 1 com nsenter",
+      "porQue": "O painel roda dentro de um container e precisa agir na VPS real: varredura de segurança, fases de hardening, linha de base do monitoramento, troca do fuso horário, leitura do journal (logs do servidor), gestão de acesso à VPS (chaves SSH, senha Linux, desbloqueio no fail2ban) e o buildx do Docker. O painel NÃO usa SSH para chegar ao host: não há cliente SSH no código.",
+      "consequencia": "Cada comando da ponte roda como root no host. Um erro na validação de um parâmetro seria execução de comando como root.",
+      "mitigacaoPossivel": "Lista fechada de comandos permitidos (isAllowedHostCommand): os comandos com parâmetro são reconstruídos a partir de valores validados e comparados byte a byte com o pedido; segredos (senha Linux) vão pela entrada padrão, nunca na linha de comando; comandos auditados (hardening.host-exec, access.host-exec, monitor.host-exec, timezone.host-exec; a leitura do journal é registrada como server-logs.read). A imagem do helper pode ser trocada por PAAS_HOST_HELPER_IMAGE (aí o digest deixa de valer) e é baixada sozinha se estiver ausente.",
+      "onde": "packages/security/src/host-bridge.ts, packages/security/src/runner.ts, packages/security/src/host-access.ts, packages/security/src/host-journal.ts, packages/security/src/host-buildx.ts, packages/core/src/images.ts"
     },
     {
       "id": "terminal-host",
       "privilegio": "Terminal web com PTY no host, via container helper privilegiado com PidMode host e nsenter",
-      "porQue": "O wizard de hardening precisa executar comandos no host, e o operador precisa ver exatamente o que é executado em seu nome.",
-      "consequencia": "Uma sessão autenticada do painel é um shell root na VPS, sem allowlist de comandos. Deliberadamente, o conteúdo digitado NÃO é auditado (evita capturar senhas), o que significa que o abuso não deixa rastro granular.",
-      "mitigacaoPossivel": "Exigir sessão autenticada (implementado), timeout de ociosidade (implementado, 30 min por padrão), terminal desligado por padrão depois do setup e habilitado só com senha + 2FA (+ código por e-mail), por sessão, por até 30 min e com desligamento após 15 min sem digitar, com alerta por e-mail ao dono (implementado).",
-      "onde": "apps/server/src/services/docker-socket.ts"
+      "porQue": "O operador precisa de um shell na VPS pela interface e de ver exatamente o que o painel executa em seu nome durante o hardening.",
+      "consequencia": "Uma sessão do painel com o terminal habilitado é um shell na VPS, sem allowlist de comandos. O usuário do shell é escolhido na instalação (PAAS_TERMINAL_USER): root, ou um usuário comum em que o que precisa de root passa por sudo com senha (modo 'senha') ou roda pela ponte do host, auditado (modo 'segundo-plano'). Sem resposta na instalação, o terminal abre como root. O conteúdo digitado NÃO é auditado (evita capturar senhas), então o abuso não deixa rastro granular; a saída do PTY, que inclui o eco do que foi digitado, passa pelo log do container helper enquanto ele existe. O PTY é único para o painel inteiro: quem habilita o terminal depois reencontra o mesmo shell e o histórico.",
+      "mitigacaoPossivel": "Token de API nunca abre o terminal (rotas na lista de exclusão e recusa no WebSocket). Depois do setup o terminal fica desligado por padrão e só abre para a sessão que se reautenticou com senha + 2FA (obrigatório) + código por e-mail (só se essa opção estiver ligada), por até 30 min (configurável de 1 min a 2 h), cortando o acesso após 15 min sem digitar (configurável); o dono recebe alerta por e-mail quando o envio de e-mail está disponível (sem ele, fica só a auditoria). Origem cruzada é recusada no WebSocket. O PTY é encerrado após 30 min de ociosidade (contada por entrada e saída). Antes do fim do setup, o setup token abre o terminal sem habilitação.",
+      "onde": "apps/server/src/services/docker-socket.ts, apps/server/src/services/terminal-service.ts, apps/server/src/services/terminal-gate.ts, apps/server/src/routes/terminal.ts, apps/server/src/routes/terminal-access.ts, apps/server/src/config.ts"
     },
     {
       "id": "execucao-hardening",
-      "privilegio": "Execução de scripts de hardening no host (SSH, firewall, atualizações)",
+      "privilegio": "Execução, pela ponte do host, dos scripts de hardening em fases: 00 atualizações, 01 usuário não-root, 02 SSH, 03 firewall (UFW), 04 prevenção de intrusão, 05 minimização de pacotes, 06 auditoria e detecção, 07 endurecimento adicional",
       "porQue": "É a função central do produto: transformar uma VPS recém-criada em máquina endurecida.",
       "consequencia": "Um erro nesses scripts pode derrubar o acesso SSH do operador à própria máquina.",
-      "mitigacaoPossivel": "Dry-run, confirmação explícita de acesso nas fases de risco e rollback agendado no alvo (todos implementados).",
-      "onde": "packages/security/src/executor.ts, scripts/hardening/"
+      "mitigacaoPossivel": "Dry-run em toda fase; nas fases que mexem no acesso (02 e 03, e a 01 quando agenda a reversão) o script agenda no próprio host a reversão automática (padrão de 300 s, com at ou um processo destacado) e o painel só a cancela quando o operador confirma o acesso na tela (o painel não testa sozinho se o SSH novo funciona); botão para desfazer na hora; modo manual que mostra os comandos para copiar. Aplicar e confirmar aceitam token com escopo admin.",
+      "onde": "packages/security/src/executor.ts, packages/core/src/security.ts, scripts/hardening/lib.sh, scripts/hardening/, apps/server/src/routes/security.ts"
+    },
+    {
+      "id": "montagens-do-host",
+      "privilegio": "Montagens somente leitura de arquivos do host no container do painel: /proc, /sys/fs/cgroup, /etc/os-release, /etc/hostname e /etc/localtime",
+      "porQue": "Monitoramento de recursos sem agente, identificação da máquina e fuso horário da VPS.",
+      "consequencia": "Um processo do container do painel enxerga a lista de processos do host. Como o painel já tem o socket do Docker, o risco adicional é pequeno.",
+      "mitigacaoPossivel": "Montagens :ro e leitura de uma lista fixa de arquivos numéricos (ver metricas-montagens-do-host).",
+      "onde": "docker-compose.yml, apps/server/src/services/metrics-sources.ts, apps/server/src/services/system-info.ts"
     }
   ],
   "dentroDoEscopo": [
     {
       "id": "auth-bypass",
       "ameaca": "Acessar a API sem autenticação",
-      "controle": "Guarda global que exige setup token durante a instalação e sessão depois (estado do setup ilegível = 503, nunca 'instalação nova'); cookie assinado com HMAC, SameSite=Strict e __Host- em HTTPS; escrita de outro site/origem recusada (Sec-Fetch-Site/Origin); rate limit de login por IP (IPv6 agrupado por /64) com a tentativa reservada antes da senha e lockout progressivo; bloqueio por conta no código de 6 dígitos do 2FA (5 erros → 5 min, dobrando até 24 h, em disco), aviso ao dono na Auditoria/Alertas quando a senha certa chega sem o código certo, limite por conta nas rotas com sessão aberta; X-Forwarded-For só do Caddy.",
-      "onde": "apps/server/src/plugins/auth.ts",
+      "controle": "Guarda global que exige o setup token (comparado em tempo constante) durante a instalação e sessão depois; estado do setup ilegível = 503, nunca 'instalação nova'. Cookie <id>.HMAC-SHA256 conferido em tempo constante, httpOnly, SameSite=Strict, Secure e prefixo __Host- em HTTPS, validade de 12 h, sessões em disco e revogáveis. Escrita de outro site/origem recusada (Sec-Fetch-Site/Origin; ALLOWED_ORIGINS libera origens extras). Login limitado por IP (IPv6 agrupado por /64): 5 falhas em 60 s, a tentativa reservada antes de conferir a senha, bloqueio de 1 min dobrando até 30 min, em memória (reiniciar o painel zera). Senha em argon2id, com hash falso para usuário inexistente e 401 genérico. 2FA (TOTP) opcional: segredo cifrado, o mesmo código não vale duas vezes, bloqueio por conta no código de 6 dígitos (5 erros → 5 min, dobrando até 24 h, em disco) e aviso ao dono na Auditoria e nos Alertas quando a senha certa chega com o código ausente, errado ou bloqueado. Rotas que pedem senha ou código com a sessão já aberta: limite por IP e por sessão (não por conta, para um atacante não bloquear o dono). X-Forwarded-For só aceito do loopback e do container do Caddy. Limite global de 200 pedidos/min por IP, cabeçalhos do Helmet com CSP e Cache-Control: no-store na API.",
+      "onde": "apps/server/src/plugins/auth.ts, apps/server/src/services/session-store.ts, apps/server/src/services/same-origin.ts, apps/server/src/services/login-limiter.ts, apps/server/src/services/two-factor.ts, apps/server/src/services/login-watch.ts, apps/server/src/services/action-guard.ts, apps/server/src/services/trusted-proxies.ts, apps/server/src/app.ts",
+      "estado": "implementado"
+    },
+    {
+      "id": "reautenticacao-acoes-sensiveis",
+      "ameaca": "Uma sessão roubada (cookie) usada para ações que dão acesso duradouro à máquina",
+      "controle": "Confirmação de identidade na hora: senha, código do 2FA e, se o dono ligou essa opção, um código de 6 dígitos por e-mail (10 min, uso único, preso à sessão e à ação). Com 2FA OBRIGATÓRIO: acesso à VPS (chaves SSH, senha Linux, fail2ban), habilitar o terminal, override e dispensa de guardrail, buildx, liberar a edição do banco, restaurar de arquivo enviado e aplicar a fase 01 com chave SSH. Com senha e 2FA só se estiver ligado: criar ou ampliar token de API, ligar o MCP e aprovar pedidos dele, conectar a Cloudflare, liberar a conta do GitHub para um projeto, restaurar backup e restaurar o painel. Recomeçar o assistente pede senha + 2FA + texto de confirmação. Trocar a senha encerra as outras sessões e fecha o terminal. Um e-mail avisa o dono quando o acesso muda (chave SSH, senha Linux, desbloqueio, token criado, 2FA desligado, novos códigos de recuperação), quando o envio de e-mail está disponível. A recuperação de senha ou 2FA perdidos não tem rota pública: só pelos scripts na própria VPS.",
+      "onde": "apps/server/src/services/confirm-identity.ts, apps/server/src/services/email-code.ts, packages/core/src/access.ts, apps/server/src/routes/access.ts, scripts/reset-senha.sh, scripts/reset-2fa.sh",
       "estado": "implementado"
     },
     {
       "id": "injecao-comando",
       "ameaca": "Executar comando arbitrário no host através de entrada do usuário",
-      "controle": "Comandos executados com array de argumentos (sem shell); allowlist de esquema na URL de repositório, que bloqueia o transporte ext:: do git; allowlist de caracteres em nome de branch; validação de hostname em domínios.",
-      "onde": "packages/deploy/src/exec.ts, apps/server/src/services/deploy-service.ts",
-      "estado": "implementado em 2026-08-24",
-      "historico": "Antes desta data, a URL de repositório não era validada e o transporte ext:: permitia execução de comando arbitrário. Corrigido com teste de regressão em apps/server/tests/deploy-validation.test.ts."
+      "controle": "Comandos executados com array de argumentos (sem shell); allowlist de esquema na URL de repositório (https://, ssh:// ou git@host:caminho), que bloqueia o transporte ext:: do git e valores que começam com '-'; allowlist de caracteres em nome de branch; validação de hostname em domínios. O git do painel roda com um repositório fora da pasta que o projeto consegue gravar (repo.git), com hooks e fsmonitor desligados, protocol.ext.allow=never, sem a configuração do sistema nem a do usuário, e as chaves do repo.git/config que executariam programa ou trocariam a origem são removidas antes de cada ingestão.",
+      "onde": "packages/deploy/src/exec.ts, packages/deploy/src/git-safe.ts, apps/server/src/services/deploy-service.ts",
+      "estado": "implementado em 2026-08-24, reforçado depois (git-safe)",
+      "historico": "Antes de 2026-08-24, a URL de repositório não era validada e o transporte ext:: permitia execução de comando arbitrário. Corrigido com teste de regressão em apps/server/tests/deploy-validation.test.ts."
     },
     {
       "id": "injecao-configuracao",
@@ -116,36 +165,87 @@
     {
       "id": "entrada-malformada",
       "ameaca": "Corpo, parâmetro ou querystring malformados chegando à lógica de negócio",
-      "controle": "Schema de validação em toda rota que recebe entrada, com coerção de tipos e remoção de propriedades desconhecidas DESLIGADAS — o schema recusa, não conserta. Erro padronizado que nomeia o campo sem expor o jargão do validador.",
-      "onde": "apps/server/src/routes/, apps/server/src/ajv-options.ts",
+      "controle": "Schema de validação nas rotas que recebem corpo, parâmetros ou querystring, com coerção de tipos e remoção de propriedades desconhecidas DESLIGADAS — o schema recusa, não conserta. Erro padronizado que nomeia o campo sem expor o jargão do validador. Algumas rotas de escrita sem corpo (logout, iniciar e parar o servidor de e-mail, ligar e desligar o webmail, entre outras) não declaram schema.",
+      "onde": "apps/server/src/routes/, apps/server/src/ajv-options.ts, apps/server/src/plugins/error-handler.ts",
       "estado": "implementado em 2026-08-24"
     },
     {
       "id": "vazamento-segredo-log",
       "ameaca": "Segredos aparecendo em logs ou respostas",
-      "controle": "Redact do pino em cabeçalhos de autorização e cookies; o serializador de req (log-config.ts) troca o valor de ?token= (e similares) por [redacted] na URL, inclusive no aviso de validação do error handler; senha nunca retornada; input do terminal nunca auditado.",
-      "onde": "apps/server/src/app.ts",
+      "controle": "Redact do pino nos cabeçalhos Authorization, x-setup-token e Cookie; o serializador de req troca por [redacted] o valor de token, access_token, password, code, secret e similares na URL, e qualquer tws_pat_ em qualquer parte dela, inclusive no aviso de validação do error handler; senha e segredos do 2FA nunca retornados; input do terminal nunca auditado; a página Logs do servidor mascara os segredos do painel e responde 503 se não conseguir lê-los; o MCP remove tokens da saída e mascara os valores das variáveis do projeto nos logs que devolve (sem conseguir ler os valores, o log não sai). A auditoria registra 'token:<nome>', nunca o valor, e as ações da aba Banco sem o texto SQL.",
+      "onde": "apps/server/src/log-config.ts, apps/server/src/plugins/error-handler.ts, apps/server/src/services/panel-secrets.ts, apps/server/src/services/mcp-protocol.ts",
       "estado": "implementado"
     },
     {
       "id": "deploy-inseguro",
       "ameaca": "Deploy de código com segredos versionados ou configuração perigosa de container",
-      "controle": "Guardrails que varrem o código antes do deploy e bloqueiam com relatório, exigindo override explícito.",
-      "onde": "packages/deploy/src/rules.ts",
+      "controle": "Guardrails sobre o compose e o código antes do deploy, em três níveis. Bloqueiam (block): porta de banco publicada no host, credenciais triviais, container privilegiado (privileged em qualquer forma, cap_add, devices, security_opt, sysctls, docker.sock, use_api_socket, gpus, runtime), namespaces do host ou de outro container, bind mount fora da pasta do projeto, volume ou rede externos ou de outro projeto, build/env_file/segredo fora da pasta do projeto e campo do compose fora da lista conhecida. Esses bloqueios só passam com override explícito de uma pessoa na tela (senha + 2FA obrigatório), auditado; nenhum token de API passa o override. As regras de isolamento do painel (imagem do painel, sequestro de rede, nome reservado, recurso do painel) bloqueiam SEM override. Segredo versionado no código e serviço de desenvolvimento (Mailhog, phpMyAdmin, Adminer, pgAdmin...) são apenas avisos (warn): não impedem o deploy.",
+      "onde": "packages/deploy/src/rules.ts, packages/deploy/src/compose-model.ts, packages/deploy/src/guardrails.ts, apps/server/src/services/guardrail-dismissals.ts",
       "estado": "implementado"
+    },
+    {
+      "id": "isolamento-entre-projetos",
+      "ameaca": "Um projeto invadido alcançar pela rede do Docker o painel, o banco ou o cache de outro projeto",
+      "controle": "Cada projeto tem a própria rede de proxy (paas-proxy-<slug>, uma /26 da faixa PAAS_PROXY_SUBNET_POOL, padrão 10.214.0.0/16), em que entram só ele e o Caddy. Cada projeto com e-mail tem a própria rede de e-mail (paas-mail-<slug>, interna, uma /26 da faixa PAAS_MAIL_SUBNET_POOL, padrão 10.213.0.0/16), em que entram só os containers dele e o servidor de e-mail; serviços de banco e cache ficam fora dela (a não ser que o projeto peça com o rótulo tws.mail=true). O compose de um projeto não pode declarar as redes do painel nem as de outro projeto (bloqueio sem override). A caixa de teste (Mailpit) usa redes internas por projeto, sem relay. Instalações antigas são migradas da rede de e-mail compartilhada. Entre projetos sobra o caminho de qualquer visitante: HTTP pelo Caddy.",
+      "onde": "packages/core/src/proxy-network.ts, packages/core/src/mail-network.ts, packages/deploy/src/engine.ts, apps/server/src/services/mail-network-migration.ts, apps/server/src/services/mail-test-docker.ts, apps/server/tests/deploy-mail-network-per-project.test.ts",
+      "estado": "implementado (isolamento por rede no mesmo kernel; não é sandbox)"
     },
     {
       "id": "token-api-abuso",
       "ameaca": "Token de API vazado, adivinhado ou usado além do que foi concedido (inclusive por uma IA enganada por texto malicioso)",
-      "controle": "256 bits sorteados, só o SHA-256 em disco (0600) e comparação em tempo constante contra todos os registros; valor mostrado uma vez e só no cabeçalho Authorization (token na URL é recusado e removido do log); escopo read/write/admin por rota e lista de exclusão fixa que nenhum escopo alcança (terminal, reinício do assistente, senha/2FA, senhas de backup e de caixas, valores de variáveis, tokens de serviços, gestão de tokens, restaurar o painel), com teste sobre todas as rotas e negação em execução de rota não classificada; campos que mudam o que roda (repositório, branch, domínio, proxy) e criar projeto exigem admin; só sessão humana (senha + código do 2FA) cria e revoga; validade padrão de 30 dias (máximo 1 ano), revogação imediata, revogação em massa ao trocar a senha ou recomeçar o assistente; cookie ignorado quando há Bearer e nenhum cookie emitido a token; mesma guarda de origem do CSRF; resposta idêntica para token inexistente, vencido e revogado e bloqueio por IP; auditoria como token:<nome>, nunca o valor.",
-      "onde": "apps/server/src/plugins/auth.ts, apps/server/src/services/api-token-store.ts, apps/server/src/services/token-policy.ts, apps/server/src/routes/api-tokens.ts",
-      "estado": "implementado (Fase 0 do plano MCP)"
+      "controle": "256 bits sorteados, só o SHA-256 em disco (0600) e comparação em tempo constante contra todos os registros; valor mostrado uma vez e só no cabeçalho Authorization (token na URL é recusado e removido do log); no máximo 20 tokens ativos. Escopo read/write/admin por rota e alcance (o painel inteiro, uma lista de projetos ou só os domínios dinâmicos de projetos): projeto fora do alcance responde o mesmo 404 de um inexistente. Lista de exclusão fixa que nenhum escopo alcança (entre outros: terminal, setup e reinício do assistente, login/senha/2FA/código por e-mail, acesso à VPS, aba Banco, ligar o MCP e aprovar pedidos, gestão de tokens, senha e destino dos backups, toda restauração, valores de variáveis, senhas e credenciais de caixas, tokens do GitHub/Cloudflare/Telegram, chave privada de certificado, logs do servidor, dispensa de guardrail, limpeza do Docker), com teste sobre todas as rotas e negação em execução de rota não classificada; o override de guardrail é recusado no corpo do pedido. Campos que mudam o que roda (repositório, branch, domínio, proxy) e criar projeto exigem admin. Só uma pessoa logada cria e revoga: criar e ampliar pedem senha (+ 2FA e código por e-mail, se ligados); revogar pede só a sessão. Validade padrão de 30 dias, de 1 hora a 1 ano, ou 'ilimitado' com confirmação explícita de quem cria; revogação imediata e em massa ao trocar a senha ou recomeçar o assistente. Cookie ignorado quando há Bearer e nenhum cookie emitido a token; mesma guarda de origem do CSRF; resposta idêntica para token inexistente, vencido e revogado, com bloqueio por IP; arquivo de tokens ilegível = 503 (falha fechada); auditoria como token:<nome>, nunca o valor.",
+      "onde": "apps/server/src/plugins/auth.ts, apps/server/src/services/api-token-store.ts, apps/server/src/services/token-policy.ts, apps/server/src/services/token-policy-table.ts, apps/server/src/routes/api-tokens.ts, packages/core/src/api-tokens.ts, apps/server/tests/token-policy-rotas.test.ts",
+      "estado": "implementado"
+    },
+    {
+      "id": "mcp-abuso",
+      "ameaca": "Uma IA conectada pelo MCP (/mcp) fazer mais do que o operador quis, por erro ou por prompt injection",
+      "controle": "O /mcp vem desligado (responde 404) e só uma pessoa logada o liga, com senha (+ 2FA se ligado); desligar apaga aprovações e sessões abertas. Ele aceita só token de API no cabeçalho Authorization, e cada ferramenta chama a rota HTTP real com o mesmo token: valem o escopo, o alcance, a lista de exclusão, a validação e os limites das rotas. São 26 ferramentas numa lista fechada, nenhuma apaga nada e nenhuma mexe no banco. As ações sensíveis (mudar domínio, branch ou proxy de um projeto, gravar variáveis, recriar um projeto, aplicar hardening de verdade) pedem aprovação de uma pessoa na tela do painel (senha + 2FA se ligado), válida uma vez para o mesmo token, a mesma ferramenta e os mesmos argumentos, por 10 minutos; aplicar hardening exige ainda a opção do token para isso. Cada token tem a opção 'dispensar aprovação', desligada por padrão (ligar pede reautenticação). Ler valores de variáveis exige a opção do token para isso. Entrada validada contra o schema de cada ferramenta antes de executar; corpo até 1 MiB; 120 pedidos/min por token. Contra prompt injection, o servidor avisa a IA que o texto devolvido é dado não confiável, remove tokens da saída, mascara valores de variáveis nos logs e corta a saída em 60.000 caracteres. Na instalação, PAAS_MCP_SETUP_LEVEL entrega à IA uma credencial derivada do setup token (HMAC, arquivo 0600) que vale só no /mcp e deixa de valer quando a conta é criada; nesse modo toda ação sensível é negada.",
+      "onde": "apps/server/src/routes/mcp.ts, apps/server/src/routes/mcp-admin.ts, apps/server/src/services/mcp-protocol.ts, apps/server/src/services/mcp-tools.ts, apps/server/src/services/mcp-approvals.ts, apps/server/src/services/mcp-validate.ts, apps/server/src/services/mcp-settings.ts, apps/server/src/services/setup-token.ts",
+      "estado": "implementado; ver token-sem-confirmacao-humana para o que ainda roda sem aprovação"
+    },
+    {
+      "id": "aba-banco",
+      "ameaca": "Ler ou destruir os dados de um banco de projeto pela aba Banco, ou usá-la para executar comando",
+      "controle": "PostgreSQL, MySQL e MariaDB, por docker exec no container do banco: o SQL vai pela entrada padrão, nunca pela linha de comando, sem shell no host, e o nome do banco é validado. Consulta de leitura: basta a sessão; um analisador recusa escrita, INTO e funções com efeito colateral, e o próprio banco impõe o somente-leitura (transação READ ONLY), com limites de tamanho, linhas, tempo e simultaneidade. Escrita, esvaziar, zerar e os comandos do framework (lista fechada de três comandos do Laravel): só depois de liberar a edição com senha + 2FA obrigatório (+ código por e-mail, se ligado), para uma sessão e um projeto, em memória, com janela padrão de 30 min renovada a cada uso; a liberação pede a escolha entre backup completo ou nenhum, e falha se o backup falhar. Zerar e migrate:fresh pedem o nome do projeto digitado. Nenhum token de API nem o MCP alcança a aba. Auditoria de cada ação, sem o texto SQL. O painel não oferece Adminer nem outra interface web de banco; um projeto que traga uma no compose recebe só um aviso do guardrail.",
+      "onde": "apps/server/src/routes/project-database.ts, apps/server/src/services/database-service.ts, apps/server/src/services/database-docker.ts, apps/server/src/services/database-sql.ts, apps/server/src/services/database-sql-script.ts, apps/server/src/services/database-unlock.ts, packages/core/src/database.ts",
+      "estado": "implementado. Risco aceito: com a edição liberada o SQL é livre e roda como superusuário do banco, inclusive recursos do banco que executam programas dentro do container dele; a leitura roda com a mesma credencial e basta a sessão."
+    },
+    {
+      "id": "backups-e-restauracao",
+      "ameaca": "Vazamento de um backup, ou uma restauração usada para plantar arquivos ou reverter segredos",
+      "controle": "A cópia externa (S3/R2) é um .7z cifrado com AES-256 a partir da senha dos backups, com os nomes dos arquivos cifrados; a senha vai ao 7-Zip pela entrada padrão. A cifra vem ligada por padrão e, sem senha, a cópia externa não é enviada. A senha dos backups e a chave secreta do destino ficam guardadas cifradas (AES-256-GCM) e a senha só é revelada com a senha de login. Os certificados e a conta ACME do Caddy só entram na cópia externa cifrada. Restaurar de arquivo enviado: só pessoa logada, senha + 2FA obrigatório e o nome do projeto digitado; até 10 GB; formato reconhecido pelos bytes; SQL com comandos do cliente recusado; caminhos com '..', links simbólicos, links duros e arquivos especiais recusados. Restaurar o painel: senha (+ 2FA se ligado) e palavra de confirmação, troca na subida seguinte com cópia de antes, e api-tokens.json preservado (um token revogado não volta). Nenhum token de API alcança restauração, senha ou destino.",
+      "onde": "apps/server/src/services/backup-service.ts, apps/server/src/services/backup-archive.ts, apps/server/src/services/backup-s3.ts, apps/server/src/services/backup-docker.ts, apps/server/src/services/upload-restore.ts, apps/server/src/services/upload-restore-format.ts, apps/server/src/services/panel-restore.ts, apps/server/src/routes/upload-restore.ts, apps/server/src/routes/backups.ts",
+      "estado": "implementado; ver backup-local-sem-senha"
+    },
+    {
+      "id": "email-servidor",
+      "ameaca": "Abuso do servidor de e-mail: força bruta nas senhas das caixas pelas portas públicas, uso da API de administração, falsificação do aviso de envio",
+      "controle": "As portas de e-mail (25, 465, 587, 143 e 993) são publicadas na internet; TLS implícito na 465 e na 993. A API de administração só é publicada em 127.0.0.1 do host e só aceita a rede de administração do painel (allowed-endpoint); projetos e webmail recebem 403. O aviso de envio (porta interna 9100, nunca publicada) só aceita o IP do container do servidor de e-mail e um Bearer derivado do adminSecret (HMAC, tempo constante), com limites de taxa e sem log. O webmail fica atrás do Caddy, sem porta publicada, com cap_drop ALL e bloqueio do IP que erra a senha 10 vezes em 10 minutos. O painel NÃO configura limite próprio de tentativas de login nas portas SMTP/IMAP, nem exige STARTTLS nas portas 587 e 143, nem restringe o remetente à caixa de cada projeto: nesses pontos vale o comportamento padrão do servidor de e-mail. A reputação do IP e do domínio é verificada uma vez por dia em listas públicas, com alerta.",
+      "onde": "packages/mailer/src/server.ts, packages/mailer/src/admin-access.ts, apps/server/src/services/mail-send-hook-server.ts, apps/server/src/services/webmail-service.ts, packages/mailer/src/blacklist.ts, apps/server/src/services/mail-reputation-service.ts",
+      "estado": "parcial: o que depende do servidor de e-mail não é configurado pelo painel"
+    },
+    {
+      "id": "dominios-dinamicos-ask",
+      "ameaca": "Esgotar a cota de certificados do Let's Encrypt, ou obter certificado para um nome que não é do operador, pelos domínios dinâmicos (TLS sob demanda)",
+      "controle": "O Caddy pergunta ao painel antes de emitir (porta interna 9101, nunca publicada): só endereços privados ou loopback, segredo na URL comparado em tempo constante, só GET /caddy/ask, falha fechada, limites de taxa e nenhum log. Só autoriza nome cadastrado num projeto existente (ou um nível abaixo de um sufixo com 'aceitar qualquer subdomínio', desligado por padrão), que não seja um site fixo do painel, e cujo DNS aponte para o IP público da própria VPS; tetos por projeto, por hora e por semana, a janela semanal em disco. Detalhes e riscos residuais em SECURITY.md.",
+      "onde": "apps/server/src/services/dynamic-ask-server.ts, apps/server/src/services/dynamic-domains.ts, apps/server/src/services/dynamic-dns-check.ts, packages/core/src/dynamic-domains.ts",
+      "estado": "implementado"
+    },
+    {
+      "id": "acesso-a-vps",
+      "ameaca": "Uma sessão do painel ser usada para tomar ou trancar o acesso SSH da VPS",
+      "controle": "Chaves SSH, senha Linux do usuário de administração e desbloqueio de IP no fail2ban passam pela ponte do host com comandos da lista fechada (a senha só pela entrada padrão, sem quebra de linha nem NUL; IP validado); toda escrita pede senha + 2FA obrigatório (+ código por e-mail, se ligado), é auditada e avisa o dono por e-mail; a última chave nunca é removida; nenhum token alcança essas rotas.",
+      "onde": "apps/server/src/services/access-service.ts, apps/server/src/routes/access.ts, packages/security/src/host-access.ts",
+      "estado": "implementado"
     },
     {
       "id": "metricas-montagens-do-host",
       "ameaca": "Ler pelo /proc do host algo que não devia (linha de comando e variáveis de processos, que podem trazer segredos) ou usar a montagem para escapar",
       "controle": "Montagens :ro; o código lê só uma lista fixa de arquivos numéricos (stat, meminfo, vmstat, loadavg, uptime, diskstats, pressure/*, 1/net/dev, <pid>/net/dev, e cpu.stat/memory.*/io.stat dos cgroups), nunca cmdline, environ ou maps; id de container (hex) e PID (inteiro) validados antes de virar caminho e nunca vêm de pedido; leituras com teto de bytes e de linhas e parsers lineares; o painel já tem o socket do Docker (equivalente a root), então o risco adicional é pequeno. Token limitado a projetos não vê o consumo da VPS sem a opção explícita 'pode ver o monitoramento da VPS'.",
-      "verificadoEm": "docker-compose.yml, apps/server/src/services/metrics-sources.ts, apps/server/tests/metrics-compose.test.ts, apps/server/tests/metrics-sources.test.ts"
+      "onde": "docker-compose.yml, apps/server/src/services/metrics-sources.ts, apps/server/src/services/token-policy.ts",
+      "verificadoEm": "apps/server/tests/metrics-compose.test.ts, apps/server/tests/metrics-sources.test.ts",
+      "estado": "implementado"
     }
   ],
   "foraDoEscopo": [
@@ -157,13 +257,13 @@
     {
       "id": "acesso-local",
       "naoProtegemosContra": "Quem tem shell no host, acesso ao volume de dados, snapshot da VPS ou backup",
-      "porQue": "Os arquivos de dados são protegidos por permissão de sistema (0600), não por criptografia. Um backup vazado expõe o conteúdo.",
-      "situacaoAtual": "Senhas de caixas de e-mail e o adminSecret do servidor de e-mail estão em texto plano. Corrigir isso está pendente e é considerado dívida de segurança conhecida."
+      "porQue": "Os arquivos de dados são protegidos por permissão de sistema (0600). Parte dos segredos é cifrada, mas a chave mestra de cada grupo fica no mesmo diretório de dados: a cifra protege contra o vazamento de um arquivo isolado, não do diretório inteiro.",
+      "situacaoAtual": "Cifrados (AES-256-GCM): segredo do 2FA, variáveis dos projetos, tokens da Cloudflare e do GitHub, credenciais de repositório, token do Telegram, senha dos backups e chave secreta do destino S3/R2. Em texto plano: senhas das caixas de e-mail e o adminSecret do servidor de e-mail, a senha da interface da caixa de teste, a chave de sessão do webmail, o segredo do ask dos domínios dinâmicos e as chaves privadas de certificados enviados à mão. Também em claro, fora do diretório de dados: as variáveis de cada projeto nos arquivos de ambiente do deploy, na pasta do projeto. Ver segredos-texto-plano."
     },
     {
       "id": "codigo-hospedado",
       "naoProtegemosContra": "Vulnerabilidades dentro dos projetos que o operador hospeda",
-      "porQue": "O painel isola projetos em containers, mas não audita nem protege o código de terceiros que ele executa."
+      "porQue": "O painel isola projetos em containers e redes próprias, mas não audita nem protege o código de terceiros que ele executa."
     },
     {
       "id": "provedor",
@@ -173,59 +273,73 @@
     {
       "id": "supply-chain",
       "naoProtegemosContra": "Comprometimento de dependências npm ou de imagens Docker de base",
-      "porQue": "Mitigado parcialmente por lockfile e scan de imagem, mas sem SBOM, assinatura de release ou pinning de digest no momento.",
-      "situacaoAtual": "CORRIGIDO PARCIALMENTE nesta rodada: o scan Trivy no CI agora bloqueia o merge para CVEs CRITICAL com fix disponível (exit-code 1, com allowlist documentada para o único CRITICAL fora do controle do projeto); HIGH continua em modo relatório, por decisão deliberada. O Dependabot está ATIVO (há branches dependabot/* no remoto: fastify/static, nodemailer, vite), mas habilitado pela interface do GitHub — não existe .github/dependabot.yml versionado, então a configuração não é revisável nem reproduzível a partir do repositório. Não há SBOM, assinatura de release nem pinning por digest."
+      "porQue": "Mitigado em parte, mas sem SBOM nem assinatura de release.",
+      "situacaoAtual": "O que existe: lockfile do pnpm instalado com --frozen-lockfile; as imagens base do Dockerfile e todas as imagens que o painel roda fixadas por tag e digest (packages/core/src/images.ts); as GitHub Actions fixadas por SHA; o Dependabot versionado em .github/dependabot.yml (npm, GitHub Actions e Docker, semanal, minor e patch agrupados, com espera de 7 dias no npm; nenhuma major vira PR, majors são tarefas manuais); o job image-scan (Trivy) do CI falha com CVE CRITICAL que tem correção (com allowlist comentada no próprio workflow) e só relata as HIGH. Limites: o único check obrigatório da main é o 'ci', então um image-scan vermelho não impede o merge sozinho; a imagem do helper da ponte do host pode ser trocada por variável de ambiente; não há SBOM nem assinatura de release."
     }
   ],
   "dividaDeSegurancaConhecida": [
     {
       "id": "segredos-texto-plano",
       "severidade": "alta",
-      "descricao": "Senhas de caixas de e-mail e adminSecret do Stalwart gravados sem criptografia, protegidos apenas por permissão de arquivo.",
-      "planejado": "Camada genérica de segredos cifrados (AES-256-GCM) com chave mestra fora do diretório de dados, absorvendo também futuras credenciais de repositório Git."
+      "descricao": "Senhas das caixas de e-mail e adminSecret do servidor de e-mail gravados sem criptografia (data/mail/mail.json e a configuração do servidor de e-mail), protegidos apenas por permissão de arquivo. O adminSecret dá controle total do servidor de e-mail. Os demais segredos cifrados têm a chave mestra no mesmo diretório.",
+      "planejado": "Camada genérica de segredos cifrados (AES-256-GCM) com chave mestra fora do diretório de dados, cobrindo também os segredos já cifrados com chave ao lado."
+    },
+    {
+      "id": "backup-local-sem-senha",
+      "severidade": "alta",
+      "descricao": "A cópia de backup na VPS é sempre sem senha e o backup do painel leva o diretório de dados inteiro, com todas as chaves mestras e os segredos em texto plano. Com a cifra desligada nas configurações, a cópia externa também sai sem senha. Quem lê essa cópia tem todos os segredos do painel.",
+      "planejado": "Nenhum plano registrado. Mitigação hoje: a cópia local fica no volume de dados (mesma proteção do próprio diretório) e a cópia externa é cifrada por padrão."
     },
     {
       "id": "trivy-nao-bloqueia",
       "severidade": "media",
-      "descricao": "CVEs HIGH e CRITICAL não impedem merge no CI.",
-      "planejado": "Passar o scan para modo bloqueante com allowlist explícita e revisada."
+      "descricao": "O job image-scan do CI falha com CVE CRITICAL corrigível, mas não é um check obrigatório da main (só o 'ci' é), e as HIGH ficam só em relatório.",
+      "planejado": "Tornar o scan um check obrigatório e revisar a política das HIGH."
     },
     {
       "id": "sem-atualizacao-automatica",
       "severidade": "resolvida",
-      "descricao": "As atualizações de versão do Dependabot (npm/pnpm, GitHub Actions e Docker; semanais, com as major em PRs separados) estão versionadas em .github/dependabot.yml, revisáveis em PR e reproduzíveis por quem forkar o projeto.",
+      "descricao": "As atualizações de versão do Dependabot (npm/pnpm, GitHub Actions e Docker; semanais, minor e patch agrupados por ecossistema, saltos de major ignorados e feitos à mão) estão versionadas em .github/dependabot.yml, revisáveis em PR e reproduzíveis por quem forkar o projeto.",
       "estado": "implementado"
     },
     {
       "id": "terminal-sem-limites",
       "severidade": "media",
-      "descricao": "O container helper do terminal não tem limite de CPU ou memória, e a limpeza de helpers órfãos só roda no boot do painel.",
-      "planejado": "Definir limites de recurso e uma verificação periódica de órfãos."
+      "descricao": "Os containers helper do terminal e da ponte do host não têm limite de CPU, memória nem de processos. A limpeza de helpers órfãos do terminal roda no boot e a cada 30 minutos.",
+      "planejado": "Definir limites de recurso nos helpers.",
+      "estado": "parcial: a verificação periódica de órfãos já existe"
     },
     {
-      "id": "sem-2fa",
+      "id": "2fa-opcional",
       "severidade": "media",
-      "descricao": "A única barreira entre a internet e um shell root é uma senha.",
-      "planejado": "Segundo fator para a conta de administrador, e opção de desabilitar o terminal web por configuração."
+      "descricao": "O 2FA (TOTP) existe, mas é opcional. Sem ele, a senha sozinha abre o painel e as ações que pedem '2FA se ligado' (criar token, ligar o MCP e aprovar pedidos, restaurar backup e restaurar o painel); as que exigem 2FA (terminal, acesso à VPS, edição do banco, override de guardrail) ficam indisponíveis até ligá-lo.",
+      "planejado": "Nenhum plano registrado; recomendação ao operador: ligar o 2FA."
     },
-    "Painel acessível pela internet no modo de acesso padrão (https://<ip>.sslip.io): a proteção passa a ser o setup token (24 bytes, uso único) durante o wizard e, depois, o login (limite por IP com bloqueio progressivo, em memória). O 2FA (TOTP) é opcional e recomendado; com ele ligado há bloqueio por conta no código e aviso ao dono. Ponto de atenção: NÃO ligar o proxy da Cloudflare (nuvem laranja) no domínio do painel — o IP visto passa a ser o da borda e o limite por IP perde o sentido (a tela Segurança avisa). O modo --acesso=tunel mantém o painel invisível na internet (só 127.0.0.1).",
+    {
+      "id": "painel-exposto-internet",
+      "severidade": "media",
+      "descricao": "Painel acessível pela internet no modo de acesso padrão (https://<ip-com-hífens>.sslip.io): a proteção é o setup token (24 bytes aleatórios) durante o assistente e, depois, o login (limite por IP com bloqueio progressivo, em memória). Com o 2FA ligado há bloqueio por conta no código e aviso ao dono. NÃO ligue o proxy da Cloudflare (nuvem laranja) no domínio do painel: o IP visto passa a ser o da borda e o limite por IP perde o sentido (a tela Segurança avisa). O modo --acesso=tunel deixa o painel invisível na internet (só 127.0.0.1).",
+      "planejado": "Decisão do operador na instalação."
+    },
     {
       "id": "token-sem-confirmacao-humana",
       "severidade": "media",
-      "descricao": "Um token de escrita ou administração age dentro do escopo sem confirmação humana, inclusive em ações destrutivas (apagar projeto). Quem tem o token tem esse poder até a validade acabar ou a revogação. Além disso, um deploy roda o código do projeto com as variáveis dele (e o admin pode trocar o repositório): escrita/administração equivale, na prática, a acesso às variáveis dos projetos que o token alcança, embora a API nunca devolva os valores.",
-      "planejado": "Fase 3 do plano MCP: ações destrutivas pedem aprovação na tela do painel (com 2FA, se ativo) antes de acontecer. Até lá, use escopo de leitura quando der e validade curta."
+      "descricao": "Pela API REST, um token de escrita ou administração age dentro do escopo sem confirmação humana, inclusive em ações destrutivas (apagar projeto, para token de painel inteiro). No MCP há aprovação na tela para as ações sensíveis, mas criar projeto, adicionar domínio, fazer deploy e reiniciar rodam sem aprovação, e a opção 'dispensar aprovação' de um token vale até alguém desligá-la. Existe validade 'ilimitada'. Além disso, um deploy roda o código do projeto com as variáveis dele (e o admin pode trocar o repositório): escrita/administração equivale, na prática, a acesso às variáveis dos projetos que o token alcança, embora a API nunca devolva os valores.",
+      "planejado": "Estender a aprovação humana às ações destrutivas da API REST. Até lá, use escopo de leitura quando der, alcance limitado a projetos e validade curta."
     }
   ],
   "comoReportarVulnerabilidade": {
     "referencia": "SECURITY.md na raiz do repositório",
-    "resumo": "Contato privado por e-mail, sem abrir issue pública. Resposta em até 72 horas e correção em até 90 dias."
+    "resumo": "Contato privado pelo GitHub Security Advisories (ou por e-mail), sem abrir issue pública. Resposta em até 72 horas e correção em até 90 dias."
   },
   "recomendacoesAoOperador": [
-    "Não exponha o painel à internet sem necessidade — prefira acesso por VPN ou restrição de IP.",
+    "Não exponha o painel à internet sem necessidade — prefira o acesso por túnel (--acesso=tunel), VPN ou restrição de IP.",
+    "Ligue o 2FA: sem ele o terminal, o acesso à VPS e a edição do banco ficam indisponíveis, e a senha sozinha protege o resto.",
     "Trate a senha do painel com o mesmo cuidado da senha de root da VPS, porque elas são equivalentes na prática.",
-    "Faça backup do diretório de dados sabendo que ele contém segredos em texto plano.",
-    "Aplique o hardening oferecido pelo wizard antes de hospedar qualquer projeto (e revise/reaplique quando quiser depois, em /security/hardening).",
-    "Mantenha o painel atualizado: correções de segurança são publicadas nas releases.",
-    "Crie tokens de API com o menor escopo que resolve e a menor validade possível (24 h para uma conexão pontual); guarde-os como senhas e revogue em Configurações → Acesso por IA ao menor sinal de vazamento."
+    "Na instalação, escolha um usuário comum para o terminal (não root).",
+    "Trate a cópia de backup na VPS e o volume de dados como segredo: eles contêm todas as chaves e os segredos em texto plano. Mantenha a cifra da cópia externa ligada e guarde a senha dos backups como uma chave.",
+    "Aplique o hardening oferecido pelo assistente antes de hospedar qualquer projeto (e revise/reaplique quando quiser depois, em /security/hardening).",
+    "Mantenha o painel atualizado: correções de segurança são publicadas na branch main.",
+    "Crie tokens de API com o menor escopo e o menor alcance que resolvem e a menor validade possível (24 h para uma conexão pontual); evite a validade ilimitada e a opção de dispensar aprovação no MCP; guarde-os como senhas e revogue em Configurações → Acesso por IA ao menor sinal de vazamento."
   ]
 }

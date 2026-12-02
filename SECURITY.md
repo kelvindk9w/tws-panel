@@ -211,8 +211,8 @@ fixes, and no older release lines are maintained. Always run the most recent ver
   Roundcube webmail, nginx) is pinned by tag and digest, so fixes only arrive when the repository
   changes the digest. When the pinned webmail image changes, the panel recreates the webmail
   container on its own after an update (data and settings stay in the volume).
-- **Dependency alerts are public and tracked.** Dependabot opens weekly update pull requests (major
-  versions in their own PRs), and the open alerts are listed in the repository's Security tab. A flaw in a
+- **Dependency alerts are public and tracked.** Dependabot opens weekly version-update pull requests (minor
+  and patch grouped; major versions are upgraded by hand, not by these PRs), and the open alerts are listed in the repository's Security tab. A flaw in a
   development-only dependency is not reachable through external input; if you can show that a dependency
   flaw is exploitable through this project, report it as described above.
 - **Hardening with automatic rollback** on the three phases that touch access (user, SSH and
