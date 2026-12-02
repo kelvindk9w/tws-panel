@@ -847,6 +847,8 @@ export interface BackupPoint {
   sizeBytes: number | null;
   local: boolean;
   remote: boolean;
+  /** O que o backup leva, pelo nome do arquivo (`-banco` = só o banco). O servidor sempre preenche; ausente = completo. */
+  scope?: BackupScope;
 }
 
 /** "Restaurar de outro servidor": o que existe no armazenamento. */
@@ -961,6 +963,8 @@ export function buildRecoveryKit(input: RecoveryKitInput): string {
     `  - ${BACKUP_ROOT_FOLDER}/_email/   o e-mail (caixas, mensagens, contas, regras e chaves DKIM)`,
     `  - ${BACKUP_ROOT_FOLDER}/<projeto>/  bancos de dados e arquivos de cada projeto`,
     "  - Cada arquivo tem o nome AAAA-MM-DD_HH-MM.7z (data e hora do backup no horário da VPS).",
+    "    O backup só do banco de dados de um projeto termina em -banco: AAAA-MM-DD_HH-MM-banco.7z (só os dumps dos bancos,",
+    "    sem volumes nem pastas). Dois backups no mesmo minuto ganham um número: AAAA-MM-DD_HH-MM-2.7z, AAAA-MM-DD_HH-MM-2-banco.7z.",
     `- Cópia na VPS (sem senha, as mais recentes): ${input.localPath}`,
     "",
     "RESTAURAR COM O PAINEL",

@@ -156,7 +156,7 @@ describe("rotas de backups", () => {
     expect((await call("PUT", "/api/backups/targets/project:p1", { frequencyHours: 8 })).statusCode).toBe(400);
     expect((await call("PUT", "/api/backups/targets/outra-coisa", {})).statusCode).toBe(400);
     expect((await call("POST", "/api/backups/targets/panel/run")).json()).toEqual({ id: "r1" });
-    expect(service.runNow).toHaveBeenCalledWith("panel", "admin");
+    expect(service.runNow).toHaveBeenCalledWith("panel", "admin", "full"); // sem corpo: completo, como antes
     expect((await call("GET", "/api/backups/targets/email/points")).json()).toEqual({ points: [{ fileName: "2026-10-14_03-00.7z" }] });
     const restore = await call("POST", "/api/backups/targets/project:p1/restore", { fileName: "2026-10-14_03-00.7z", source: "local", confirm: "Loja", currentPassword: PASSWORD });
     expect(restore.json()).toEqual({ id: "r2" });
