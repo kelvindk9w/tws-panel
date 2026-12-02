@@ -32,6 +32,11 @@ REVERT_SCRIPT="${PAAS_STATE_DIR}/revert-ssh.sh"
 # devolve. Sem a marca, as cópias antigas faziam a reversão recriar um 99- que
 # já não existia antes da fase (visto em campo).
 OLD_DROPIN_MARK="${PAAS_STATE_DIR}/ssh-old-dropin-removed"
+# Porta no ssh.socket (só com --port). A marca diz que ESTE arquivo foi gravado
+# pelo painel: só então o desfazer mexe nele (ssh_socket_port_revert, em lib.sh).
+# O resto da pasta ssh.socket.d é do operador e nunca é apagado.
+SOCKET_PORT_CONF="/etc/systemd/system/ssh.socket.d/listen.conf"
+SOCKET_PORT_MARK="${PAAS_STATE_DIR}/ssh-socket-port-written"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -98,12 +103,10 @@ if [ "$MODE" = "rollback" ]; then
     run rm -f "$OLD_DROPIN_MARK"
   fi
   restore_backup_or_keep "/etc/ssh/sshd_config"
-  if has_systemd && [ -n "$(systemctl cat ssh.socket 2>/dev/null || true)" ]; then
-    # remove override de socket activation, se existir
-    run rm -rf /etc/systemd/system/ssh.socket.d
-    run systemctl daemon-reload || true
-  fi
   svc_reload_or_restart ssh || svc_reload_or_restart sshd || true
+  # A porta que a fase gravou no ssh.socket (--port), e só ela; o socket volta
+  # a escutar onde a configuração restaurada manda.
+  ssh_socket_port_revert "$SOCKET_PORT_CONF" "$SOCKET_PORT_MARK" || true
   run rm -f "$REVERT_SCRIPT"
   # Só depois de desfazer com sucesso (set -e): se algo acima falhou, a
   # reversão agendada continua na fila como rede de segurança.
@@ -156,13 +159,15 @@ if [ -e "$OLD_DROPIN_MARK" ]; then
   restore_latest_backup "$OLD_DROPIN"
   rm -f "$OLD_DROPIN_MARK"
 fi
-rm -rf /etc/systemd/system/ssh.socket.d
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
 else
   service ssh reload 2>/dev/null || service ssh restart 2>/dev/null || true
 fi
+# Só a porta que a fase gravou no ssh.socket (--port), com o socket reiniciado
+# para escutar de novo onde escutava; o resto de ssh.socket.d é do operador.
+ssh_socket_port_revert "$SOCKET_PORT_CONF" "$SOCKET_PORT_MARK" || true
 rm -f "${PAAS_STATE_DIR}/pending-rollback-ssh.pid" "${PAAS_STATE_DIR}/pending-rollback-ssh.at"
 echo "[paas-rollback] SSH revertido"
 EOF
@@ -227,15 +232,8 @@ ok "Drop-in de hardening escrito"
 step "Porta customizada via socket activation (Ubuntu 22.10+)"
 if [ -n "$SSH_PORT" ]; then
   if has_systemd && systemctl list-unit-files ssh.socket >/dev/null 2>&1; then
-    if [ "$PAAS_DRY_RUN" = "1" ]; then
-      echo "[dry-run] systemctl edit ssh.socket com ListenStream=$SSH_PORT"
-    else
-      mkdir -p /etc/systemd/system/ssh.socket.d
-      cat > /etc/systemd/system/ssh.socket.d/listen.conf <<EOF
-[Socket]
-ListenStream=
-ListenStream=$SSH_PORT
-EOF
+    ssh_socket_port_write "$SOCKET_PORT_CONF" "$SOCKET_PORT_MARK" "$SSH_PORT"
+    if [ "$PAAS_DRY_RUN" != "1" ]; then
       systemctl daemon-reload
       info "ssh.socket configurado para a porta $SSH_PORT"
     fi

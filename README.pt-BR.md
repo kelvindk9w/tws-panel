@@ -211,7 +211,8 @@ siga o [guia passo a passo](https://docs.tws.tec.br/tws-panel/pt-br/getting-star
 **Requisitos**
 
 - Uma VPS limpa com **Ubuntu 22.04 ou 24.04 LTS**. Mínimo recomendado: 1 vCPU, 2 GB de RAM e 25 GB de disco.
-- Portas **80 e 443** abertas para a internet (o certificado HTTPS depende delas).
+- Processador **x86_64 (amd64)**, Intel ou AMD. VPS ARM (aarch64/arm64) não é suportada: o instalador recusa.
+- Portas **80 e 443** abertas para a internet (o certificado HTTPS depende delas). Se o provedor tem um firewall de rede no painel da conta, libere ali essas portas e a do SSH ([como](https://docs.tws.tec.br/tws-panel/pt-br/getting-started/installation/#firewall-do-provedor)).
 - Para o e-mail: porta **25** liberada pelo provedor (muitos a bloqueiam em contas novas).
 - O Docker e todo o resto de que o painel precisa são instalados pelo instalador.
 

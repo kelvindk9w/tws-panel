@@ -47,8 +47,8 @@ reinstall the VPS. See [what to do](getting-started/installation.md#host-identif
 
 ## What you need
 
-A clean VPS with Ubuntu 22.04 or 24.04 LTS (at least 1 vCPU, 2 GB of RAM and 25 GB of disk) and ports
-80 and 443 open. Docker, Node and the rest are installed by the installer.
+A clean VPS with Ubuntu 22.04 or 24.04 LTS, an x86_64 processor (amd64: Intel or AMD; ARM is not
+supported), at least 1 vCPU, 2 GB of RAM and 25 GB of disk, and ports 80 and 443 open. Docker, Node and the rest are installed by the installer.
 
 The panel interface is available in English and Portuguese. It starts in the first of your browser's languages that it has (English if none matches), and
 you can switch it with the **Language** selector (PT/EN) that is always visible in the panel header, next to your user menu (with the side menu layout, at the bottom of the sidebar, above the user menu, showing the full language name), on the sign-in and setup screens, and under **Settings → Appearance**.

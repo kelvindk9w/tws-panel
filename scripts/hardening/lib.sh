@@ -291,6 +291,66 @@ detect_ssh_ports() {
 }
 
 # ---------------------------------------------------------------------------
+# Porta do SSH no ssh.socket (fase 02 com --port)
+# ---------------------------------------------------------------------------
+# ssh_socket_port_write <conf> <marca> <porta> — grava a porta no ssh.socket
+# (fase 02 com --port): zera a lista do socket e deixa só <porta>. Um <conf> que
+# já existia (do operador, com o mesmo nome) vira cópia de segurança antes, e o
+# desfazer o devolve. A <marca> registra que o arquivo agora é do painel.
+ssh_socket_port_write() {
+  local conf="$1" mark="$2" port="$3"
+  if [ "$PAAS_DRY_RUN" = "1" ]; then
+    echo "[dry-run] gravaria $conf com ListenStream=$port"
+    return 0
+  fi
+  backup_file "$conf"
+  mkdir -p "$(dirname "$conf")" "$(dirname "$mark")"
+  printf '[Socket]\nListenStream=\nListenStream=%s\n' "$port" > "$conf"
+  touch "$mark"
+  info "ssh.socket: porta $port gravada em $conf"
+}
+
+# ssh_socket_port_revert <conf> <marca> — desfaz a porta que a fase 02 gravou
+# no ssh.socket (<conf>, com --port) e faz o socket voltar a escutar onde a
+# configuração restaurada manda. Devolve 0 se desfez algo, 1 se não havia nada
+# do painel a desfazer.
+#
+# Só mexe no <conf> quando a <marca> diz que foi o painel que o gravou, e nunca
+# apaga a pasta ssh.socket.d inteira: nela ficam também o override do operador
+# (`systemctl edit ssh.socket` grava override.conf) e o addresses.conf que o
+# Ubuntu 22.10–23.10 migrou do sshd_config. A versão anterior apagava a pasta
+# toda no desfazer e na reversão automática, mesmo quando a fase rodou sem
+# --port: o SSH de quem tinha mudado a porta por ali voltava para a 22 no
+# próximo reinício — e quem tem a 22 bloqueada no provedor ficava trancado.
+#
+# Depois de mudar o <conf>: `systemctl daemon-reload` relê os arquivos, mas o
+# socket continua escutando nas portas antigas até ser reiniciado (é o que o
+# sshd_config do Ubuntu 24.04 manda fazer depois de mudar a Port). Sem o
+# restart, a reversão automática deixava o SSH só na porta nova — a mesma que
+# tinha trancado o operador. O restart só acontece com o ssh.socket ATIVO: no
+# Ubuntu 22.04 quem atende é o ssh.service, e ligar o socket o derrubaria.
+ssh_socket_port_revert() {
+  local conf="$1" mark="$2"
+  if [ ! -e "$mark" ]; then
+    info "porta do ssh.socket não foi gravada pelo painel — $(dirname "$conf") fica como está"
+    return 1
+  fi
+  restore_latest_backup "$conf"
+  run rm -f "$mark"
+  if [ "$PAAS_DRY_RUN" != "1" ]; then
+    # só some se ficou vazia (nada do operador lá dentro)
+    rmdir "$(dirname "$conf")" 2>/dev/null || true
+  fi
+  if has_systemd; then
+    run systemctl daemon-reload || warn "systemctl daemon-reload falhou"
+    if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+      run systemctl restart ssh.socket || warn "restart do ssh.socket falhou"
+    fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # Pacotes
 # ---------------------------------------------------------------------------
 

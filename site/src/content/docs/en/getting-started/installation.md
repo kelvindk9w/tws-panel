@@ -42,9 +42,13 @@ After Step 8, the wizard's Security step has its own guide:
 
 - **Ubuntu 22.04 or 24.04 LTS**, clean (no other software installed). When creating it, prefer
   24.04.
+- An **x86_64** processor (also called **amd64**: Intel or AMD). A VPS with an **ARM** processor
+  (aarch64/arm64) won't work: the panel image only runs on x86_64, and the installer stops right at
+  the start, without installing anything.
 - Recommended minimum: **1 vCPU, 2 GB of RAM, and 25 GB of disk**.
 - Ports **80 and 443** open to the internet. The HTTPS certificate depends on them. If your
-  provider has a firewall in its hosting dashboard, open both.
+  provider has a network firewall in its account dashboard, open both there, together with the SSH
+  port ([provider firewall](#firewall-do-provedor)).
 - For email: port **25** unblocked by the provider. Many providers block it, especially on new
   accounts. You check this in [Step 4 of Part 2](complete-guide.md#etapa-4).
 
@@ -198,13 +202,14 @@ After that, just follow from Step 1 onwards, as with a new VPS — because now i
 
 ## Step 1 — Get a VPS
 
-Get a VPS running Ubuntu 24.04 LTS (recommended minimum: 1 vCPU / 2 GB RAM / 25 GB disk), as described in [Before you start](#before-you-start).
+Get an **x86_64** (Intel or AMD) VPS running Ubuntu 24.04 LTS (recommended minimum: 1 vCPU / 2 GB RAM / 25 GB disk), as described in [Before you start](#before-you-start).
 
 > [!NOTE]
 > **Never rented a VPS before?** This guide starts at the point where you already have **an IP and a
 > root password** in hand. How to sign up, pay and choose the region differs from provider to
 > provider, and the provider itself documents that part best — look for "getting started"
-> in their help center, and pick **Ubuntu 24.04 LTS** when creating it.
+> in their help center, and pick **Ubuntu 24.04 LTS** on an **x86_64** plan (not ARM) when
+> creating it.
 >
 > Stuck there, before you have the IP? [Talk to TWS](https://tws.tec.br/) — we'll help and, if your
 > case is a common one, it will go into this documentation.
@@ -246,6 +251,148 @@ fingerprint is saved and the connection is direct.
   SSH key. Check the password in the provider's panel and try again.
 - **The fingerprint warning shows up again after reinstalling the VPS** — normal, the machine
   changed. Remove the old entry with `ssh-keygen -R YOUR_IP` and connect again.
+- **`ssh` hangs and ends with `Connection timed out`** — almost always the provider's network
+  firewall dropping the connection. See [the provider firewall](#firewall-do-provedor), right below.
+
+</details>
+
+<a id="firewall-do-provedor"></a>
+
+<details>
+<summary>🧱 <strong><code>ssh</code> hangs and ends with "Connection timed out"? Check the provider firewall</strong></summary>
+
+Many providers have a **network firewall outside the VPS**, configured in your account dashboard —
+for example, the Cloud Firewall at Hetzner and at DigitalOcean, Security Groups on AWS and Security
+Lists on Oracle Cloud. It filters traffic **before** it reaches the VPS: neither the VPS's own
+firewall (UFW) nor the panel can see it, and it already applies to a freshly created VPS.
+
+When that firewall drops everything that wasn't allowed, the symptom is `ssh` hanging and ending
+with `Connection timed out` (or `Operation timed out`). Compare with `Connection refused`, which
+answers right away: that is the VPS itself saying nothing listens on the port, and the provider
+firewall is not the problem.
+
+**What to do:** in the provider's dashboard, look for "Firewall", "Security group" or "Network" and
+allow **inbound** (TCP) traffic on these ports:
+
+| Port | What for |
+|---|---|
+| 22 (or the port your SSH listens on) | Signing in to the VPS over SSH |
+| 80 and 443 | The HTTPS certificate, the panel and your sites |
+| 25, 465, 587, 143 and 993 | Email, only if you will use it |
+
+The panel port (9000) is **not** on the list: the panel only listens inside the VPS, and what talks
+to the internet is the proxy, on ports 80 and 443.
+
+To check from your computer, without depending on SSH: `nc -vz -w 5 YOUR_IP 22` on Linux/macOS, or
+`Test-NetConnection YOUR_IP -Port 22` in PowerShell (replace 22 with the port you want to test).
+`succeeded` or `TcpTestSucceeded : True` = the port reaches the VPS; `timed out` or `False` = it is
+still blocked on the way.
+
+Your provider **won't let you open port 22**? Sign in through its web console ("Console" or "VNC",
+the same one from [Before you start](#before-you-start)) and move SSH to another port, as the block
+below explains.
+
+</details>
+
+<a id="ssh-em-outra-porta"></a>
+
+<details>
+<summary>🔀 <strong>Need SSH off port 22? How to change it on Ubuntu 24.04 without locking yourself out</strong></summary>
+
+Some providers won't let you open port 22 in their network firewall. SSH then has to listen on
+another port. The examples use **2222**; any free high number works, as long as it isn't one of the
+panel's ports (80, 443, 25, 465, 587, 143, 993, 8080 and the panel's own, 9000).
+
+**Where to run the commands.** If port 22 is blocked, use the provider's web console. If you are in
+an SSH session over port 22, **keep that session open until the end**: it is your safety net while
+the new port isn't tested.
+
+**Why editing the configuration and restarting `ssh` isn't enough.** On Ubuntu 24.04 (and since
+22.10) the SSH port is listened on by `systemd`, through `ssh.socket` (*socket activation*), not by
+`sshd`. The socket's port is generated from the SSH configuration: after changing `Port`, you need
+`systemctl daemon-reload` (regenerates it) and `systemctl restart ssh.socket` (starts listening on
+the new port). `systemctl restart ssh` alone does not change the port. That is what Ubuntu 24.04's
+own `/etc/ssh/sshd_config` says, right at the top.
+
+1. **Open the new port in the provider firewall** (inbound TCP 2222). If the panel's Security step
+   has already turned on the VPS firewall (UFW), open it there too:
+
+   ```bash
+   sudo ufw status            # "Status: inactive" = nothing to do here
+   sudo ufw allow 2222/tcp    # only if it shows "Status: active"
+   ```
+
+2. **Add 2222 without removing 22:**
+
+   ```bash
+   printf 'Port 22\nPort 2222\n' | sudo tee /etc/ssh/sshd_config.d/10-porta-ssh.conf
+   sudo sshd -t && sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
+   ```
+
+   Both `Port` lines are on purpose: once any `Port` is written, SSH stops listening on 22 by
+   itself. `sshd -t` checks the file first; if it finds an error, nothing is restarted. (If it
+   complains `Missing privilege separation directory: /run/sshd`, run `sudo mkdir -p /run/sshd`
+   and repeat.)
+
+3. **Check on the VPS:**
+
+   ```bash
+   sudo ss -tlnp | grep -E ':(22|2222) '
+   sudo sshd -T | grep '^port'
+   ```
+
+   `ss` must show both ports (on `0.0.0.0` and on `[::]`, with `systemd` or `sshd` as the process);
+   `sshd -T`, the lines `port 22` and `port 2222`.
+
+4. **Test in a NEW window, on your computer**, without closing the current one:
+
+   ```bash
+   ssh -p 2222 root@YOUR_IP     # after Step 3: ssh -p 2222 YOUR_USER@YOUR_IP
+   ```
+
+   Got in? Port 2222 works. Got `Connection timed out`? The port is still blocked: go back to item 1
+   (provider firewall or UFW).
+
+5. **Only after getting in through 2222, remove 22:**
+
+   ```bash
+   printf 'Port 2222\n' | sudo tee /etc/ssh/sshd_config.d/10-porta-ssh.conf
+   sudo sshd -t && sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
+   sudo ss -tlnp | grep -E ':(22|2222) '    # now, only 2222
+   ```
+
+   And test again in a new window, with `ssh -p 2222`. If you had opened 22 in UFW, you can close
+   it: `sudo ufw delete allow 22/tcp`.
+
+**From now on, every `ssh` takes `-p 2222`**, and so does Step 4's `ssh-copy-id`
+(`ssh-copy-id -p 2222 -i ~/.ssh/id_ed25519.pub YOUR_USER@YOUR_IP`). To avoid repeating the number,
+add the VPS to `~/.ssh/config` on **your computer**:
+
+```text
+Host my-vps
+    HostName YOUR_IP
+    Port 2222
+    User YOUR_USER
+```
+
+and sign in with `ssh my-vps`. The SSH tunnel command the installer prints at the end already
+comes with the right `-p`: it finds out on its own which port SSH listens on.
+
+**What about the panel's hardening?** It respects your port:
+
+- phase 02 writes `40-paas-hardening.conf` **without** `Port` and doesn't touch your
+  `10-porta-ssh.conf`. Unlike most options, `Port` adds up across the files in the folder: no panel
+  file removes yours. The phase's undo and its 5-minute automatic rollback don't touch it either;
+- phase 03 (UFW) finds on its own the ports SSH listens on and opens them before blocking the rest,
+  and phase 04 (fail2ban) watches those same ports. If you change the port **after** applying these
+  phases, do item 1 with `ufw allow` and apply phase 04 again under
+  **Security → Scan and apply protections**, so fail2ban watches the new port.
+
+> [!NOTE]
+> **Ubuntu 22.04:** SSH there doesn't use `ssh.socket` (check: `systemctl is-active ssh.socket`
+> answers `inactive`). The file is the same; instead of
+> `sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`, use
+> `sudo systemctl restart ssh`.
 
 </details>
 
@@ -1004,7 +1151,7 @@ address at all on the internet** — only people with SSH to the VPS reach it �
 
 In this mode, after the two terminal questions, the installer asks which VPS port the panel sits on
 and the name of your computer's SSH key (optional: Enter uses the default, `id_ed25519` or
-`id_rsa`), and finishes by showing the SSH tunnel command and the address `http://localhost:PORT/?token=…`. The browser will show "Not secure"
+`id_rsa`), and finishes by showing the SSH tunnel command and the address `http://localhost:PORT/?token=…`. If the VPS's SSH listens off port 22 ([SSH off port 22](#ssh-em-outra-porta)), the command already comes with `-p` and that port number. The browser will show "Not secure"
 because it is `http://localhost` — and here that's fine: the traffic travels encrypted inside the SSH
 tunnel. To switch modes later, run the installer again with `--acesso=https` or `--acesso=tunel`.
 With the panel on HTTPS, Phase 02 also closes the SSH tunnel (it isn't used); when switching to

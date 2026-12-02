@@ -210,7 +210,8 @@ every step explained, follow the [step-by-step guide](https://docs.tws.tec.br/tw
 **Requirements**
 
 - A clean VPS running **Ubuntu 22.04 or 24.04 LTS**. Recommended minimum: 1 vCPU, 2 GB of RAM and 25 GB of disk.
-- Ports **80 and 443** open to the internet (the HTTPS certificate depends on them).
+- An **x86_64 (amd64)** processor, Intel or AMD. ARM VPSs (aarch64/arm64) are not supported: the installer refuses them.
+- Ports **80 and 443** open to the internet (the HTTPS certificate depends on them). If your provider has a network firewall in its account dashboard, open these ports and the SSH port there ([how](https://docs.tws.tec.br/tws-panel/en/getting-started/installation/#firewall-do-provedor)).
 - For email: port **25** unblocked by your provider (many block it on new accounts).
 - Docker and everything else the panel needs are installed by the installer.
 
