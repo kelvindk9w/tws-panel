@@ -11,6 +11,7 @@ O estado do trabalho de longa duração fica em [`docs/plano/estado.md`](../plan
 - [Papéis](#papéis)
 - [Ciclo de uma tarefa até a dev](#ciclo-de-uma-tarefa-até-a-dev)
 - [Etapa sandbox: VPS de testes](#etapa-sandbox-vps-de-testes)
+- [Medir queda](#medir-queda)
 - [Lançamento: PR sandbox → main](#lançamento-pr-sandbox--main)
 - [Retorno da main para a dev e a sandbox](#retorno-da-main-para-a-dev-e-a-sandbox)
 - [Conflitos e situações fora do normal](#conflitos-e-situações-fora-do-normal)
@@ -167,6 +168,34 @@ pré-flight do instalador achou um conflito e pediu confirmação; `5` o instala
   despacha uma tarefa `fix/` pelo ciclo normal até a `dev`; depois a etapa sandbox roda de novo.
 - **Enquanto o PR `sandbox → main` estiver aberto, a `sandbox` não avança.** Um avanço mudaria o
   conteúdo do PR depois da validação.
+
+## Medir queda
+
+Para conferir na VPS de testes que um deploy, ou uma atualização do painel, não derruba os projetos,
+deixe o [`scripts/processo/medir-queda.sh`](../../scripts/processo/medir-queda.sh) rodando durante a
+operação, na sua máquina ou na própria VPS. Ele só faz requisições HTTP (depende de `bash`, `curl` e
+coreutils) e mede várias URLs ao mesmo tempo, cada uma no seu ritmo (padrão: uma requisição a cada
+0,1 s):
+
+```bash
+scripts/processo/medir-queda.sh -d 10m --versao-cabecalho X-Versao \
+  https://app1.example.com/ https://app2.example.com/api/health > resumo.txt 2> falhas.log
+```
+
+- Sem `-d`, mede até o **Ctrl+C**, que encerra e imprime o resumo. A requisição em andamento no fim
+  (pelo Ctrl+C ou pela duração) é descartada, não vira falha.
+- Cada falha sai na saída de erro com o horário, o status HTTP e o tipo: `timeout`,
+  `conexao_recusada`, `conexao_interrompida`, `tls`, `dns`, `http_NNN` e as páginas do próprio painel
+  (`pagina_atualizando`, `pagina_indisponivel`, `pagina_manutencao`), reconhecidas pelo cabeçalho
+  `X-Tws-Painel` que o proxy põe nelas (e a "Atualizando" também pelo título).
+- O resumo (saída padrão) traz, por URL: requisições, sucessos e falhas por tipo; o **maior intervalo
+  sem resposta 2xx**, da última 2xx antes da falha à primeira depois, com os horários; cada janela com
+  falha; e, com `--versao-cabecalho NOME` ou `--versao-texto REGEX`, quando a versão mudou.
+- Só 2xx conta como sucesso: aponte para uma URL que responda 2xx (ou use `-L` para seguir
+  redirecionamentos). `-k` aceita certificado inválido; `-t` muda o timeout (padrão 5 s).
+- Código de saída: `0` nenhuma falha, `1` alguma falha, `2` erro de uso. Todas as opções: `--help`.
+- Nunca grave no repositório nem no PR o `resumo.txt` com o endereço real dos projetos: no PR, cite
+  só os números (falhas, maior intervalo).
 
 ## Lançamento: PR sandbox → main
 
