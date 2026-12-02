@@ -683,6 +683,10 @@ recusa a mensagem com `550 5.7.1` e um motivo curto, e o app recebe o erro na ho
 usa o mesmo endereço nos dois lugares; se a sua define o remetente do envelope à parte (opção "return path" ou
 "sender"), use `MAIL_FROM` nela também.
 
+Precisa que a resposta vá para outra pessoa, como o visitante que preencheu um formulário de contato? Mantenha o
+`From` com `MAIL_FROM` e ponha o endereço do visitante no cabeçalho `Reply-To`: a resposta vai para ele, e o servidor
+aceita a mensagem. Pôr o endereço do visitante no `From` é recusado.
+
 O seu app lê **outros nomes** (`MAIL_HOST`, `SMTP_SENHA`, `EMAIL_DE`)? Em **Ligar às variáveis do projeto**,
 escolha para cada nome do app o valor do e-mail que ele recebe. No compose, escreva o nome do app como
 obrigatória (por exemplo `MAIL_HOST: ${MAIL_HOST:?}`): a ligação conta como preenchida. A ligação vence um valor

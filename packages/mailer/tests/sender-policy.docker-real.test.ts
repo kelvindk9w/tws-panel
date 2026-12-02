@@ -3,8 +3,10 @@
  * com o config.toml que o painel gera (sender-policy.ts): respostas SMTP de verdade para cada forma de cabeçalho, o
  * e-mail de teste do painel e um aviso de entrega gerado pelo próprio servidor.
  *
- * Só roda com STALWART_INTEGRATION=1 E PAAS_TEST_REAL_DOCKER=1 (precisa de Docker, da imagem do Stalwart fixada pelo
- * painel e da node:22-alpine já baixadas; docs/processo/testes-e-docker.md). Fora disso é pulado sem chamar o Docker.
+ * Só roda com PAAS_TEST_REAL_DOCKER=1 (`pnpm test:docker-real`, e no CI num passo próprio que baixa antes a imagem do
+ * Stalwart fixada em packages/core/src/images.ts e a node:22-alpine; docs/processo/testes-e-docker.md). Sem a
+ * variável é pulado sem chamar o Docker. É a garantia de que o script compila na versão fixada do Stalwart: se não
+ * compilar, o Stalwart aceita tudo.
  *
  * Isolamento como em stalwart-deliverability.integration.test.ts: o Stalwart fica numa rede `--internal`; um proxy de
  * TCP (node:22-alpine) é a única ponte, com portas publicadas só em 127.0.0.1. Tudo o que o teste cria (contêineres,
@@ -23,8 +25,7 @@ import { SENDER_POLICY_REPLIES } from "../src/sender-policy.js";
 import { renderConfigToml, STALWART_IMAGE } from "../src/server.js";
 import { formatFromHeader, sendSmtpMail } from "../src/smtp-send.js";
 
-const enabled = process.env.STALWART_INTEGRATION === "1" && process.env.PAAS_TEST_REAL_DOCKER === "1";
-const suite = enabled ? describe : describe.skip;
+const suite = describe.skipIf(process.env.PAAS_TEST_REAL_DOCKER !== "1");
 
 const ID = randomBytes(4).toString("hex");
 const INTERNAL = `tws-sp-int-${ID}`;
@@ -426,6 +427,11 @@ suite("remetente da mensagem — Stalwart v0.11.8 real (Docker, rede interna)", 
     expect(same.data).toMatch(accepted);
     const other = await attempt({ mailFrom: ALICE, headers: [`From: ${ALICE}`, `Sender: ${CAROL}`] });
     expect(other.data).toBe(SENDER_POLICY_REPLIES.senderMismatch);
+  }, 60_000);
+
+  it("Reply-To com outro endereço (formulário de contato) e From da caixa: aceita", async () => {
+    const r = await attempt({ mailFrom: NOREPLY, headers: [`From: "Loja" <${NOREPLY}>`, "Reply-To: visitante@externo.test"] });
+    expect(r.data).toMatch(accepted);
   }, 60_000);
 
   it("e-mail recebido de fora (porta 25, sem login) não passa pela regra", async () => {

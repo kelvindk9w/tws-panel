@@ -687,6 +687,10 @@ refuses the message with `550 5.7.1` and a short reason, and the app gets the er
 already use the same address in both places; if yours sets the envelope sender separately (a "return path" or
 "sender" option), set it to `MAIL_FROM` too.
 
+Need replies to go to someone else, such as the visitor who filled in a contact form? Keep `From` as `MAIL_FROM`
+and put the visitor's address in the `Reply-To` header: the reply goes to them, and the server accepts the message.
+Writing the visitor's address in `From` is refused.
+
 Does your app read **other names** (`MAIL_HOST`, `SMTP_SENHA`, `EMAIL_DE`)? In **Link to project variables**,
 choose, for each app name, the email value it receives. In the compose file, write the app's name as required
 (for example `MAIL_HOST: ${MAIL_HOST:?}`): the link counts as filled in. The link wins over a value saved

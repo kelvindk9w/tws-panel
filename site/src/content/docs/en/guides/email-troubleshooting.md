@@ -45,7 +45,8 @@ test may show up as an app attempt.
 Did the app get `550 5.7.1` with a reason about the `From` or `Sender` header? The server checks the message
 itself: the `From` address (and `Sender`, if present) must be the same address the app sends from, and that
 address must be the mailbox or one of its aliases. Make the app use `MAIL_FROM` in the `From` header and as the
-envelope sender (see [Project email](prepare-project.md#project-email)). This refusal happens after the message
+envelope sender (see [Project email](prepare-project.md#project-email)); to let the recipient reply to someone else,
+such as a contact form visitor, use the `Reply-To` header instead of `From`. This refusal happens after the message
 was already announced to the panel, so it does not appear in this list: the send shows up in the sends section
 without a delivery result and ends as **Unconfirmed**.
 

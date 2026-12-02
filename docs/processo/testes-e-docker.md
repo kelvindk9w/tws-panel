@@ -67,6 +67,7 @@ variável (ele não chama nem `docker info` para decidir). No servidor, o arquiv
 | `packages/deploy/tests/compose-hostil.docker-real.test.ts` | compose hostis pelo `docker compose config` |
 | `packages/deploy/tests/compose-override.docker-real.test.ts` | o `paas.override.yml` aceito pelo `docker compose config` |
 | `packages/security/tests/phase*.docker-real.test.ts` | as fases do hardening num Ubuntu 24.04 em container |
+| `packages/mailer/tests/sender-policy.docker-real.test.ts` | a regra do remetente (From/Sender igual ao `MAIL FROM`) num Stalwart real com o `config.toml` do painel: o script compila e cada resposta SMTP |
 
 O `packages/mailer/tests/stalwart-deliverability.integration.test.ts` pede, além disso, `STALWART_INTEGRATION=1` e as
 imagens já baixadas; ele não roda no CI.
@@ -82,7 +83,9 @@ pnpm test:docker-real    # cada pacote roda só os *.docker-real.test.ts, com PA
 
 O job `ci` roda a suíte com a barreira (`pnpm test:coverage`, com `PAAS_TEST_DOCKER_LOG` definido) e reprova se o
 registro não terminar vazio (o passo lista cada tentativa e o teste que a fez). Depois, num passo separado, baixa o
-`postgres:16-alpine` (a validação do backup nunca baixa imagem) e roda `pnpm test:docker-real`. O CI
+`postgres:16-alpine` (a validação do backup nunca baixa imagem), a imagem do Stalwart (lida de `STALWART_IMAGE_REF` em
+`packages/core/src/images.ts`) e a `node:22-alpine` (a regra do remetente sobe um Stalwart real) e roda
+`pnpm test:docker-real`. O CI
 pode ligar a variável porque cada job do GitHub Actions roda numa máquina virtual nova
 ([About GitHub-hosted runners](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners): "each
 GitHub-hosted runner is a new virtual machine (VM) hosted by GitHub"), sem dado de ninguém, e a imagem

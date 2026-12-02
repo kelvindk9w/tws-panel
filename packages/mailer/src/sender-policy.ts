@@ -32,7 +32,8 @@
  * `authenticated_as`. O e-mail de teste e os avisos do painel saem com From igual ao envelope.
  *
  * Se o script deixar de compilar numa versão futura, o Stalwart registra o erro e ACEITA a mensagem (o nome do
- * script não acha script): o teste com o Stalwart real (sender-policy.docker-real.test.ts) é a garantia.
+ * script não acha script): o teste com o Stalwart real (sender-policy.docker-real.test.ts, roda no CI pelo
+ * `pnpm test:docker-real`) é a garantia.
  */
 
 /** Nome do script no config.toml (`sieve.trusted.scripts.<id>`). */
