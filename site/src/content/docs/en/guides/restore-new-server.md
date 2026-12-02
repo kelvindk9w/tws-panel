@@ -229,7 +229,9 @@ domain and every project domain. Lower the TTL beforehand if you can.
 In the **Projects** block of the card, click **Restore** next to each project.
 
 - A project shown as "Not registered here: restore the panel first" means step 5 did not finish.
-- Choose the date and confirm by typing the project name.
+- Choose the date and confirm by typing the project name. The dialog comes with the most recent
+  **full** backup selected. Dates with the **Database only** badge bring back only the databases
+  (no volumes, files or code): on a new VPS, prefer the full one.
 - On a new VPS the project has no containers. Keep **Deploy from GitHub before restoring** checked
   (the box also serves projects that do not come from GitHub). The panel deploys the project and
   then puts the databases and folders back. This can take several minutes per project, and the panel
