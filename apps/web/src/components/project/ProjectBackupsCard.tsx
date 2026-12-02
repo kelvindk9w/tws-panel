@@ -74,11 +74,6 @@ function scopeBusy(records: Array<BackupRecord | null | undefined>, scope: Backu
   return records.some((r) => r && r.operation === "backup" && (r.status === "running" || r.status === "queued") && backupScopeOf(r) === scope);
 }
 
-/** Quando terminou o último backup completo que deu certo (histórico; sem ele, o último sucesso do item). */
-function lastFullAt(view: ProjectBackupView): string | null {
-  const r = view.history.find((h) => h.operation === "backup" && backupScopeOf(h) === "full" && (h.status === "success" || h.status === "warning"));
-  return r?.finishedAt ?? view.target.lastSuccessAt ?? null;
-}
 
 /**
  * Aba Backups do projeto: o que o painel encontrou depois do deploy (bancos,
@@ -203,12 +198,30 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
   const dbBusy = scopeBusy([last, ...view.history], "database");
   const dbBlock = dbOnlyBlock(d, view.choices);
   const lastIsDatabase = last !== null && backupScopeOf(last) === "database";
-  const fullAt = lastIsDatabase ? lastFullAt(view) : null;
+  // Último completo de verdade: o lastSuccessAt do item. O servidor só o atualiza com um completo íntegro (nunca
+  // com um "concluído com avisos" incompleto, um agendado sem nada a copiar ou um só do banco); o histórico não basta.
+  const fullAt = lastIsDatabase ? view.target.lastSuccessAt : null;
 
   /**
    * Fazer backup agora (completo) ou Só o banco. Com outro backup rodando, o
    * pedido entra na fila (o servidor devolve o registro "Na fila").
    */
+  /** "Detectar de novo" do atalho perto dos botões: o retorno aparece ali mesmo. */
+  async function detectFromRun() {
+    setBusy("detect");
+    setRunError(null);
+    setRunNotice(null);
+    try {
+      await apiFetch(`/api/backups/projects/${projectId}/detect`, { method: "POST" });
+      setRunNotice(t("backups.project.detectionUpdated"));
+    } catch (err) {
+      setRunError({ text: errorText(err) });
+    } finally {
+      setBusy(null);
+      load();
+    }
+  }
+
   async function runBackup(scope: BackupScope) {
     const key = scope === "database" ? "runDb" : "run";
     setBusy(key);
@@ -636,7 +649,8 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
                   variant="outline"
                   size="sm"
                   disabled={busy !== null}
-                  onClick={() => void act("detect", () => apiFetch(`/api/backups/projects/${projectId}/detect`, { method: "POST" }), t("backups.project.detectionUpdated"))}
+                  data-testid="db-only-detect"
+                  onClick={() => void detectFromRun()}
                 >
                   {busy === "detect" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} {t("backups.project.detectAgain")}
                 </Button>

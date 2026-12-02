@@ -65,6 +65,10 @@ let view: ProjectBackupView;
 let calls: Array<{ key: string; body: unknown }>;
 /** Resposta (ou erro) de POST .../run, por escopo. */
 let runReply: { full: BackupRecord | Error; database: BackupRecord | Error };
+/** Erro de POST .../detect (null = detecta). */
+let detectError: Error | null;
+/** O que o servidor gravou antes de responder ao POST .../run (ex.: a detecção que falhou). */
+let beforeRunReply: (() => void) | null;
 
 function baseView(): ProjectBackupView {
   return {
@@ -110,6 +114,8 @@ beforeEach(() => {
   view = baseView();
   calls = [];
   points = [];
+  detectError = null;
+  beforeRunReply = null;
   runReply = { full: record({ id: "full1", status: "running" }), database: record({ id: "db1", status: "running", scope: "database" }) };
   apiFetchMock.mockReset();
   apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
@@ -126,8 +132,10 @@ beforeEach(() => {
       case "GET /api/auth/2fa":
         return { enabled: false };
       case "POST /api/backups/projects/p1/detect":
+        if (detectError) throw detectError;
         return view;
       case "POST /api/backups/targets/project:p1/run": {
+        beforeRunReply?.();
         const reply = body?.scope === "database" ? runReply.database : runReply.full;
         if (reply instanceof Error) throw reply;
         return reply;
@@ -280,6 +288,36 @@ describe("aba Backups do projeto — Só o banco", () => {
     await waitFor(() => expect(screen.getByTestId("project-run-error")).toHaveTextContent("Faça o primeiro deploy"));
   });
 
+  it("depois do 409, a aba recarregada mostra o motivo 'detecção falhou' com o atalho, e o atalho responde ali mesmo", async () => {
+    runReply.database = new ApiRequestError(409, "detection_failed", "o projeto estava parado");
+    // o servidor detecta de novo antes de responder e guarda a detecção com erro
+    beforeRunReply = () => {
+      view = { ...view, detection: detection({ databases: [], error: "o projeto estava parado" }) };
+    };
+    renderCard();
+    fireEvent.click(await screen.findByTestId("db-only-run"));
+    expect(await screen.findByTestId("project-run-error")).toHaveTextContent(/Não deu para conferir os bancos de dados/);
+    const note = await screen.findByTestId("db-only-unavailable");
+    expect(note).toHaveTextContent(/não conseguiu conferir os bancos de dados deste projeto/);
+    expect(screen.queryByTestId("db-only-run")).not.toBeInTheDocument();
+    // o atalho: com o projeto de pé, a detecção encontra o banco e o botão volta; o retorno fica perto do clique
+    beforeRunReply = null;
+    view = { ...view, detection: detection() };
+    fireEvent.click(within(note).getByTestId("db-only-detect"));
+    expect(await screen.findByTestId("project-run-notice")).toHaveTextContent("Detecção atualizada.");
+    expect(screen.queryByTestId("project-run-error")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("db-only-run")).toBeInTheDocument();
+  });
+
+  it("o atalho 'Detectar de novo' que falha mostra o erro perto dos botões", async () => {
+    view = { ...baseView(), detection: null };
+    detectError = new ApiRequestError(409, "detection_failed", "Docker não respondeu.");
+    renderCard();
+    fireEvent.click(await screen.findByTestId("db-only-detect"));
+    expect(await screen.findByTestId("project-run-error")).toHaveTextContent("Docker não respondeu.");
+    expect(screen.getByTestId("db-only-unavailable")).toBeInTheDocument();
+  });
+
   it("em inglês: os erros 409 e 400 também ficam claros", async () => {
     setLocale("en");
     runReply.database = new ApiRequestError(400, "no_databases", "Nenhum banco de dados deste projeto está marcado para o backup.");
@@ -340,12 +378,10 @@ describe("selo 'Só banco' e o último backup completo", () => {
     expect(within(lines[3]!).queryByTestId("scope-badge")).not.toBeInTheDocument();
   });
 
-  it("último backup só do banco: selo no resumo e o último completo ao lado (pelo histórico)", async () => {
+  it("último backup só do banco: selo no resumo e o último completo ao lado (o último sucesso do item)", async () => {
     const db = record({ id: "db1", fileName: "2026-10-14_10-00-banco.7z", scope: "database", finishedAt: "2026-10-14T13:00:00Z" });
-    const full = record({ id: "full1", fileName: "2026-10-13_03-00.7z", finishedAt: "2026-10-13T06:00:00Z", status: "warning" });
-    const failedFull = record({ id: "full0", status: "failed", finishedAt: "2026-10-13T09:00:00Z" });
-    view.target = { ...view.target, lastBackup: db, lastSuccessAt: "2026-10-01T06:00:00Z" };
-    view.history = [db, failedFull, full];
+    view.target = { ...view.target, lastBackup: db, lastSuccessAt: "2026-10-13T06:00:00Z" };
+    view.history = [db, record({ id: "full1", fileName: "2026-10-13_03-00.7z", finishedAt: "2026-10-13T06:00:00Z" })];
     renderCard();
     const lastFull = await screen.findByTestId("project-last-full");
     expect(lastFull.textContent).toMatch(/^Último backup completo: 13\/10\/2026/);
@@ -353,13 +389,19 @@ describe("selo 'Só banco' e o último backup completo", () => {
     expect(within(summary).getByTestId("scope-badge")).toHaveTextContent("Só banco");
   });
 
-  it("sem completo no histórico: usa o último sucesso do item; sem nenhum, diz que ainda não há", async () => {
-    const db = record({ id: "db1", scope: "database" });
+  it("completo incompleto ('concluído com avisos') ou agendado sem nada a copiar no histórico NÃO vira o último completo", async () => {
+    const db = record({ id: "db1", fileName: "2026-10-14_10-00-banco.7z", scope: "database", finishedAt: "2026-10-14T13:00:00Z" });
+    // dump que falhou / Redis sem SAVE: completo com avisos, que o servidor não conta (lastSuccessAt fica no anterior)
+    const incomplete = record({ id: "full2", fileName: "2026-10-13_03-00.7z", status: "warning", finishedAt: "2026-10-13T06:00:00Z", warnings: ["SAVE do Redis não confirmou"] });
+    // agendado sem nada a copiar: aviso sem arquivo
+    const empty = record({ id: "full3", fileName: null, status: "warning", finishedAt: "2026-10-13T09:00:00Z", trigger: "schedule" });
+    const failed = record({ id: "full4", status: "failed", finishedAt: "2026-10-13T10:00:00Z" });
     view.target = { ...view.target, lastBackup: db, lastSuccessAt: "2026-10-01T06:00:00Z" };
-    view.history = [db];
+    view.history = [db, failed, empty, incomplete];
     renderCard();
     expect((await screen.findByTestId("project-last-full")).textContent).toMatch(/^Último backup completo: 01\/10\/2026/);
     cleanup();
+    // sem nenhum completo íntegro: diz que ainda não há, mesmo com os "completos" com aviso no histórico
     view.target = { ...view.target, lastSuccessAt: null };
     renderCard();
     expect(await screen.findByTestId("project-last-full")).toHaveTextContent("Ainda sem backup completo.");
