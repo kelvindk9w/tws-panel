@@ -1,6 +1,6 @@
 # Estado do trabalho — TWS Panel
 
-Atualizado em: 2026-11-24
+Atualizado em: 2026-12-02
 
 Este arquivo cobre **só o trabalho do painel** (este repositório público) e só o que é **de longa
 duração**: itens parados, pendências, ideias, decisões e uma lista curta do que entrou por último. A
@@ -108,6 +108,35 @@ Leia esta seção primeiro. Ela foi escrita no fim da terceira etapa (15/11/2026
 
 Leia [`docs/processo/forma-de-trabalhar.md`](../processo/forma-de-trabalhar.md) e esta seção. A
 primeira tarefa sai da `dev`, num worktree em `.claude/worktrees/`.
+
+## Em andamento
+
+Plano de lançamento aprovado pelo Kelvin em 2026-12-02. Tarefas despachadas em 2026-12-02, todas a
+partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o prefixo>`:
+
+| Tarefa | Branch | Situação |
+| --- | --- | --- |
+| Trivy do CI: tirar o `cross-spawn` 7.0.6 (CRITICAL) da imagem final, vindo do npm/pnpm, e incorporar os bumps dos PRs do Dependabot #46, #47 e #48 (o #48 foi aberto contra a `main` por engano) | `chore/ci-trivy-dependencias` | despachada |
+| Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | despachada |
+| `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | despachada |
+| Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | despachada |
+| A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | despachada |
+
+### Fila depois (ainda não despachada)
+
+- **Parte A, "backup só do banco", em sequência depois do A1:** A2 (serviço e rota com escopo,
+  retenção separada, sem mexer em `lastSuccessAt`, `lastRemoteSentAt` e `lastSlot`); A3 (botão "Só o
+  banco" e selos nas telas, com i18n); A4 (documentação comoFuncionaSistema/backups).
+- **Parte B, barra de progresso do backup, logo depois:** B1 (bytes no 7z `-bsp1`, nas partes do S3 e
+  nos streams do docker); B2 (fases e previsão no serviço); B3 (componente de progresso, consulta a
+  cada 1,5 s).
+- **Fechamento:** validação na sandbox (porta SSH 2222; o Kelvin ainda está instalando), release
+  `v0.2.0` e o vídeo.
+
+### Pendências do Kelvin
+
+- DNS de `docs.tws.tec.br` na Cloudflare e o repositório do site de usuário.
+- Conferir de onde vêm os 1,4 GB do backup do projeto grande.
 
 ## Itens parados
 
