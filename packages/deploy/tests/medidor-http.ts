@@ -7,6 +7,15 @@
  * quando terminou, o status, o corpo (a versão do app) e, se a resposta veio do painel, o cabeçalho que diz qual
  * página (ex.: "pagina=atualizando").
  *
+ * Repetição única, como um navegador: quando a requisição falha numa conexão keep-alive REAPROVEITADA antes de
+ * chegar a resposta (ECONNRESET/EPIPE, o "socket hang up" de quando o servidor fecha uma conexão parada no mesmo
+ * instante em que o cliente a usa, por exemplo num reload do Caddy), ela é repetida UMA vez numa conexão nova e a
+ * amostra fica marcada com `repetida` (contada à parte no resumo). Se a repetição também falhar, é falha. Erro numa
+ * conexão nova, prazo estourado ou erro depois de a resposta começar nunca são repetidos: contam como falha direta.
+ * Fontes: Node.js, `request.reusedSocket` (https://nodejs.org/api/http.html#requestreusedsocket, o exemplo repete
+ * exatamente este caso); RFC 9112 §9.3.1 (o cliente PODE repetir uma requisição idempotente quando a conexão cai
+ * antes da resposta); RFC 9110 §9.2.2 (GET é idempotente). Os navegadores fazem o mesmo.
+ *
  * Nada aqui fala com o Docker: só HTTP para o endereço dado.
  */
 import http from "node:http";
@@ -24,6 +33,8 @@ export interface Amostra {
   erro?: string;
   /** Valor do cabeçalho do painel (página de erro do proxy), se veio. */
   pagina?: string;
+  /** true = a primeira tentativa caiu numa conexão reaproveitada antes da resposta e esta é a repetição única. */
+  repetida?: boolean;
 }
 
 export interface OpcoesMedidor {
@@ -42,7 +53,7 @@ export interface Medidor {
   sucessosDepois(desde: number): number;
   /** Espera ativa (consulta a cada 50 ms) até `n` respostas 2xx depois de `desde`; lança no prazo. */
   esperarSucessos(n: number, desde: number, prazoMs: number): Promise<void>;
-  /** Para de disparar, espera as requisições em curso e devolve tudo o que foi anotado. */
+  /** Para de disparar, espera as requisições em curso e devolve tudo o que foi anotado (chamar de novo devolve o mesmo). */
   parar(): Promise<Amostra[]>;
 }
 
@@ -54,19 +65,23 @@ export function iniciarMedidor(opts: OpcoesMedidor): Medidor {
   const amostras: Amostra[] = [];
   const emCurso = new Set<Promise<void>>();
 
-  const disparar = (): void => {
-    const enviadaEm = Date.now();
-    const feita = new Promise<void>((resolve) => {
+  type Resultado = Omit<Amostra, "enviadaEm" | "respondidaEm" | "repetida"> & { repetivel: boolean };
+
+  /** Uma tentativa. `agente` false = conexão nova, só desta requisição. */
+  const tentar = (agente: http.Agent | false): Promise<Resultado> =>
+    new Promise<Resultado>((resolve) => {
       let fechou = false;
-      const fechar = (a: Omit<Amostra, "enviadaEm" | "respondidaEm">): void => {
+      let respondeu = false;
+      let estourou = false;
+      const fechar = (r: Resultado): void => {
         if (fechou) return;
         fechou = true;
-        amostras.push({ enviadaEm, respondidaEm: Date.now(), ...a });
-        resolve();
+        resolve(r);
       };
       const req = http.request(
-        { host: "127.0.0.1", port: opts.porta, path: "/", method: "GET", agent, headers: { host: opts.host } },
+        { host: "127.0.0.1", port: opts.porta, path: "/", method: "GET", agent: agente, headers: { host: opts.host } },
         (res) => {
+          respondeu = true;
           let corpo = "";
           res.setEncoding("utf8");
           res.on("data", (parte: string) => {
@@ -78,19 +93,36 @@ export function iniciarMedidor(opts: OpcoesMedidor): Medidor {
               status: res.statusCode ?? null,
               corpo: corpo.slice(0, 200).trim(),
               ...(typeof pagina === "string" ? { pagina } : {}),
+              repetivel: false,
             });
           });
-          res.on("error", (err) => fechar({ status: null, corpo: "", erro: err.message }));
+          res.on("error", (err) => fechar({ status: null, corpo: "", erro: err.message, repetivel: false }));
         },
       );
-      req.setTimeout(prazoMs, () => req.destroy(new Error(`sem resposta em ${prazoMs} ms`)));
-      req.on("error", (err) => fechar({ status: null, corpo: "", erro: err.message }));
+      req.setTimeout(prazoMs, () => {
+        estourou = true;
+        req.destroy(new Error(`sem resposta em ${prazoMs} ms`));
+      });
+      req.on("error", (err: NodeJS.ErrnoException) => {
+        const caiuAntes = req.reusedSocket && !respondeu && !estourou && (err.code === "ECONNRESET" || err.code === "EPIPE");
+        fechar({ status: null, corpo: "", erro: err.message, repetivel: caiuAntes });
+      });
       req.end();
     });
+
+  const disparar = (): void => {
+    const enviadaEm = Date.now();
+    const feita = (async () => {
+      const primeira = await tentar(agent);
+      const final = primeira.repetivel ? { ...(await tentar(false)), repetida: true } : primeira;
+      const { repetivel: _r, ...dados } = final;
+      amostras.push({ enviadaEm, respondidaEm: Date.now(), ...dados });
+    })();
     emCurso.add(feita);
     void feita.then(() => emCurso.delete(feita));
   };
 
+  let parada: Promise<Amostra[]> | null = null;
   const timer = setInterval(disparar, Math.round(1000 / porSegundo));
   disparar();
 
@@ -106,11 +138,14 @@ export function iniciarMedidor(opts: OpcoesMedidor): Medidor {
         await new Promise((r) => setTimeout(r, 50));
       }
     },
-    async parar() {
-      clearInterval(timer);
-      await Promise.all([...emCurso]);
-      agent.destroy();
-      return [...amostras].sort((a, b) => a.enviadaEm - b.enviadaEm);
+    parar() {
+      parada ??= (async () => {
+        clearInterval(timer);
+        await Promise.all([...emCurso]);
+        agent.destroy();
+        return [...amostras].sort((a, b) => a.enviadaEm - b.enviadaEm);
+      })();
+      return parada;
     },
   };
 }
@@ -123,6 +158,12 @@ export interface Resumo {
   errosDeConexao: number;
   /** Respostas que foram a página "Atualizando" do painel. */
   paginasAtualizando: number;
+  /** Falhas que NÃO foram a página "Atualizando" (503 com o cabeçalho do painel): erro, outro status, corpo estranho. */
+  falhasForaDaPaginaAtualizando: number;
+  /** Requisições repetidas uma vez porque a conexão reaproveitada caiu antes da resposta (ver o topo do arquivo). */
+  repeticoes: number;
+  /** Dessas, quantas falharam também na repetição (já contadas em `falhas`). */
+  repeticoesQueFalharam: number;
   /** Status das falhas (ex.: { "503": 12, "erro": 1 }). */
   statusDasFalhas: Record<string, number>;
   /** Maior intervalo (ms) entre duas respostas 2xx seguidas, pela hora de chegada. */
@@ -155,6 +196,9 @@ export function resumir(amostras: Amostra[], inicio: number, antiga: string, nov
   let falhas = 0;
   let errosDeConexao = 0;
   let paginasAtualizando = 0;
+  let falhasForaDaPaginaAtualizando = 0;
+  let repeticoes = 0;
+  let repeticoesQueFalharam = 0;
   let maiorLatenciaMs = 0;
   let maiorIntervaloSemRespostaMs = 0;
   let anteriorOk: number | null = null;
@@ -164,10 +208,14 @@ export function resumir(amostras: Amostra[], inicio: number, antiga: string, nov
 
   for (const a of porChegada) {
     maiorLatenciaMs = Math.max(maiorLatenciaMs, a.respondidaEm - a.enviadaEm);
-    if (a.pagina?.includes("pagina=atualizando")) paginasAtualizando++;
+    const atualizando = a.pagina?.includes("pagina=atualizando") === true;
+    if (atualizando) paginasAtualizando++;
+    if (a.repetida) repeticoes++;
     const valida = ok(a) && (a.corpo === antiga || a.corpo === nova);
     if (!valida) {
       falhas++;
+      if (a.repetida) repeticoesQueFalharam++;
+      if (!(a.status === 503 && atualizando)) falhasForaDaPaginaAtualizando++;
       if (a.status === null) errosDeConexao++;
       const chave = a.status === null ? "erro" : ok(a) ? `${a.status} corpo inesperado` : String(a.status);
       statusDasFalhas[chave] = (statusDasFalhas[chave] ?? 0) + 1;
@@ -176,6 +224,7 @@ export function resumir(amostras: Amostra[], inicio: number, antiga: string, nov
           `+${a.enviadaEm - inicio} ms → ${a.status ?? "erro"} em ${a.respondidaEm - a.enviadaEm} ms` +
             (a.pagina ? ` (${a.pagina})` : "") +
             (a.erro ? ` (${a.erro})` : "") +
+            (a.repetida ? " (já na repetição)" : "") +
             (ok(a) ? ` corpo=${JSON.stringify(a.corpo.slice(0, 40))}` : ""),
         );
       }
@@ -196,6 +245,9 @@ export function resumir(amostras: Amostra[], inicio: number, antiga: string, nov
     falhas,
     errosDeConexao,
     paginasAtualizando,
+    falhasForaDaPaginaAtualizando,
+    repeticoes,
+    repeticoesQueFalharam,
     statusDasFalhas,
     maiorIntervaloSemRespostaMs,
     maiorLatenciaMs,

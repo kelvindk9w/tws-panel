@@ -5,7 +5,11 @@
  * painel (CADDY_IMAGE) e o Caddyfile do gerador real (CaddyManager.apply → renderCaddyfile, validate e reload pela
  * mesma fila), a rede do proxy do projeto, e um app HTTP mínimo na imagem Node que o painel usa para Next.js
  * (NODE_SERVER_IMAGES). O app responde com a própria versão ("v1", "v2", "v3") e demora ATRASO_APP_MS para começar
- * a escutar, como um servidor de verdade subindo. Um cliente faz ~20 requisições por segundo pelo Caddy durante:
+ * a escutar, como um servidor de verdade subindo. Um cliente (medidor-http.ts) faz ~20 requisições por segundo pelo
+ * Caddy, por HTTP: o domínio do teste é `*.localhost`, que o gerador serve só em HTTP, sem certificado (o caminho
+ * HTTPS não entra na medição). Como um navegador, o cliente repete UMA vez, numa conexão nova, a requisição cuja
+ * conexão keep-alive reaproveitada caiu antes da resposta (as fontes estão no medidor); essas repetições são
+ * contadas à parte e uma repetição que também falha conta como falha. A medição cobre:
  *
  *  (b) quatro reloads seguidos do Caddy (as quatro configurações que um deploy aplica: aviso ligado, fase de troca,
  *      fim da fase, aviso desligado), com o app parado no v1 → exige 0 falhas;
@@ -13,7 +17,8 @@
  *      temporário, reaponte, drenagem, parada da anterior), upstream de sempre, health check pelo domínio, aviso
  *      desligado e remoção do `-previous` → exige 0 falhas e versões que só avançam (depois do primeiro v2, nenhum v1);
  *  (c) a LINHA DE BASE, o caminho com a troca desligada (para a atual e sobe a nova, como o node-server faz com
- *      keepPrevious): TEM de mostrar falhas ou a página "Atualizando". Se não mostrar, o medidor não mede nada.
+ *      keepPrevious): TEM de mostrar a página "Atualizando", e toda falha dela tem de ser essa página (503). Se
+ *      não mostrar, o medidor não mede nada; se falhar por outro motivo, mede outra coisa.
  *
  * Cada cenário imprime os números ([medição] ...): requisições, falhas, maior intervalo sem resposta, maior
  * latência e o momento da virada de versão, com os horários das etapas.
@@ -30,7 +35,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CADDY_IMAGE, NODE_SERVER_DEFAULT_MAJOR, NODE_SERVER_IMAGES } from "@paas/core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { caddyExecProbe, performSwap, pickNextAlias, swapEligibility, swapNames, type SwapNames } from "../src/blue-green.js";
 import { CaddyManager, renderCaddyfile, type CaddyTarget } from "../src/caddy.js";
 import { run } from "../src/exec.js";
@@ -103,7 +108,8 @@ function imprimir(cenario: string, r: Resumo, linha: LinhaDoTempo, fim: number):
   const linhas = [
     `[medição] ${cenario}`,
     `  duração do cenário: ${fim - linha.inicio} ms · requisições: ${r.requisicoes} · respostas 2xx certas: ${r.sucessos} · falhas: ${r.falhas}` +
-      ` (erros de conexão: ${r.errosDeConexao}; página "Atualizando": ${r.paginasAtualizando}; por status: ${JSON.stringify(r.statusDasFalhas)})`,
+      ` (erros de conexão: ${r.errosDeConexao}; página "Atualizando": ${r.paginasAtualizando}; por status: ${JSON.stringify(r.statusDasFalhas)})` +
+      ` · repetições por conexão reaproveitada que caiu: ${r.repeticoes} (falharam também: ${r.repeticoesQueFalharam})`,
     `  maior intervalo sem resposta 2xx: ${r.maiorIntervaloSemRespostaMs} ms · maior latência: ${r.maiorLatenciaMs} ms`,
     `  versões: ${JSON.stringify(r.versoes)} · primeira versão nova: ${r.primeiraVersaoNovaMs === null ? "—" : `+${r.primeiraVersaoNovaMs} ms`}` +
       ` · última versão antiga: ${r.ultimaVersaoAntigaMs === null ? "—" : `+${r.ultimaVersaoAntigaMs} ms`} · regressões (antiga depois da nova): ${r.regressoes}`,
@@ -127,8 +133,11 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
   const caddyNome = `${prefixo}-caddy`;
   // os nomes que o engine usa (prefixo-app, -app-next, -app-previous), na rede do proxy deste teste
   const nomes: SwapNames = { ...swapNames(prefixo, slug, false), network: redeProxy };
-  const espelho = mkdtempSync(path.join(tmpdir(), "paas-tsq-caddy-"));
+  // pasta do espelho do Caddyfile: criada no beforeAll (o corpo do describe roda mesmo com o teste pulado)
+  let espelho: string | null = null;
   let caddy: CaddyManager;
+  // o medidor do cenário em curso: se o cenário falhar no meio, o afterEach o para (senão ele seguiria disparando)
+  let medidorAtivo: Medidor | null = null;
   let portaCaddy = 0;
 
   const alvo = (flags: Partial<CaddyTarget> = {}): CaddyTarget => ({
@@ -194,6 +203,7 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
   /** Começa a medir e espera o aquecimento; devolve o medidor e o zero do cenário. */
   const comecarMedicao = async (): Promise<{ medidor: Medidor; linha: LinhaDoTempo }> => {
     const medidor = iniciarMedidor({ porta: portaCaddy, host: dominio, porSegundo: REQ_POR_SEGUNDO, prazoMs: 30_000 });
+    medidorAtivo = medidor;
     await medidor.esperarSucessos(AQUECIMENTO, 0, 60_000);
     return { medidor, linha: new LinhaDoTempo(Date.now()) };
   };
@@ -201,7 +211,9 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
   const terminarMedicao = async (medidor: Medidor): Promise<{ fim: number; amostras: Awaited<ReturnType<Medidor["parar"]>> }> => {
     const fim = Date.now();
     await medidor.esperarSucessos(AQUECIMENTO, fim, 60_000);
-    return { fim, amostras: await medidor.parar() };
+    const amostras = await medidor.parar();
+    medidorAtivo = null;
+    return { fim, amostras };
   };
 
   const limpar = async (): Promise<void> => {
@@ -209,10 +221,12 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
     if (ids.length) await docker(["rm", "-f", ...ids], { timeoutMs: 120_000 });
     for (const rede of [redeProxy, redePainel, redeCaddy]) await docker(["network", "rm", rede]);
     for (const volume of volumes) await docker(["volume", "rm", volume]);
-    rmSync(espelho, { recursive: true, force: true });
+    if (espelho) rmSync(espelho, { recursive: true, force: true });
   };
 
   beforeAll(async () => {
+    const pastaEspelho = mkdtempSync(path.join(tmpdir(), "paas-tsq-caddy-"));
+    espelho = pastaEspelho;
     for (const imagem of [CADDY_IMAGE, APP_IMAGE]) {
       if ((await docker(["image", "inspect", imagem])).code !== 0) await dockerOk(["pull", "--quiet", imagem], { timeoutMs: 600_000 });
     }
@@ -240,7 +254,7 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
       rotulo,
       CADDY_IMAGE,
     ]);
-    caddy = new CaddyManager(espelho, CADDY_IMAGE, { http: 0, https: 0 }, {
+    caddy = new CaddyManager(pastaEspelho, CADDY_IMAGE, { http: 0, https: 0 }, {
       containerName: caddyNome,
       network: redeCaddy,
       panelNetwork: redePainel,
@@ -263,10 +277,20 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
     await esperarAte("o site responder v1 pelo Caddy", 120_000, () => respondeVersao("v1"));
   }, 900_000);
 
+  afterEach(async () => {
+    const medidor = medidorAtivo;
+    medidorAtivo = null;
+    await medidor?.parar();
+  }, 120_000);
+
   afterAll(async () => {
     await limpar();
     const sobra = (await docker(["ps", "-aq", "--filter", `label=${rotulo}`])).stdout.trim();
     expect(sobra, "containers do teste que sobraram").toBe("");
+    const redes = (await docker(["network", "ls", "-q", "--filter", `label=${rotulo}`])).stdout.trim();
+    expect(redes, "redes do teste que sobraram").toBe("");
+    const vols = (await docker(["volume", "ls", "-q", "--filter", `label=${rotulo}`])).stdout.trim();
+    expect(vols, "volumes do teste que sobraram").toBe("");
   }, 300_000);
 
   it("(b) quatro reloads seguidos do Caddy, como os de um deploy, não derrubam nenhuma requisição", async () => {
@@ -361,8 +385,12 @@ describe.skipIf(!REAL)("troca sem queda medida com Docker e Caddy reais", () => 
     const r = resumir(amostras, linha.inicio, "v2", "v3");
     imprimir("(c) linha de base sem troca (para e sobe) v2 → v3", r, linha, fim);
 
-    // se nem parando o app o medidor vê falha ou a página "Atualizando", ele não está medindo
-    expect(r.falhas + r.paginasAtualizando).toBeGreaterThan(0);
+    // se nem parando o app o medidor vê a página "Atualizando", ele não está medindo; e a queda tem de aparecer
+    // por esse motivo (503 com a página do painel), não por erro de conexão ou outro status (as repetições por
+    // conexão reaproveitada que caiu não são falha; uma repetição que falha conta aqui, como qualquer falha)
+    expect(r.paginasAtualizando).toBeGreaterThan(0);
+    expect(r.falhasForaDaPaginaAtualizando, r.exemplosDeFalha.join("\n")).toBe(0);
+    expect(r.statusDasFalhas).toEqual({ "503": r.falhas });
     expect(r.maiorIntervaloSemRespostaMs).toBeGreaterThan(1_000);
     expect(r.versoes.v3).toBeGreaterThan(0);
   }, 600_000);
