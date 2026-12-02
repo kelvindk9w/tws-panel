@@ -94,8 +94,45 @@ describe("nome do arquivo: os dois formatos", () => {
   it("backupFileName recusa número de colisão ou carimbo que não formariam um nome válido", () => {
     const stamp = backupFileStamp(d);
     for (const seq of [0, -1, 1.5, 1000, Number.NaN, Number.POSITIVE_INFINITY]) expect(() => backupFileName(stamp, "full", seq)).toThrow(RangeError);
-    for (const ruim of ["", "2026-10-04", "2026-13-04_03-07", "../2026-10-04_03-07", "2026-10-04_03-07/x", "2026-10-04_03-07-banco"]) {
-      expect(() => backupFileName(ruim, "database")).toThrow(RangeError);
+    expect(() => backupFileName(stamp, "banco" as never)).toThrow(RangeError);
+  });
+
+  it("backupFileName só aceita o carimbo exato AAAA-MM-DD_HH-MM, em qualquer escopo e número", () => {
+    const ruins = [
+      "",
+      "2026-10-04",
+      "2026-13-04_03-07",
+      "2026-02-30_03-07",
+      "../2026-10-04_03-07",
+      "2026-10-04_03-07/x",
+      " 2026-10-04_03-07",
+      "2026-10-04_03-07 ",
+      "2026-10-04_03-07\n",
+      // sufixos embutidos no carimbo mudariam o escopo ou o número lidos do nome
+      "2026-10-04_03-07-banco",
+      "2026-10-04_03-07-2",
+      "2026-10-04_03-07-2-banco",
+      "2026-10-04_03-07-999",
+      "2026-10-04_03-07-1",
+    ];
+    for (const ruim of ruins) {
+      for (const scope of BACKUP_SCOPES) {
+        for (const seq of [1, 2, 3]) {
+          expect(() => backupFileName(ruim, scope, seq), `${JSON.stringify(ruim)} ${scope} ${seq}`).toThrow(RangeError);
+        }
+      }
+    }
+  });
+
+  it("todo nome gerado é lido de volta com o mesmo carimbo, escopo e número", () => {
+    const r = sorteio(4102026);
+    for (let caso = 0; caso < 300; caso++) {
+      const quando = new Date(2020 + Math.floor(r() * 10), Math.floor(r() * 12), 1 + Math.floor(r() * 28), Math.floor(r() * 24), Math.floor(r() * 60));
+      const scope = BACKUP_SCOPES[Math.floor(r() * 2)]!;
+      const seq = r() < 0.5 ? 1 : 2 + Math.floor(r() * (MAX_BACKUP_FILE_SEQ - 1));
+      const nome = backupFileName(backupFileStamp(quando), scope, seq);
+      expect(parseBackupFileName(nome)).toEqual({ stamp: quando, seq, scope });
+      expect(backupScopeFromFileName(nome)).toBe(scope);
     }
   });
 
@@ -218,6 +255,28 @@ describe("ordem dos arquivos (orderBackupFiles)", () => {
     const nomes = ["2026-10-14_12-00.7z", "2026-10-14_08-00.7z"];
     orderBackupFiles(nomes, () => null);
     expect(nomes).toEqual(["2026-10-14_12-00.7z", "2026-10-14_08-00.7z"]);
+  });
+});
+
+/** A regra do serviço (apps/server/src/services/backup-service.ts → orderBackups), copiada como referência. */
+function ordemDoServico(names: string[], when: (name: string) => number | null): string[] {
+  const time = (n: string): number => when(n) ?? parseBackupFileStamp(n)?.getTime() ?? 0;
+  const seq = (n: string): number => Number(/_\d{2}-\d{2}-(\d{1,3})\.7z$/.exec(n)?.[1] ?? 1);
+  return [...names].sort((a, b) => time(a) - time(b) || seq(a) - seq(b) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+describe("ordem: equivalência com a regra do serviço", () => {
+  it("só com backups completos, orderBackupFiles ordena igual ao orderBackups do serviço (sorteado)", () => {
+    const r = sorteio(91234);
+    for (let caso = 0; caso < 300; caso++) {
+      const n = Math.floor(r() * 10);
+      const nomes = Array.from({ length: n }, () =>
+        backupFileName(`2026-10-${String(1 + Math.floor(r() * 3)).padStart(2, "0")}_${String(Math.floor(r() * 3)).padStart(2, "0")}-00`, "full", r() < 0.5 ? 1 : 2 + Math.floor(r() * 3)),
+      );
+      const registrados = new Map(nomes.filter(() => r() < 0.3).map((nome) => [nome, Date.UTC(2026, 9, 1 + Math.floor(r() * 3))]));
+      const when = (nome: string): number | null => registrados.get(nome) ?? null;
+      expect(orderBackupFiles(nomes, when)).toEqual(ordemDoServico(nomes, when));
+    }
   });
 });
 

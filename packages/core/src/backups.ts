@@ -148,15 +148,22 @@ export function backupScopeFromFileName(name: string): BackupScope | null {
   return parseBackupFileName(name)?.scope ?? null;
 }
 
+/** Carimbo exato de backupFileStamp, sem número de colisão nem sufixo. */
+const STAMP_RE = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}$/;
+
 /**
- * Monta o nome do arquivo: `stamp` vem de backupFileStamp; `seq` 1 (padrão)
- * não leva número, 2 a 999 levam `-N`. Lança RangeError para um carimbo ou
- * número que não formariam um nome válido.
+ * Monta o nome do arquivo: `stamp` vem de backupFileStamp (só
+ * `AAAA-MM-DD_HH-MM`, nada depois); `seq` 1 (padrão) não leva número, 2 a 999
+ * levam `-N`. Lança RangeError para um carimbo ou número que não formariam um
+ * nome válido, ou cujo nome não seria lido de volta com o mesmo escopo e o
+ * mesmo número (um carimbo com `-banco` ou `-2` embutido, por exemplo).
  */
 export function backupFileName(stamp: string, scope: BackupScope = DEFAULT_BACKUP_SCOPE, seq = 1): string {
   if (!Number.isInteger(seq) || seq < 1 || seq > MAX_BACKUP_FILE_SEQ) throw new RangeError(`Número de colisão inválido no nome do backup: ${seq}`);
+  if (!isBackupScope(scope)) throw new RangeError(`Escopo inválido no nome do backup: ${JSON.stringify(scope)}`);
   const name = `${stamp}${seq === 1 ? "" : `-${seq}`}${scope === "database" ? BACKUP_DATABASE_FILE_SUFFIX : ""}.7z`;
-  if (!isValidBackupFileName(name)) throw new RangeError(`Carimbo inválido no nome do backup: ${JSON.stringify(stamp)}`);
+  const parsed = STAMP_RE.test(stamp) ? parseBackupFileName(name) : null;
+  if (!parsed || parsed.scope !== scope || parsed.seq !== seq) throw new RangeError(`Carimbo inválido no nome do backup: ${JSON.stringify(stamp)}`);
   return name;
 }
 
