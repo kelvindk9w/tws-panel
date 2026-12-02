@@ -142,6 +142,7 @@ import {
 } from "./backup-detect.js";
 import type { BackupDocker, ProjectContainer } from "./backup-docker.js";
 import { suggestPassphrase } from "./backup-passphrase.js";
+import { BackupProgressTracker, NO_PROGRESS, type BackupProgressTrackerOptions } from "./backup-progress.js";
 import { StorageError, type BackupStorage, type StoredObject } from "./backup-s3.js";
 import { currentSlot, isReminderDue, isRemoteStale, nextSlot, timezoneLabel } from "./backup-schedule.js";
 import { httpError } from "./http-error.js";
@@ -159,7 +160,8 @@ import { mailAuthError } from "./mail-auth-error.js";
 
 export interface Archiver {
   available(): Promise<boolean>;
-  create(archive: string, inputs: string[], opts: { password?: string | null }): Promise<void>;
+  /** `opts.onProgress`: porcentagem (0 a 100) da compactação, conforme o 7-Zip informa. */
+  create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }): Promise<void>;
   /** `signal`: interrompe na hora (o teste de restauração cancelado). Vale para os outros também. */
   test(archive: string, password: string | null, signal?: AbortSignal): Promise<void>;
   /** `only`: extrai só estes caminhos do arquivo. */
@@ -252,6 +254,11 @@ export interface BackupServiceOptions {
   tar?: LocalTar;
   /** Reinicia o painel (depois de restaurar o painel). */
   restartPanel?: () => void;
+  /**
+   * Progresso por bytes do backup em andamento (record.progress): intervalo mínimo entre atualizações (padrão
+   * 500 ms) e o cálculo da leitura (padrão nextBackupProgress do core; os testes trocam para simular erro).
+   */
+  progress?: Pick<BackupProgressTrackerOptions, "intervalMs" | "compute">;
   backupHour?: number;
   /** Prazo da consulta do roteiro ao armazenamento (backups de outro painel); padrão 5 s. Só ela: as operações de backup não mudam. */
   foreignCheckTimeoutMs?: number;
@@ -617,6 +624,13 @@ const REVEAL_WINDOW_MS = 15 * 60_000;
 const CHECK_FILE = `${BACKUP_ROOT_FOLDER}/_verificacao/senha.7z`;
 const MAX_EXTRA_FOLDERS = 20;
 
+/** O registro como vai para o disco: sem o progresso, que é só da memória. */
+function withoutProgress(r: BackupRecord): BackupRecord {
+  if (!("progress" in r)) return r;
+  const { progress: _progress, ...rest } = r;
+  return rest;
+}
+
 function formatBytes(n: number): string {
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1).replace(".", ",")} GB`;
   if (n >= 1024 ** 2) return `${Math.round(n / 1024 ** 2)} MB`;
@@ -649,7 +663,7 @@ const TEMP_FILE_RE = /\.(tmp|partial)$/;
  * copiar foi apagado de propósito (não faz parte do estado); arquivo que
  * existe e não pode ser lido faz o backup FALHAR, dizendo qual.
  */
-async function snapshotTree(src: string, dst: string, rel: string): Promise<void> {
+async function snapshotTree(src: string, dst: string, rel: string, onFile?: (bytes: number) => void): Promise<void> {
   let info;
   try {
     info = await lstat(src);
@@ -664,10 +678,11 @@ async function snapshotTree(src: string, dst: string, rel: string): Promise<void
       await mkdir(dst, { mode: info.mode & 0o777 });
       for (const name of await readdir(src)) {
         if (TEMP_FILE_RE.test(name)) continue;
-        await snapshotTree(path.join(src, name), path.join(dst, name), `${rel}/${name}`);
+        await snapshotTree(path.join(src, name), path.join(dst, name), `${rel}/${name}`, onFile);
       }
     } else if (info.isFile()) {
       await withFileLock(src, () => copyFile(src, dst));
+      onFile?.(info.size);
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -896,6 +911,7 @@ export class BackupService {
           r.finishedAt ??= new Date(this.now()).toISOString();
           interrupted = true;
         } else if (r.status === "running" || r.status === "queued") {
+          delete r.progress;
           r.status = "failed";
           r.error = "O painel reiniciou durante a operação. Faça de novo.";
           r.finishedAt ??= new Date(this.now()).toISOString();
@@ -982,7 +998,8 @@ export class BackupService {
     const run = this.writing.then(async () => {
       try {
         if (config) await this.writeJson(this.file, config);
-        if (history) await this.writeJson(this.historyFile, { entries: history });
+        // O progresso do backup em andamento é só da memória: nunca vai para o disco.
+        if (history) await this.writeJson(this.historyFile, { entries: history.map(withoutProgress) });
       } catch (err) {
         this.log(`Backups: não foi possível gravar no disco (${(err as Error).message}).`);
         throw err;
@@ -1704,6 +1721,10 @@ export class BackupService {
       }
     }
     for (const s of r.steps) if (s.status === "running") s.status = "done";
+    // Fim (com sucesso ou com falha): o progresso por bytes some do registro.
+    this.trackers.get(r)?.clear();
+    this.trackers.delete(r);
+    delete r.progress;
     r.finishedAt = new Date(this.now()).toISOString();
     if (r.status !== "failed" && r.trigger === "manual") {
       // Os dados do item voltaram (restauração) ou a pessoa fez o backup à mão: a agenda dele vale de novo.
@@ -2007,6 +2028,7 @@ export class BackupService {
     if (!(this.archiverOk ??= await this.opts.archiver.available())) {
       throw new BackupFailure("O 7-Zip não está instalado no container do painel. Atualize o painel (a imagem nova já traz o 7-Zip).");
     }
+    this.trackers.set(r, new BackupProgressTracker(r, { now: this.now, log: this.log, ...this.opts.progress }));
     const staging = await this.tempDir(kind);
     try {
       const content = path.join(staging, "conteudo");
@@ -2176,6 +2198,11 @@ export class BackupService {
       mounts.reduce((s, m) => s + (m.sizeBytes ?? 0), 0) +
       (withSource ? (detection.sourceFolder!.sizeBytes ?? 0) : 0);
     await this.ensureSpace(estimate, this.remoteFactor());
+    // Dump e cópias: o total é a estimativa da detecção (tamanho dos volumes dos bancos e dos marcados); o dump
+    // de um banco tem outro tamanho que o volume dele, então pode passar (totalEstimated). Sem tamanho: desconhecido.
+    const progress = this.progressOf(r);
+    progress.begin("dump", estimate > 0 ? estimate : null, true);
+    const counted = { onBytes: (n: number) => progress.add(n) };
 
     const items: ManifestItem[] = [];
     // Nomes de arquivo dentro do .7z: a troca de caracteres ("a b" e "a/b"
@@ -2229,7 +2256,7 @@ export class BackupService {
             this.incomplete.add(r);
           }
           const file = unique("bancos", `${base}-redis`, ".tar");
-          await docker.copyOut(c.id, "/data", path.join(content, file));
+          await docker.copyOut(c.id, "/data", path.join(content, file), counted);
           items.push({ type: "database", service: db.service, engine: "redis", file, destination: "/data" });
         }
       }
@@ -2240,14 +2267,14 @@ export class BackupService {
         const c = need(m.service);
         const file = unique("volumes", itemFileName(m.service, m.destination), ".tar");
         await mkdir(path.join(content, "volumes"), { recursive: true });
-        await docker.copyOut(c.id, m.destination, path.join(content, file));
+        await docker.copyOut(c.id, m.destination, path.join(content, file), counted);
         items.push({ type: "mount", service: m.service, destination: m.destination, mountType: m.type, source: m.source, isFile: m.isFile, file });
       }
       for (const x of extras) {
         const c = need(x.service);
         const file = unique("pastas", itemFileName(x.service, x.path), ".tar");
         await mkdir(path.join(content, "pastas"), { recursive: true });
-        await docker.copyOut(c.id, x.path, path.join(content, file));
+        await docker.copyOut(c.id, x.path, path.join(content, file), counted);
         items.push({ type: "extra", service: x.service, destination: x.path, file });
       }
     }
@@ -2256,6 +2283,8 @@ export class BackupService {
       const src = detection.sourceFolder!.path;
       await mkdir(path.join(content, "codigo"), { recursive: true });
       await this.tar.create(path.dirname(src), path.basename(src), path.join(content, "codigo", "codigo.tar"));
+      // O tar do código roda fora do painel (sem fluxo para contar): os bytes entram de uma vez, no fim.
+      progress.add((await stat(path.join(content, "codigo", "codigo.tar")).catch(() => null))?.size ?? 0);
       items.push({ type: "source", destination: src, file: "codigo/codigo.tar" });
     }
     const inputs = ["bancos", "volumes", "pastas", "codigo"].map((d) => path.join(content, d)).filter((p) => existsSync(p));
@@ -2286,14 +2315,14 @@ export class BackupService {
       namer.reserve(`bancos/${base}/_papeis.sql`);
       const item: ManifestItem = { type: "database", service: db.service, engine: "postgres", databases: [] };
       try {
-        await docker.execToFile(container, globals!.script, [], path.join(dir, "_papeis.sql"));
+        await docker.execToFile(container, globals!.script, [], path.join(dir, "_papeis.sql"), this.countBytes(r));
         item.globalsFile = `bancos/${base}/_papeis.sql`;
       } catch {
         r.warnings.push(`${db.service}: os papéis (usuários) do Postgres não foram copiados; os bancos foram.`);
       }
       for (const name of names) {
         const file = namer.unique(`bancos/${base}`, name.replace(/[^A-Za-z0-9._-]+/g, "_"), ".sql");
-        await this.dumpTo(container, one!.script, [name], path.join(content, file), db.service);
+        await this.dumpTo(r, container, one!.script, [name], path.join(content, file), db.service);
         item.databases!.push({ name, file });
       }
       return item;
@@ -2301,13 +2330,19 @@ export class BackupService {
     const [all] = dumpPlan(db.engine);
     const file = namer.unique("bancos", base, all!.ext ?? "");
     await mkdir(path.join(content, "bancos"), { recursive: true });
-    await this.dumpTo(container, all!.script, [], path.join(content, file), db.service);
+    await this.dumpTo(r, container, all!.script, [], path.join(content, file), db.service);
     return { type: "database", service: db.service, engine: db.engine, file };
   }
 
-  private async dumpTo(container: string, script: string, args: string[], out: string, service: string): Promise<void> {
+  /** Os bytes de um fluxo do backup somam no progresso dele (a cópia de segurança da restauração não mede). */
+  private countBytes(r: BackupRecord): { onBytes: (n: number) => void } {
+    const progress = this.progressOf(r);
+    return { onBytes: (n) => progress.add(n) };
+  }
+
+  private async dumpTo(r: BackupRecord, container: string, script: string, args: string[], out: string, service: string): Promise<void> {
     try {
-      await this.opts.docker.execToFile(container, script, args, out);
+      await this.opts.docker.execToFile(container, script, args, out, this.countBytes(r));
     } catch (err) {
       throw new BackupFailure(`O dump do banco "${service}" falhou: ${reasonOf(err)}`);
     }
@@ -2321,6 +2356,9 @@ export class BackupService {
     this.step(r, "Conferir o espaço em disco");
     const { sizes } = await docker.sizes([{ id: "mail", kind: "volume", source: mail.volume }]);
     await this.ensureSpace(sizes.mail ?? 0, this.remoteFactor());
+    // Total: o volume de dados do e-mail (a configuração e o webmail somam por cima: estimativa).
+    this.progressOf(r).begin("dump", sizes.mail ?? null, true);
+    const counted = this.countBytes(r);
     await mkdir(path.join(content, "email"), { recursive: true });
     const items: ManifestItem[] = [];
     // Cópia consistente: o Stalwart fica parado só durante a cópia (quem
@@ -2328,9 +2366,9 @@ export class BackupService {
     this.step(r, "Parar o e-mail por alguns segundos e copiar");
     if (state.running) await docker.stop(mail.container);
     try {
-      await docker.copyOut(mail.container, mail.dataPath, path.join(content, "email", "stalwart-data.tar"));
+      await docker.copyOut(mail.container, mail.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
       items.push({ type: "email", part: "stalwart-data", file: "email/stalwart-data.tar" });
-      await docker.copyOut(mail.container, mail.etcPath, path.join(content, "email", "stalwart-etc.tar"));
+      await docker.copyOut(mail.container, mail.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
       items.push({ type: "email", part: "stalwart-etc", file: "email/stalwart-etc.tar" });
     } finally {
       if (state.running) await docker.start(mail.container);
@@ -2338,7 +2376,7 @@ export class BackupService {
     const webmail = await docker.state(mail.webmailContainer);
     if (webmail.exists) {
       this.step(r, "Copiar o webmail");
-      await docker.copyOut(mail.webmailContainer, mail.webmailPath, path.join(content, "email", "webmail.tar"));
+      await docker.copyOut(mail.webmailContainer, mail.webmailPath, path.join(content, "email", "webmail.tar"), counted);
       items.push({ type: "email", part: "webmail", file: "email/webmail.tar" });
     }
     return {
@@ -2365,6 +2403,9 @@ export class BackupService {
     }
     await this.ensureSpace(size, this.remoteFactor());
     this.step(r, "Copiar o diretório de dados do painel");
+    // Total: o tamanho medido agora (os arquivos podem mudar até a cópia; os certificados do Caddy somam por cima).
+    const progress = this.progressOf(r);
+    progress.begin("dump", size, true);
     // O 7-Zip compacta uma cópia: com os arquivos em uso, um que some ou muda
     // no meio sai do .7z sem aviso (código 1 do 7-Zip, achado 3 da revisão).
     const copy = path.join(staging, "painel");
@@ -2372,7 +2413,7 @@ export class BackupService {
     const inputs: string[] = [];
     for (const p of live) {
       const name = path.basename(p);
-      await snapshotTree(p, path.join(copy, name), name);
+      await snapshotTree(p, path.join(copy, name), name, (n) => progress.add(n));
       // o que sumiu entre listar e copiar não entra (foi apagado de propósito)
       if (await lstat(path.join(copy, name)).catch(() => null)) inputs.push(path.join(copy, name));
     }
@@ -2409,7 +2450,7 @@ export class BackupService {
     const dir = path.join(staging, CADDY_ARCHIVE_DIR);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     try {
-      await this.opts.docker.copyOut(caddy.container, caddy.dataPath, path.join(dir, CADDY_ARCHIVE_FILE));
+      await this.opts.docker.copyOut(caddy.container, caddy.dataPath, path.join(dir, CADDY_ARCHIVE_FILE), this.countBytes(r));
     } catch (err) {
       await rm(dir, { recursive: true, force: true });
       r.warnings.push(
@@ -2428,6 +2469,28 @@ export class BackupService {
 
   /** Backups em andamento que ficaram incompletos (ver StoredCopyInfo.incomplete). */
   private readonly incomplete = new WeakSet<BackupRecord>();
+
+  /** Medidor de bytes de cada backup em andamento (record.progress). */
+  private readonly trackers = new WeakMap<BackupRecord, BackupProgressTracker>();
+
+  /** O medidor do registro; restauração, conferência e teste de restauração não medem (NO_PROGRESS). */
+  private progressOf(r: BackupRecord): Pick<BackupProgressTracker, "begin" | "add" | "set" | "clear"> {
+    return this.trackers.get(r) ?? NO_PROGRESS;
+  }
+
+  /** Tamanho das entradas do 7-Zip (o total da compactação); null se não deu para medir. */
+  private async inputsSize(inputs: string[]): Promise<number | null> {
+    try {
+      let total = 0;
+      for (const p of inputs) {
+        const s = await lstat(p).catch(() => null);
+        if (s) total += s.isDirectory() ? await dirSize(p) : s.isFile() ? s.size : 0;
+      }
+      return total > 0 ? total : null;
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * Nome que NENHUMA cópia conhecida usa: nem a pasta da VPS, nem o
@@ -2493,7 +2556,17 @@ export class BackupService {
     await mkdir(localDir, { recursive: true });
     const name = await this.uniqueName(localDir, folder, r.target, scope);
     const plain = path.join(staging, "local.7z");
-    await this.opts.archiver.create(plain, inputs, {});
+    const progress = this.progressOf(r);
+    // Compactação: o 7-Zip diz a porcentagem dos bytes de entrada; o total é o tamanho das entradas.
+    const compress = async (archive: string, from: string[], password: string | null): Promise<void> => {
+      const total = await this.inputsSize(from);
+      progress.begin("compress", total, false);
+      await this.opts.archiver.create(archive, from, {
+        ...(password ? { password } : {}),
+        onProgress: (percent) => progress.set(total === null ? 0 : Math.round((total * percent) / 100)),
+      });
+    };
+    await compress(plain, inputs, null);
     const localPath = path.join(localDir, name);
     await rename(plain, localPath);
     r.fileName = name;
@@ -2529,7 +2602,7 @@ export class BackupService {
       if (encrypt) {
         // A cópia externa é um SEGUNDO .7z, cifrado (nomes inclusive): a da VPS fica sem senha.
         upload = path.join(staging, "externo.7z");
-        await this.opts.archiver.create(upload, [...inputs, ...encryptedOnly], { password: pw });
+        await compress(upload, [...inputs, ...encryptedOnly], pw);
       }
       const hash = await sha256File(upload);
       const uploadSize = (await stat(upload)).size;
@@ -2537,12 +2610,15 @@ export class BackupService {
       if ((await storage.list(key)).some((o) => o.key === key)) {
         throw new BackupFailure(`Já existe uma cópia externa com o nome ${name}. O envio foi recusado para não sobrescrevê-la.`);
       }
-      await storage.upload(key, upload);
+      progress.begin("upload", uploadSize, false);
+      await storage.upload(key, upload, { onBytes: (sent) => progress.set(sent) });
       this.copyInfo(folder, name, "remote", { createdAt, sha256: hash, size: uploadSize, encrypted: encrypt, ...mark });
       r.remote = "uploaded";
       this.step(r, "Conferir a cópia externa (baixar e abrir)");
       const back = path.join(staging, "conferencia.7z");
-      await storage.download(key, back);
+      // Conferência: os bytes baixados de volta (o hash e o teste do 7-Zip que vêm depois não têm contagem).
+      progress.begin("verify", uploadSize, false);
+      await storage.download(key, back, { onBytes: (n) => progress.add(n) });
       if ((await sha256File(back)) !== hash) {
         throw new BackupFailure("A cópia baixada de volta não bate com a enviada (hash diferente). Nada foi apagado.");
       }
