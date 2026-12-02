@@ -3,7 +3,7 @@
   "modulo": "backups",
   "metodo": "GET",
   "url": "/api/backups/records/:id",
-  "resumo": "Um backup ou restauração (etapas, avisos, erro).",
+  "resumo": "Um backup ou restauração (etapas, avisos, erro) e, no backup em andamento, o progresso por bytes da fase atual.",
   "arquivoFonte": "apps/server/src/routes/backups.ts:248, apps/server/src/services/backup-service.ts:992",
   "autenticacao": {
     "exigida": true,
@@ -26,7 +26,7 @@
   "respostas": [
     {
       "status": 200,
-      "corpo": "BackupRecord"
+      "corpo": "BackupRecord (com progress?: BackupProgress enquanto o backup roda)"
     }
   ],
   "erros": [
@@ -49,10 +49,14 @@
     "apps/web/src/pages/settings/BackupSettings.tsx"
   ],
   "testes": [
+    "apps/server/tests/backup-progress.test.ts",
+    "apps/server/tests/backup-service.test.ts",
     "apps/server/tests/routes-backups.test.ts",
-    "apps/server/tests/backup-service.test.ts"
+    "apps/server/tests/token-alcance-rotas.test.ts"
   ],
   "observacoes": [
-    "Registro de backup traz scope ('full' ou 'database'). Registros anteriores à opção não têm o campo no arquivo de histórico; ao ler (GET /api/backups/records/:id, histórico da situação e da aba, lastBackup), o serviço preenche 'full'. targets[].lastSuccessAt e lastRemoteVerifiedAt só andam com backup completo."
+    "Registro de backup traz scope ('full' ou 'database'). Registros anteriores à opção não têm o campo no arquivo de histórico; ao ler (GET /api/backups/records/:id, histórico da situação e da aba, lastBackup), o serviço preenche 'full'. targets[].lastSuccessAt e lastRemoteVerifiedAt só andam com backup completo.",
+    "progress (só backup em andamento; ausente quando não há medição, na fila, terminado, restauração, conferência ou teste de restauração): { phase: 'dump' | 'compress' | 'upload' | 'verify'; bytesDone: bytes feitos NA FASE (zera ao trocar de fase); bytesTotal: total da fase ou null (desconhecido); totalEstimated: true = o total é estimativa (dump) e pode ser ultrapassado; bytesPerSecond: taxa por média móvel exponencial (meia-vida 10 s) ou null no início da fase; etaSeconds: segundos que faltam ou null (menos de 5 s de amostra, total desconhecido, taxa zero ou estimativa já ultrapassada) }. Fração para a barra: backupProgressFraction (@paas/core), null com total desconhecido. Atualizado no máximo a cada 500 ms; consultar mais rápido que isso não traz número novo. A compactação roda duas vezes com cópia externa cifrada (a segunda do zero). O envio até 64 MB vai de uma vez: os bytes saltam de 0 ao total no fim.",
+    "Alcance: o progress sai só onde o registro já sai (esta rota, o lastBackup da situação e o histórico da aba do projeto). Token limitado a projetos continua recebendo 404 para registro de outro projeto ou do painel, sem nada do progress."
   ]
 }

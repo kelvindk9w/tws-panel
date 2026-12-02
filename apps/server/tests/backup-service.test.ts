@@ -102,10 +102,13 @@ class FakeStorage implements BackupStorage {
   async upload(key: string, file: string, opts?: { onBytes?: (sent: number) => void }) {
     if (this.failUpload) throw new StorageError("O armazenamento respondeu com erro 500.", "server_error");
     const data = await readFile(file);
-    this.objects.set(key, data);
     opts?.onBytes?.(data.length);
     onMeasure?.();
+    // os testes seguram o envio aqui para olhar a situação com o backup no meio
+    if (this.gate) await this.gate;
+    this.objects.set(key, data);
   }
+  gate: Promise<void> | null = null;
   async download(key: string, file: string, opts?: { onBytes?: (bytes: number) => void }) {
     const obj = this.objects.get(key);
     if (!obj) throw new StorageError("Arquivo não encontrado no armazenamento.", "not_found");
@@ -5022,6 +5025,26 @@ describe("progresso por bytes do backup em andamento", () => {
     // houve atualização, mas bem menos que uma por pedaço
     expect(changes).toBeGreaterThan(0);
     expect(changes).toBeLessThan(dump.length / 3);
+  });
+
+  it("no meio do backup, o progress sai também na situação (lastBackup) e no histórico da aba do projeto", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    await connect();
+    let release!: () => void;
+    storage.gate = new Promise<void>((resolve) => (release = resolve));
+    const r = await service.runNow(projectTargetId("p1"), "admin");
+    while (r.progress?.phase !== "upload") await new Promise((res) => setTimeout(res, 5));
+    const target = (await service.status()).targets.find((t) => t.id === "project:p1")!;
+    expect(target.lastBackup).toMatchObject({ id: r.id, status: "running", progress: { phase: "upload" } });
+    const view = await service.projectView("p1");
+    expect(view.history.find((h) => h.id === r.id)!.progress).toMatchObject({ phase: "upload" });
+    // outro pedido na fila grava o histórico em disco enquanto este roda (com o progress na memória): sai sem ele
+    await service.runNow("email", "admin");
+    await service.flush();
+    expect(await readFile(path.join(dir, "backups-history.json"), "utf8")).not.toContain("progress");
+    release();
+    await service.idle();
+    expect((await service.status()).targets.find((t) => t.id === "project:p1")!.lastBackup).not.toHaveProperty("progress");
   });
 
   it("falha no dump: o registro fica com o erro e sem progress", async () => {
