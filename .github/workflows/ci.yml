@@ -149,30 +149,23 @@ jobs:
           # Allowlist de CVE CRITICAL que não está sob nosso controle direto.
           # Revisar a cada atualização da imagem base ou das dependências.
           #
-          # CVE-2026-59873 (tar 7.5.10/7.5.11 → fix em 7.5.19)
-          # Não é dependência do nosso pnpm-lock.yaml: é o `tar` vendorizado
-          # dentro do npm que já vem embutido em node:22-bookworm-slim. Sai
-          # sozinho quando a imagem base atualizar o npm.
-          CVE-2026-59873
-          #
           # CVE-2025-68121 (stdlib Go do binário do esbuild)
           # O esbuild é ferramenta de BUILD (dependência transitiva do Vite) e
           # nunca é executado em runtime — o painel roda o servidor Fastify, não
           # o bundler. Ele só aparece no scan porque a imagem de runtime copia o
-          # estágio de build inteiro, node_modules incluído (Dockerfile:87).
+          # estágio de build inteiro, node_modules incluído (COPY --from=build
+          # no estágio runtime do Dockerfile).
           # A correção de raiz é não levar devDependencies para a imagem final,
           # o que reduziria também o tamanho e a superfície de ataque; está
           # mantido aqui como dívida técnica conhecida.
           CVE-2025-68121
           #
-          # CVE-2026-56857 (stdlib Go 1.23.12 do binário do esbuild 0.25.12)
-          # Root.Mkdir(All) seguindo junctions para fora da raiz: afeta SÓ o
-          # Windows (junctions NTFS); a imagem roda em Linux. Mesmo binário de
-          # build do CVE-2025-68121 acima, nunca executado em runtime. O docker
-          # CLI e o compose já foram atualizados para versões com Go 1.26.10.
-          # Revisar quando o Vite/esbuild do lockfile sair da série 0.25 (ou
-          # quando o esbuild publicar binário com Go >= 1.26.9) e remover.
-          CVE-2026-56857
+          # Saíram em 02/12/2026 (Trivy 0.70.0):
+          #  - CVE-2026-59873 (tar vendorizado no npm): a imagem final não leva
+          #    mais npm, npx, corepack, pnpm nem yarn (ver o Dockerfile), e com
+          #    eles saiu também o CVE-2026-137199 do cross-spawn 7.0.6 embutido.
+          #  - CVE-2026-56857 (Go stdlib do esbuild): reclassificado como LOW,
+          #    não chega mais a este gate de CRITICAL.
           EOF
 
       - name: Trivy — CRITICAL da imagem (bloqueante)
