@@ -179,10 +179,19 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   (0.11.8 para 0.15.5, aguardando decisão do Kelvin) e T3 (para 1.x, depois do lançamento). Aviso: na
   versão nova os caches padrão somam cerca de 2,4 GiB, e o teto de 1 GiB terá de ser revisto.
 
+- **Sugestões do revisor (remetente do e-mail):** a recusa do script aparecer em "Tentativas
+  recusadas" (hoje aparece como "Sem confirmação" em Envios); o painel avisar quando o script
+  `paas-sender-check` não compilar, porque a regra falha aberta; fixar a `node:22-alpine` por digest
+  no CI e no teste.
+- **T2 `fix/stalwart-0-15`: liberada para começar** (a `fix/email-cabecalho-remetente` já está na
+  `dev`). Na T2: confirmar no CI que o `sender-policy.docker-real.test.ts` passa com a imagem nova, e
+  tratar as renomeações de chave da 0.12 (`server.http.*` para `http.*`, que inclui o
+  `allowed-endpoint`, e as `jmap.*`/`storage.encryption.*`).
+
 ### Lacunas de segurança triadas
 
 - `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho`: integrada em 2026-12-02 (aprovada em `742191d4`; merge `1fefa21c55a291082c0c5adbbfe277ee0cb6cf98`).
-- `fix/email-cabecalho-remetente` (lacuna d): o limite de memória do e-mail já está integrado; pode começar.
+- `fix/email-cabecalho-remetente` (lacuna d): integrada na `dev` em 2026-12-02 (aprovada em `46877e3e`, ciclo 2; merge `2092c523dfd91d16f024140eaabd05a5e3fed8d9`); o servidor de e-mail passa a exigir que o remetente da mensagem seja a própria caixa.
 - Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
   `fix/banco-copy-programa` e um registro final no threat model.
 
