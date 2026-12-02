@@ -4761,6 +4761,9 @@ describe("backup só do banco de dados", () => {
     service = build();
     const view = await service.projectView("p1");
     expect(view.history.find((h) => h.id === r.id)).toMatchObject({ scope: "full" });
+    expect(await service.record(r.id)).toMatchObject({ scope: "full" });
+    expect(view.target.lastBackup).toMatchObject({ id: r.id, scope: "full" });
+    expect((await service.status()).history.find((h) => h.id === r.id)).toMatchObject({ scope: "full" });
     expect((await service.points(P1))[0]).toMatchObject({ fileName: r.fileName, scope: "full" });
     docker.calls = [];
     const rr = await service.restore(P1, { fileName: r.fileName!, source: "local", confirm: "Loja" }, "admin");

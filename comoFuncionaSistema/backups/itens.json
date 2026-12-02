@@ -3,8 +3,8 @@
   "modulo": "backups",
   "metodo": "PUT/POST/GET",
   "url": "/api/backups/targets/:target, /:target/run, /:target/points",
-  "resumo": "Configuração de cada item (ligado, frequência 24/12/6 h, cópias na VPS e fora, itens marcados, pastas extras), Fazer backup agora e as datas para restaurar.",
-  "arquivoFonte": "apps/server/src/routes/backups.ts:223, apps/server/src/services/backup-service.ts:652",
+  "resumo": "Configuração de cada item (ligado, frequência 24/12/6 h, cópias na VPS e fora, itens marcados, pastas extras), Fazer backup agora (completo ou só do banco de dados) e as datas para restaurar.",
+  "arquivoFonte": "apps/server/src/routes/backups.ts (rota /run com runBody), apps/server/src/services/backup-service.ts (runNow, requireDatabases, collectProject, finishArchive, pointsFor)",
   "autenticacao": {
     "exigida": true,
     "tipo": "sessao",
@@ -55,6 +55,12 @@
         "tipo": "Array<{service, path}>",
         "obrigatorio": false,
         "regras": "até 20; caminho absoluto sem '..'"
+      },
+      {
+        "nome": "scope",
+        "tipo": "'full' | 'database'",
+        "obrigatorio": false,
+        "descricao": "Só no POST /:target/run. Corpo opcional: sem corpo, {} ou null = 'full' (como antes). 'database' = backup só do banco de dados (só projetos). Outro valor, outro tipo ou campo desconhecido: 400 (schema runBody, additionalProperties false)."
       }
     ],
     "headers": []
@@ -67,24 +73,29 @@
     {
       "status": 200,
       "quando": "run",
-      "corpo": "BackupRecord (na fila)"
+      "corpo": "BackupRecord (na fila), com scope 'full' ou 'database'. O mesmo escopo já na fila ou rodando devolve o mesmo registro (não duplica); o outro escopo entra na fila à parte."
     },
     {
       "status": 200,
       "quando": "points",
       "corpo": {
-        "points": "BackupPoint[] (local e/ou remote)"
+        "points": "BackupPoint[] (local e/ou remote), do mais novo ao mais antigo, cada um com scope ('database' se o nome termina em -banco; senão 'full')"
       }
     }
   ],
   "erros": [
+    {
+      "status": 400,
+      "codigo": "scope_not_supported|no_databases",
+      "detalhe": "run com scope 'database': no painel ou no e-mail (scope_not_supported); projeto sem banco reconhecido ou com todos os bancos desmarcados (no_databases)."
+    },
     {
       "status": 404,
       "codigo": "not_found"
     },
     {
       "status": 409,
-      "codigo": "not_deployed|email_unavailable"
+      "codigo": "not_deployed|email_unavailable|detection_failed"
     },
     {
       "status": 401,
@@ -95,7 +106,8 @@
     "Projeto: enabled, frequencyHours, localKeep ou remoteKeep no corpo põe followsDefaults=false (configuração própria; a auditoria diz isso). Só choices/extraFolders não muda. Painel e e-mail não seguem padrão.",
     "Banco reconhecido além da imagem: engineFromImage (postgres, postgis, pgvector, timescaledb, mysql, mysql-server, percona, mariadb, mongo e variantes, redis/valkey). Quando a imagem não diz, o painel junta sinais (variáveis POSTGRES_*, MYSQL_*, MARIADB_*, MONGO_INITDB_*, porta exposta, pasta de dados montada) e, com o contêiner ligado, roda uma sonda de leitura (ENGINE_PROBE_SCRIPT) com TRÊS respostas: 'achou' (<motor> installed|running), 'rodou e não achou nada' (none) e 'não deu para sondar' (erro ao executar). Regras: 'none' descarta todos os outros sinais (supavisor, postgres-backup-local nunca viram banco); servidor só INSTALADO exige a pasta de dados montada (a porta NÃO conta: imagens FROM postgres herdam o EXPOSE 5432 sem rodar servidor); servidor RODANDO basta; sem sonda possível, valem dois ou mais tipos de sinal incluindo a pasta de dados. Dump que falha de um banco reconhecido só por sinais ou sonda 'instalado': não derruba o backup do projeto; o serviço fica fora, o backup sai INCOMPLETO (não substitui o último completo) e o painel NOTIFICA (backup_failed, 'Backup de X incompleto: o serviço Y não foi copiado') para um banco de verdade não ficar sem backup em silêncio. Quando a sonda viu o servidor RODANDO (DetectedDatabase.serverRunning) ou a imagem diz o motor, a falha do dump continua derrubando o backup (alerta de falha). Em todos os casos o backup é o DUMP lógico (detectedBy: image | signals | probe aparece na aba).",
     "Banco que o painel NÃO reconhece: a pasta de dados dele (/var/lib/postgresql, /var/lib/mysql, /data/db, bitnami…) vem DESMARCADA, com o motivo (SUSPECTED_REASON) e a marca suspectedDatabase. Se a pessoa marcar mesmo assim, a cópia é um docker cp a quente do diretório do banco e o backup sai INCOMPLETO (aviso 'NÃO é um backup confiável do banco…'; não substitui as cópias completas anteriores nem alimenta o teste de restauração). Para ter backup de verdade: imagem reconhecida ou variáveis/porta do banco. SQLite em volume continua sendo cópia a quente (não coberto neste lote).",
-    "Reserva do deploy: o backup do projeto reserva o deploy do mesmo projeto enquanto copia bancos e arquivos (espera um deploy em andamento terminar, até 15 min) e solta antes de empacotar e enviar."
+    "Reserva do deploy: o backup do projeto reserva o deploy do mesmo projeto enquanto copia bancos e arquivos (espera um deploy em andamento terminar, até 15 min) e solta antes de empacotar e enviar.",
+    "Backup só do banco (run com scope 'database'): confere antes de entrar na fila que o projeto tem banco marcado (última detecção; sem ela, detecta). No job, copia SÓ os dumps dos bancos marcados (pastas suspeitas de banco não reconhecido viram aviso e o backup fica incompleto) e grava AAAA-MM-DD_HH-MM-banco.7z; o resto (compactar, cifrar, enviar, conferir, teste de restauração, retenção por escopo) é o do completo. Não atualiza lastSuccessAt, lastRemoteVerifiedAt, lastRemoteSentAt, lastStaleNoticeAt nem lastSlot e não solta a pausa pós-restauração."
   ],
   "dependencias": [
     {
@@ -106,7 +118,7 @@
     }
   ],
   "efeitosColaterais": [
-    "auditoria backups.settings / backups.run"
+    "auditoria backups.settings / backups.run (o texto diz 'Backup só do banco de dados de X' no escopo 'database')"
   ],
   "chamadoPor": [
     "apps/web/src/pages/settings/BackupSettings.tsx",
@@ -117,7 +129,9 @@
     "apps/server/tests/routes-backups.test.ts",
     "apps/server/tests/backup-service.test.ts",
     "apps/server/tests/backup-detect.test.ts (sinais, sonda, pasta suspeita)",
-    "apps/server/tests/backup-service.test.ts (banco que o painel não reconhece pela imagem)"
+    "apps/server/tests/backup-service.test.ts (banco que o painel não reconhece pela imagem)",
+    "apps/server/tests/backup-service.test.ts (describe 'backup só do banco de dados')",
+    "apps/server/tests/token-alcance-matriz.test.ts (o corpo com o escopo não muda o alcance)"
   ],
   "observacoes": [
     "Lote 1 (perda silenciosa de dados, 2026-10-16) — ver relatório interno lote1-perda-de-dados. Redis: o SAVE precisa responder OK; se não, o item é copiado com aviso e a cópia fica incompleta (status 'warning'). Itens cujos nomes viram o mesmo arquivo dentro do .7z (ex.: 'a b' e 'a/b', ou 'A_B' e 'a_b') ganham sufixo -2, -3…; o manifesto guarda o nome de cada um.",

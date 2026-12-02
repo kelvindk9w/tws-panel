@@ -20,7 +20,7 @@
   "respostas": [
     {
       "status": 200,
-      "corpo": "BackupCatalog"
+      "corpo": "BackupCatalog (cada ponto com scope: 'database' para os arquivos -banco, 'full' para os outros; do mais novo ao mais antigo)"
     }
   ],
   "erros": [
@@ -46,5 +46,7 @@
     "apps/server/tests/routes-backups.test.ts",
     "apps/server/tests/backup-service.test.ts"
   ],
-  "observacoes": []
+  "observacoes": [
+    "Arquivos -banco (backup só do banco de dados) aparecem com scope 'database'. Painéis anteriores a essa opção não os listam (a regra de nome antiga não os aceita)."
+  ]
 }

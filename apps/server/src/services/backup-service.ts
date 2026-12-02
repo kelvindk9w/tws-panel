@@ -1209,7 +1209,7 @@ export class BackupService {
       frequencyHours: t.frequencyHours,
       localKeep: t.localKeep,
       remoteKeep: t.remoteKeep,
-      lastBackup: live ?? this.lastOf(id, (r) => r.operation === "backup"),
+      lastBackup: ((b) => (b ? BackupService.withScope(b) : null))(live ?? this.lastOf(id, (r) => r.operation === "backup")),
       lastSuccessAt: t.lastSuccessAt,
       lastRemoteVerifiedAt: t.lastRemoteVerifiedAt,
       nextRunAt: t.enabled && available && !pausedReason ? new Date(nextSlot(this.now(), t.frequencyHours, this.hour)).toISOString() : null,
@@ -1825,7 +1825,12 @@ export class BackupService {
     await this.ensureLoaded();
     const found = [this.running?.record, ...this.queue.map((j) => j.record), ...this.history].find((r) => r?.id === id);
     if (!found) throw httpError(404, "not_found", "Registro de backup não encontrado.");
-    return found;
+    return BackupService.withScope(found);
+  }
+
+  /** Registro de backup de antes da opção (sem `scope`): sai como completo. Os outros saem como estão. */
+  private static withScope(r: BackupRecord): BackupRecord {
+    return r.operation === "backup" && r.scope === undefined ? { ...r, scope: backupScopeOf(r) } : r;
   }
 
   /** Há algo DESTE item (`target`) rodando ou na fila, inclusive o teste de restauração que o backup enfileira. */
@@ -2608,7 +2613,7 @@ export class BackupService {
     return records.map((r) => {
       if (r.operation !== "backup") return r;
       // Registro de antes da opção (sem o campo): completo.
-      const scoped = { ...r, scope: backupScopeOf(r) };
+      const scoped = BackupService.withScope(r);
       if (!r.fileName) return scoped;
       const folder = this.folderOf(r.target, projects);
       if (!folder) return scoped;
