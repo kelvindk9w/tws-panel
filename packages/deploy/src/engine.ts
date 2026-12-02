@@ -2340,7 +2340,17 @@ export class DeployEngine {
       await run("docker", ["rm", "-f", previous]);
       if ((await run("docker", ["rename", app, previous])).code === 0) {
         this.keptPrevious.add(project.id);
-        await run("docker", ["stop", previous], { timeoutMs: 120_000 });
+        const stopped = await run("docker", ["stop", previous], { timeoutMs: 120_000 });
+        if (stopped.code !== 0) {
+          // a parada falhou (daemon, AppArmor, prazo): se a anterior ainda roda (ou não dá para confirmar), a nova NÃO
+          // sobe, senão as duas ficariam no ar com o mesmo apelido. O chamador devolve o nome `-app` à anterior.
+          const state = await run("docker", ["inspect", "-f", "{{.State.Running}}", previous]);
+          if (state.code !== 0 || state.stdout.trim() !== "false") {
+            const why = stopped.stderr.trim() || `código ${stopped.code}`;
+            onLog(`✖ Não consegui parar a versão anterior (${why}): ela segue no ar e a nova não foi iniciada, para as duas não rodarem juntas.\n`);
+            throw new Error(`não consegui parar a versão anterior (${why}); ela segue no ar e a nova não foi iniciada.`);
+          }
+        }
         onLog("Container anterior parado e guardado até a nova versão responder (se ela falhar, ele é religado).\n");
       }
     } else {
@@ -2745,11 +2755,16 @@ export class DeployEngine {
       onLog("✖ O deploy falhou e não havia versão anterior para religar: o projeto fica sem container no ar.\n");
       return null;
     }
-    const started = await run("docker", ["start", app]);
+    // a anterior que nem chegou a parar (o `docker stop` falhou) só volta ao nome de sempre
+    const state = await run("docker", ["inspect", "-f", "{{.State.Running}}", app]);
+    const stillRunning = state.code === 0 && state.stdout.trim() === "true";
+    const started = stillRunning ? state : await run("docker", ["start", app]);
     onLog(
-      started.code === 0
-        ? "↩ O novo container não ficou saudável: a versão anterior foi religada e o site continua no ar com ela.\n"
-        : `✖ O novo container não ficou saudável e não consegui religar a versão anterior (${started.stderr.trim()}). Faça um deploy de novo.\n`,
+      stillRunning
+        ? "↩ A versão anterior não chegou a parar: voltou ao nome de sempre e o site continua no ar com ela.\n"
+        : started.code === 0
+          ? "↩ O novo container não ficou saudável: a versão anterior foi religada e o site continua no ar com ela.\n"
+          : `✖ O novo container não ficou saudável e não consegui religar a versão anterior (${started.stderr.trim()}). Faça um deploy de novo.\n`,
     );
     if (started.code !== 0) return null;
     // a porta em que a versão antiga escuta (PORT do container): o proxy precisa voltar para ela

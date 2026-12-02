@@ -173,6 +173,46 @@ describe("Dockerfile com a troca desligada (padrão do tipo)", () => {
     expect(healthMock).not.toHaveBeenCalled();
   });
 
+  it("o docker stop da anterior falha e ela segue rodando: a nova NÃO sobe, a anterior volta ao nome -app e segue atendendo", async () => {
+    liveOld();
+    docker.failWhen = (a) => (a[0] === "stop" ? bad("permission denied") : undefined);
+    const { error, logs } = await runDeploy(project("dockerfile"));
+    expect(error?.message).toBe("não consegui parar a versão anterior (permission denied); ela segue no ar e a nova não foi iniciada.");
+    expect(ran("run", "-d")).toBe(false); // as duas nunca ficam no ar com o mesmo apelido
+    expect(healthMock).not.toHaveBeenCalled();
+    expect(docker.boxes.get(app)).toMatchObject({ running: true, env: ANTIGA });
+    expect(docker.boxes.has(previous)).toBe(false);
+    expect(ran("start", app)).toBe(false); // ela nunca parou: só volta ao nome
+    expect(logs).not.toContain("parado e guardado");
+    expect(logs).toContain("Não consegui parar a versão anterior (permission denied)");
+    expect(logs).toContain("não chegou a parar");
+    expect(engine.takeRestored("p1")).toBe(true);
+  });
+
+  it("o docker stop devolve erro mas a anterior parou de fato (ex.: prazo do cliente): o deploy segue normal", async () => {
+    liveOld();
+    docker.failWhen = (a) => {
+      if (a[0] !== "stop") return undefined;
+      docker.boxes.get(a[1]!)!.running = false;
+      return bad("context deadline exceeded");
+    };
+    const { error, logs } = await runDeploy(project("dockerfile"));
+    expect(error).toBeNull();
+    expect(logs).toContain("parado e guardado");
+    expect(docker.boxes.get(app)!.env).toBeUndefined();
+    expect(docker.boxes.has(previous)).toBe(false);
+  });
+
+  it("o docker stop falha e não dá para confirmar o estado da anterior: aborta antes de subir a nova", async () => {
+    liveOld();
+    docker.failWhen = (a) => (a[0] === "stop" || (a[0] === "inspect" && a[a.length - 1] === previous) ? bad("daemon ocupado") : undefined);
+    const { error } = await runDeploy(project("dockerfile"));
+    expect(error?.message).toMatch(/não consegui parar a versão anterior \(daemon ocupado\)/);
+    expect(ran("run", "-d")).toBe(false);
+    expect(docker.boxes.get(app)).toMatchObject({ running: true, env: ANTIGA });
+    expect(docker.boxes.has(previous)).toBe(false);
+  });
+
   it("religar a anterior falha: mensagem honesta, nada registrado como restaurado e o erro original segue", async () => {
     liveOld();
     healthMock.mockRejectedValue(new Error("health check falhou"));
@@ -264,6 +304,20 @@ describe("o que não muda", () => {
     expect(docker.boxes.get(app)).toMatchObject({ running: true, env: ANTIGA });
     expect(engine.takeRestored("p1")).toBe(true);
     expect(p.servingPort).toBe(3000); // só o Next.js grava a porta da versão que ficou no ar
+  });
+
+  it("Next.js sem troca segue a MESMA regra: o stop da anterior falha → a nova não sobe e a anterior segue no ar, na porta dela", async () => {
+    liveOld();
+    docker.failWhen = (a) => (a[0] === "stop" ? bad("permission denied") : undefined);
+    const p = project("node-server", { zeroDowntime: false });
+    const { error, logs } = await runDeploy(p);
+    expect(error?.message).toMatch(/não consegui parar a versão anterior \(permission denied\)/);
+    expect(ran("run", "-d")).toBe(false);
+    expect(docker.boxes.get(app)).toMatchObject({ running: true, env: ANTIGA });
+    expect(docker.boxes.has(previous)).toBe(false);
+    expect(logs).not.toContain("parado e guardado");
+    // no Next.js o registro da volta é a porta da versão que ficou no ar (servingPort → previousRestored)
+    expect(p.servingPort).toBe(3000);
   });
 
   it("site estático com a troca desligada: o container antigo é removido antes (sem -previous nem rollback)", async () => {
