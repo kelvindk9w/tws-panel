@@ -46,5 +46,7 @@
     "apps/server/tests/routes-backups.test.ts",
     "apps/server/tests/backup-service.test.ts"
   ],
-  "observacoes": []
+  "observacoes": [
+    "Registro de backup traz scope ('full' ou 'database'). Registros anteriores à opção não têm o campo no arquivo de histórico; ao ler (GET /api/backups/records/:id, histórico da situação e da aba, lastBackup), o serviço preenche 'full'. targets[].lastSuccessAt e lastRemoteVerifiedAt só andam com backup completo."
+  ]
 }

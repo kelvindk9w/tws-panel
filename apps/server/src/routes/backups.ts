@@ -14,7 +14,7 @@
  *  POST   /api/backups/defaults/apply           "Aplicar também nestes projetos" ({ projectIds })
  *  PUT    /api/backups/targets/:target          frequência, retenção, ligado, itens marcados, pastas extras
  *  POST   /api/backups/targets/:target/use-defaults  "Voltar ao padrão" (só projeto)
- *  POST   /api/backups/targets/:target/run      "Fazer backup agora"
+ *  POST   /api/backups/targets/:target/run      "Fazer backup agora" (corpo opcional { scope: "full" | "database" }; só projeto aceita "database")
  *  GET    /api/backups/targets/:target/points   datas disponíveis para restaurar (VPS e externo)
  *  POST   /api/backups/targets/:target/restore  restaurar (confirmação digitando o nome)
  *  POST   /api/backups/targets/:target/verify   "Conferir" um backup ({ fileName }) ou todos do item (sem fileName)
@@ -34,6 +34,7 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import {
   BACKUP_FREQUENCIES,
+  BACKUP_SCOPES,
   MAX_BACKUP_KEEP,
   MAX_BACKUP_PASSWORD_LENGTH,
   type BackupApplyDefaultsRequest,
@@ -41,6 +42,7 @@ import {
   type BackupDestinationRequest,
   type BackupPasswordRequest,
   type BackupRestoreRequest,
+  type BackupScope,
   type BackupTargetSettingsRequest,
   type BackupVerifyRequest,
   RESTORE_CHECK_FREQUENCIES,
@@ -162,6 +164,16 @@ const restoreSchema = {
 } as const;
 
 /** Corpo do "Conferir": a senha da época só entra (nunca é guardada nem auditada). */
+/**
+ * "Fazer backup agora": corpo opcional. Sem corpo (ou `{}`) = completo, como antes da opção; "database" = só os
+ * bancos do projeto. Qualquer outro campo ou valor: 400.
+ */
+const runBody = {
+  type: ["object", "null"],
+  additionalProperties: false,
+  properties: { scope: { type: "string", enum: [...BACKUP_SCOPES] } },
+} as const;
+
 const verifyBody = {
   type: "object",
   additionalProperties: false,
@@ -322,8 +334,8 @@ const backupsRoutes: FastifyPluginAsync = async (app) => {
   );
   app.post(
     "/api/backups/targets/:target/run",
-    { schema: { params: targetParams } },
-    handle((req, actor) => service.runNow(target(req), actor)),
+    { schema: { params: targetParams, body: runBody } },
+    handle((req, actor) => service.runNow(target(req), actor, (req.body as { scope?: BackupScope } | null | undefined)?.scope ?? "full")),
   );
   app.get(
     "/api/backups/targets/:target/points",

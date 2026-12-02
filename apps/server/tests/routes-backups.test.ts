@@ -156,7 +156,7 @@ describe("rotas de backups", () => {
     expect((await call("PUT", "/api/backups/targets/project:p1", { frequencyHours: 8 })).statusCode).toBe(400);
     expect((await call("PUT", "/api/backups/targets/outra-coisa", {})).statusCode).toBe(400);
     expect((await call("POST", "/api/backups/targets/panel/run")).json()).toEqual({ id: "r1" });
-    expect(service.runNow).toHaveBeenCalledWith("panel", "admin");
+    expect(service.runNow).toHaveBeenCalledWith("panel", "admin", "full"); // sem corpo: completo, como antes
     expect((await call("GET", "/api/backups/targets/email/points")).json()).toEqual({ points: [{ fileName: "2026-10-14_03-00.7z" }] });
     const restore = await call("POST", "/api/backups/targets/project:p1/restore", { fileName: "2026-10-14_03-00.7z", source: "local", confirm: "Loja", currentPassword: PASSWORD });
     expect(restore.json()).toEqual({ id: "r2" });
@@ -284,6 +284,73 @@ describe("rotas de backups", () => {
     expect((await call("POST", "/api/backups/verify", { fileName: "a.7z" })).statusCode).toBe(400);
     service.verify.mockRejectedValueOnce(httpError(409, "no_destination", "Conecte um armazenamento externo."));
     expect((await call("POST", "/api/backups/verify", { where: "remote" })).json().error).toBe("no_destination");
+  });
+
+  describe("Fazer backup agora com escopo (só do banco de dados)", () => {
+    const RUN = "/api/backups/targets/project:p1/run";
+
+    it("sem corpo, corpo vazio ou null: completo, como antes", async () => {
+      expect((await call("POST", RUN)).statusCode).toBe(200);
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "full");
+      expect((await call("POST", RUN, {})).statusCode).toBe(200);
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "full");
+      const nulo = await app.inject({ method: "POST", url: RUN, headers: { cookie, "content-type": "application/json" }, payload: "null" });
+      expect(nulo.statusCode).toBe(200);
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "full");
+      expect(service.runNow).toHaveBeenCalledTimes(3);
+    });
+
+    it("escopo database e full chegam ao serviço como foram pedidos", async () => {
+      const res = await call("POST", RUN, { scope: "database" });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ id: "r1" });
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "database");
+      await call("POST", RUN, { scope: "full" });
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "full");
+    });
+
+    it("escopo inválido, de outro tipo ou campo desconhecido: 400 sem chamar o serviço", async () => {
+      const ruins: unknown[] = [
+        { scope: "banco" },
+        { scope: "DATABASE" },
+        { scope: "" },
+        { scope: null },
+        { scope: 1 },
+        { scope: ["database"] },
+        { scope: { "0": "database" } },
+        { scope: "database", extra: true },
+        { tipo: "database" },
+        ["database"],
+        "database",
+      ];
+      for (const body of ruins) {
+        const res = await app.inject({ method: "POST", url: RUN, headers: { cookie, "content-type": "application/json" }, payload: JSON.stringify(body) });
+        expect(res.statusCode, JSON.stringify(body)).toBe(400);
+      }
+      expect(service.runNow).not.toHaveBeenCalled();
+    });
+
+    it("alvo inválido continua 400; os erros do serviço saem com o código (alvo sem banco, painel, já sem deploy)", async () => {
+      expect((await call("POST", "/api/backups/targets/outra-coisa/run", { scope: "database" })).statusCode).toBe(400);
+      service.runNow.mockRejectedValueOnce(httpError(400, "no_databases", "Este projeto não tem banco de dados."));
+      const semBanco = await call("POST", RUN, { scope: "database" });
+      expect(semBanco.statusCode).toBe(400);
+      expect(semBanco.json()).toMatchObject({ error: "no_databases", message: "Este projeto não tem banco de dados." });
+      service.runNow.mockRejectedValueOnce(httpError(400, "scope_not_supported", "Só para projetos."));
+      const painel = await call("POST", "/api/backups/targets/panel/run", { scope: "database" });
+      expect(painel.statusCode).toBe(400);
+      expect(painel.json().error).toBe("scope_not_supported");
+      service.runNow.mockRejectedValueOnce(httpError(409, "not_deployed", "Faça o primeiro deploy."));
+      const conflito = await call("POST", RUN, { scope: "database" });
+      expect(conflito.statusCode).toBe(409);
+      expect(conflito.json().error).toBe("not_deployed");
+    });
+
+    it("sem sessão: 401, mesmo com o escopo", async () => {
+      const res = await app.inject({ method: "POST", url: RUN, payload: { scope: "database" } });
+      expect(res.statusCode).toBe(401);
+      expect(service.runNow).not.toHaveBeenCalled();
+    });
   });
 
   it("erro inesperado: 500 genérico, sem detalhe interno", async () => {
