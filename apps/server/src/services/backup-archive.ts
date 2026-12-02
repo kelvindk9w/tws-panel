@@ -84,6 +84,49 @@ export function parseArchiveListing(output: string): ArchiveEntry[] {
   return entries;
 }
 
+/**
+ * Progresso do 7-Zip com `-bsp1` (progresso na saída padrão; documentação
+ * oficial do switch -bs: https://7-zip.opensource.jp/chm/cmdline/switches/bs.htm,
+ * `-bs{o|e|p}{0|1|2}`, "p" = informação de progresso, 1 = stdout). O `-bd`
+ * DESLIGA o indicador: com `-bd -bsp1` a saída sai vazia (conferido no 7zz).
+ *
+ * Formato, conferido na saída real do 7zz 26.02 (pacote 7zip do Debian 12,
+ * o mesmo da imagem do painel) e no código do 7-Zip (CPP/7zip/UI/Console/
+ * PercentPrinter.cpp): cada leitura é reescrita no lugar da anterior, apagada
+ * com backspaces (\b), sem quebra de linha. O texto de cada leitura é a
+ * porcentagem alinhada em 4 colunas, o número de arquivos já processados, o
+ * comando ("+" ao adicionar) e o arquivo: "  0M Scan  /t/", " 45% 3 + in/a.bin",
+ * "100% 3 Header creation". A porcentagem é Concluído × 100 / Total, em bytes
+ * de entrada; os bytes em si não são impressos.
+ *
+ * Tolerante: o que não é "<número>%" no começo do trecho é ignorado
+ * (varredura, nome de arquivo, lixo), e um número acima de 100 também.
+ */
+export function parseSevenZipPercent(segment: string): number | null {
+  const m = /^\s*(\d{1,3})%(?:\s|$)/.exec(segment);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n <= 100 ? n : null;
+}
+
+/** Lê o progresso do 7-Zip em pedaços (um trecho pode chegar partido entre dois pedaços da saída). */
+export class SevenZipProgressParser {
+  private rest = "";
+
+  /** Devolve a última porcentagem completa vista neste pedaço, ou null. */
+  push(text: string): number | null {
+    const parts = (this.rest + text).split(/[\b\r\n]+/);
+    // O último trecho pode estar pela metade: espera o resto (limitado, para lixo sem separador não crescer).
+    this.rest = (parts.pop() ?? "").slice(-256);
+    let last: number | null = null;
+    for (const part of parts) {
+      const n = parseSevenZipPercent(part);
+      if (n !== null) last = n;
+    }
+    return last;
+  }
+}
+
 /** Quanto da listagem do 7-Zip se guarda (um .7z com milhões de nomes não deve encher a memória). */
 const LISTING_MAX_CHARS = 64 * 1024 * 1024;
 
@@ -105,7 +148,15 @@ export class SevenZip {
    * backup sem parte dos arquivos nunca conta como completo nem apaga
    * cópias antigas pela retenção.
    */
-  private run(args: string[], stdin: string, cwd?: string, inputs?: string[], onStdout?: (text: string) => void, signal?: AbortSignal): Promise<void> {
+  private run(
+    args: string[],
+    stdin: string,
+    cwd?: string,
+    inputs?: string[],
+    onStdout?: (text: string) => void,
+    signal?: AbortSignal,
+    stdoutIsProgress = false,
+  ): Promise<void> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(new ArchiveError("Interrompido.", "cancelled"));
       const child = spawn(this.bin, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
@@ -121,7 +172,9 @@ export class SevenZip {
         output = (output + chunk.toString("utf8")).slice(-4000);
       };
       if (onStdout) child.stdout.on("data", (chunk: Buffer) => onStdout(chunk.toString("utf8")));
-      child.stdout.on("data", keep);
+      // Com o progresso na saída padrão (e -bso0), ela só tem as porcentagens: fica fora do texto que
+      // guarda avisos e erros (que vêm pela saída de erro), para não empurrá-los para fora do limite.
+      if (!stdoutIsProgress) child.stdout.on("data", keep);
       child.stderr.on("data", keep);
       let timedOut = false;
       const timer = setTimeout(() => {
@@ -182,10 +235,25 @@ export class SevenZip {
    * Cria `archive` com os caminhos de `inputs` (cada um entra pelo nome, sem
    * o caminho de cima: /data/users.json → users.json; /tmp/x/bancos → bancos/…).
    */
-  async create(archive: string, inputs: string[], opts: { password?: string | null; cwd?: string }): Promise<void> {
+  async create(archive: string, inputs: string[], opts: { password?: string | null; cwd?: string; onProgress?: (percent: number) => void }): Promise<void> {
     const pw = opts.password ?? null;
-    const args = ["a", "-t7z", "-mx=5", "-bd", "-bsp0", "-bso0", "-y", ...(pw ? ["-p", "-mhe=on"] : []), archive, ...inputs];
-    await this.run(args, pw ? `${pw}\n` : "", opts.cwd, inputs);
+    const onProgress = opts.onProgress;
+    // Com quem acompanhe: progresso na saída padrão (-bsp1, sem o -bd, que o desligaria). Sem: como antes.
+    const progress = onProgress ? ["-bsp1"] : ["-bd", "-bsp0"];
+    const args = ["a", "-t7z", "-mx=5", ...progress, "-bso0", "-y", ...(pw ? ["-p", "-mhe=on"] : []), archive, ...inputs];
+    let onStdout: ((text: string) => void) | undefined;
+    if (onProgress) {
+      const parser = new SevenZipProgressParser();
+      onStdout = (text) => {
+        try {
+          const percent = parser.push(text);
+          if (percent !== null) onProgress(percent);
+        } catch {
+          /* a medição nunca derruba a compactação */
+        }
+      };
+    }
+    await this.run(args, pw ? `${pw}\n` : "", opts.cwd, inputs, onStdout, undefined, Boolean(onProgress));
   }
 
   /** Confere se o arquivo abre (e, cifrado, se a senha está certa). */
