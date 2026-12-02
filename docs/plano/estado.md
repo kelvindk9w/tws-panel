@@ -118,7 +118,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 | --- | --- | --- |
 | Trivy do CI: tirar o `cross-spawn` 7.0.6 (CRITICAL) da imagem final, vindo do npm/pnpm, e incorporar os bumps dos PRs do Dependabot #46, #47 e #48 (o #48 foi aberto contra a `main` por engano) | `chore/ci-trivy-dependencias` | despachada |
 | Stalwart da v0.11.8 para 0.13.4 ou mais novo (CVE-2025-61600, IMAP, CVSS 7.5), com caminho de atualização para instalações existentes; validação final na sandbox | `fix/stalwart-0-13` | despachada |
-| `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | despachada |
+| `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
 | Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | despachada |
 | A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | despachada |
 
@@ -132,6 +132,18 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   cada 1,5 s).
 - **Fechamento:** validação na sandbox (porta SSH 2222; o Kelvin ainda está instalando), release
   `v0.2.0` e o vídeo.
+
+### Pendências pequenas de documentação (tarefa futura)
+
+- `comoFuncionaSistema/global/estado-atual.json` repete afirmações antigas (Trivy bloqueia,
+  Dependabot sem arquivo) e cita versão e CVE do Stalwart.
+- `site/src/content/docs/pt-br/reference/host-bridge.md` e o comentário do `docker-compose.yml` dizem
+  que a ponte do host só roda checks e scripts, mas ela também faz o acesso à VPS e a instalação do
+  Lynis.
+- Sugestões do revisor no `docs/security/threat-model.json`: na linha 182, a porta publicada pelo
+  painel em 127.0.0.1 gera só aviso; também na 182, faltam duas regras de bloqueio (porta interna
+  publicada e conflito com as portas 80/443); na linha 203, a frase sobre o token precisa da
+  ressalva "fora da instalação"; em `SECURITY.md:214`, a linha ficou longa.
 
 ### Pendências do Kelvin
 
