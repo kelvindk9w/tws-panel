@@ -341,7 +341,7 @@ export function nextBackupProgress(
     if (remaining <= 0) etaSeconds = sample.totalEstimated && remaining < 0 ? null : 0;
     else {
       const eta = Math.ceil(remaining / rate);
-      etaSeconds = Number.isFinite(eta) && eta >= 0 ? eta : null;
+      etaSeconds = Number.isFinite(eta) ? eta : null;
     }
   }
 
