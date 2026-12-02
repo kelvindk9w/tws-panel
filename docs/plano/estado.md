@@ -218,6 +218,17 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - 2026-11-24 — **Lançamento open source em duas ondas:** primeiro o público brasileiro (português),
   depois o internacional (inglês), com a primeira release pública `v0.2.0`.
 
+- 2026-12-02 — **Stalwart:** o Kelvin aprovou a T2 `fix/stalwart-0-15` (0.11.8 para 0.15.5) **antes do
+  lançamento**, com aviso público; a T3 (para 1.x) fica para depois do lançamento. A T2 só começa
+  depois que a `fix/email-cabecalho-remetente` entrar na `dev`, porque as duas mexem em
+  `packages/mailer`. O aviso público vai no `SECURITY.md` (inglês e pt-BR) e nas notas da v0.2.0: a
+  linha 0.15 não recebe mais atualizações, e o limite de memória contém o risco até a 1.x. Ele entra
+  na própria T2.
+- 2026-12-02 — **Deploy sem queda:** o Kelvin pediu para avançar na troca sem queda (itens 3 e 4 da
+  ordem aprovada em 01/11: container único, depois o serviço de entrada no compose) e para ver se a
+  atualização do painel ainda derruba os projetos. A análise e o projeto estão em andamento; as
+  tarefas entram quando houver o plano.
+
 ## Concluído (recente)
 
 Lista curta, pode ficar defasada; a fonte é `gh pr list --state merged` e o `git log` da `dev` e da
