@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 import type { FastifyError, FastifyPluginAsync, FastifyRequest } from "fastify";
-import { MCP_PATH, SETUP_TOKEN_HEADER } from "@paas/core";
+import { MCP_PATH } from "@paas/core";
 import { SETUP_MCP_SESSION } from "../plugins/auth.js";
 import { McpApprovals } from "../services/mcp-approvals.js";
 import { RPC, type McpProtocol } from "../services/mcp-protocol.js";
@@ -50,7 +50,10 @@ const mcpRoutes: FastifyPluginAsync = async (app) => {
     return reply.send(error);
   });
 
-  /** Quem chama: o token que o plugin de autenticação aceitou (ou o setup token, no modo de instalação). */
+  /**
+   * Quem chama: o token que o plugin de autenticação aceitou (ou a credencial derivada, no modo de instalação). As
+   * chamadas internas levam o mesmo Authorization que chegou, então passam pela mesma política de token.
+   */
   function callerOf(request: FastifyRequest, client: string): McpCaller {
     const session = request.session!;
     const token = session.token!;
@@ -62,7 +65,7 @@ const mcpRoutes: FastifyPluginAsync = async (app) => {
       reach: token.reach,
       mcp: token.mcp,
       ip: request.ip,
-      authHeaders: setup ? { [SETUP_TOKEN_HEADER]: app.setupToken ?? "" } : { authorization: String(request.headers.authorization) },
+      authHeaders: { authorization: String(request.headers.authorization) },
       setup,
       client,
     };

@@ -20,6 +20,11 @@
  * (token-policy.ts) são aplicados aqui, por rota, antes de a rota rodar.
  * Com Bearer na requisição o cookie é IGNORADO (a requisição vale o que o
  * token vale, não o que o cookie de um navegador qualquer valeria).
+ *
+ * MCP na instalação (PAAS_MCP_SETUP_LEVEL): o /mcp e as chamadas internas das
+ * ferramentas usam a credencial derivada do setup token, com a mesma sessão
+ * sintética e a mesma política dos tokens de API (alcance, lista de exclusão,
+ * nível, campos). Nas rotas /api ela só vale com a marca interna.
  */
 import { deriveMcpSetupCredential } from "../services/setup-token.js";
 import fp from "fastify-plugin";
@@ -34,6 +39,7 @@ import { checkReach, classifyDomainsToken, classifyRoute, projectOfTarget, reach
 import { reachOf } from "../services/api-token-store.js";
 import { tokenMatches } from "../services/setup-token.js";
 import { isCrossSiteWrite } from "../services/same-origin.js";
+import { internalCallBucket } from "../services/internal-call.js";
 import type { Session, SessionStore } from "../services/session-store.js";
 import type { TwoFactorService } from "../services/two-factor.js";
 import type { EmailCodeService } from "../services/email-code.js";
@@ -244,23 +250,53 @@ async function authenticateToken(
     userAgent: null,
     token: { id: record.id, scope: record.scope, reach: reachOf(record), mcp: record.mcp },
   };
+  return enforceTokenPolicy(app, request, reply, routePattern);
+}
 
+/**
+ * Política de token por rota, a partir da sessão sintética já montada: alcance, lista de exclusão e nível. O resto
+ * (campos do corpo, consultas) fica com o `preValidation`, que roda para toda sessão com `token`.
+ */
+async function enforceTokenPolicy(app: FastifyInstance, request: FastifyRequest, reply: FastifyReply, routePattern: string) {
+  const token = request.session!.token!;
   // Alcance antes do nível: projeto fora da lista responde como inexistente e
   // rota do painel é recusada a token limitado, qualquer que seja o escopo.
-  const reach = checkReach(request.session.token!.reach, reachOfRoute(request.method, routePattern), request.params);
+  const reach = checkReach(token.reach, reachOfRoute(request.method, routePattern), request.params);
   if (reach.kind === "not_found") return projectNotFound(reply);
   if (reach.kind === "forbidden") return tokenForbidden(reply, reach.reason);
   // Token limitado: o id da lista tem de ser de um projeto que EXISTE com esse id exato. Sem isto, um id
   // que ficou na lista (limpeza que falhou) alcançaria, pela busca por apelido, um projeto novo cujo
   // nome fosse esse id. Mesmo 404 do projeto fora do alcance.
-  const limited = request.session.token!.reach;
+  const limited = token.reach;
   if (limited.kind !== "panel" && (await listedProjectGone(app, reachOfRoute(request.method, routePattern), request.params))) {
     return projectNotFound(reply);
   }
 
   const access =
     limited.kind === "domains" ? classifyDomainsToken(request.method, routePattern) : classifyRoute(request.method, routePattern);
-  return checkTokenAccess(request, reply, access, record.scope);
+  return checkTokenAccess(request, reply, access, token.scope);
+}
+
+/**
+ * Chamada interna de uma ferramenta do MCP durante a instalação: leva a credencial derivada (nunca o setup token) e a
+ * marca interna. Vale a mesma sessão sintética do /mcp e a mesma política dos tokens de API (alcance, lista de
+ * exclusão, nível e, no `preValidation`, os campos e consultas). Sem a marca interna, este caminho não existe.
+ */
+async function authenticateSetupInternalCall(
+  app: FastifyInstance,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  header: Extract<AuthorizationHeader, { kind: "bearer" }>,
+  routePattern: string,
+) {
+  const denied = authenticateSetupMcp(app, request, reply, header);
+  if (denied !== undefined) return denied;
+  return enforceTokenPolicy(app, request, reply, routePattern);
+}
+
+/** Instalação em andamento com nível do MCP escolhido (PAAS_MCP_SETUP_LEVEL)? */
+function mcpSetupMode(app: FastifyInstance, setupCompleted: boolean): boolean {
+  return !setupCompleted && app.hasDecorator("config") && !!app.config.mcpSetupLevel;
 }
 
 /**
@@ -420,8 +456,7 @@ const authPlugin: FastifyPluginAsync = async (app) => {
       // Instalação em andamento E quem instalou o servidor escolheu um nível (PAAS_MCP_SETUP_LEVEL): o setup token vale
       // no /mcp mesmo com a chave da tela desligada (ainda não existe conta para ligá-la). Só Bearer: cookie, Basic ou
       // nada recebem 401. Terminada a instalação, este caminho some e o MCP volta a seguir a chave da tela.
-      const setupMode = !state.completed && app.hasDecorator("config") && !!app.config.mcpSetupLevel;
-      if (setupMode) {
+      if (mcpSetupMode(app, state.completed)) {
         if (authorization.kind !== "bearer") return reply.code(401).send(TOKEN_INVALID);
         return authenticateSetupMcp(app, request, reply, authorization);
       }
@@ -430,7 +465,14 @@ const authPlugin: FastifyPluginAsync = async (app) => {
       // Só token (nunca cookie).
       return authenticateToken(app, request, reply, authorization, url, state.completed);
     }
-    if (usesToken) return authenticateToken(app, request, reply, authorization, url, state.completed);
+    if (usesToken) {
+      // Ferramenta do MCP na instalação: a credencial derivada só vale aqui com a marca interna (sorteada a cada
+      // subida, nunca sai do painel). Sem a marca, Bearer na instalação continua recusado como qualquer token.
+      if (authorization.kind === "bearer" && mcpSetupMode(app, state.completed) && internalCallBucket(request) !== null) {
+        return authenticateSetupInternalCall(app, request, reply, authorization, url);
+      }
+      return authenticateToken(app, request, reply, authorization, url, state.completed);
+    }
 
     // Wizard: trava depois de concluído; antes disso exige o setup token.
     if (url.startsWith("/api/setup/")) {
