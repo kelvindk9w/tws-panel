@@ -51,6 +51,7 @@ import {
   parseMemoryInspect,
   type MemoryLimitOutcome,
 } from "./memory-limit.js";
+import { senderPolicyKeys, senderPolicySection } from "./sender-policy.js";
 import { certificateId, type MailCertificate } from "./tls-certificates.js";
 
 export const STALWART_IMAGE = STALWART_IMAGE_REF;
@@ -792,6 +793,9 @@ export function renderConfigToml(
     "# Gerado pelo painel PaaS — não editar manualmente.",
     `server.hostname = "${hostname}"`,
     ...deliverabilityKeys(opts),
+    // O remetente da mensagem é a própria caixa (envelope e cabeçalho; ver sender-policy.ts). Sempre presente:
+    // a impressão digital muda e as instalações existentes reiniciam o Stalwart uma vez para aplicar.
+    ...senderPolicyKeys(),
     "",
     "[server.listener.smtp]",
     'bind = ["[::]:25"]',
@@ -847,6 +851,7 @@ export function renderConfigToml(
     "ansi = false",
     "enable = true",
     "",
+    ...senderPolicySection(),
     ...sendHookSection(opts.sendHook),
   ].join("\n");
 }
