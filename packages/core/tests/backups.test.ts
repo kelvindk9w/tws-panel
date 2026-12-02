@@ -10,6 +10,7 @@ import {
   backupFileStamp,
   backupFolderFor,
   backupPasswordStrength,
+  backupFileName,
   buildRecoveryKit,
   formatBackupCoverage,
   isValidBackupFileName,
@@ -127,6 +128,15 @@ describe("backups: kit de recuperação", () => {
     expect(kit).toContain("mongorestore");
     expect(kit).toContain("Restaurar de outro servidor");
     expect(kit).toContain(base.localPath);
+  });
+
+  it("explica o nome do backup só do banco (-banco) e o número de colisão antes dele, como backupFileName monta", () => {
+    const kit = buildRecoveryKit(base);
+    expect(kit).toContain("AAAA-MM-DD_HH-MM-banco.7z");
+    expect(kit).toContain("AAAA-MM-DD_HH-MM-2-banco.7z");
+    expect(kit).toMatch(/só os dumps dos bancos/);
+    // os exemplos do kit seguem a mesma forma que o painel grava
+    expect(backupFileName("2026-10-14_03-00", "database", 2)).toBe("2026-10-14_03-00-2-banco.7z");
   });
 
   it("diz sem ambiguidade que as chaves de acesso do armazenamento NÃO estão no kit e precisam ser guardadas à parte", () => {
