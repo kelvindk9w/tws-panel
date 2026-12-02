@@ -137,7 +137,12 @@ describe("loadConfig", () => {
     expect(loadConfig().allowedOrigins).toEqual(["https://painel.exemplo.com", "http://localhost:5173"]);
   });
 
-  it("PAAS_MAIL_MEMORY_LIMIT: ausente = teto de 1 GiB no Stalwart; valor válido vale; inválido não impede a subida", () => {
+  it("PAAS_MAIL_MEMORY_LIMIT: o docker-compose.yml repassa (vazio por padrão); ausente = teto de 1 GiB no Stalwart; valor válido vale; inválido não impede a subida", () => {
+    const compose = readFileSync(path.resolve(__dirname, "../../../docker-compose.yml"), "utf8");
+    expect(compose).toMatch(/^\s+PAAS_MAIL_MEMORY_LIMIT:\s*\$\{PAAS_MAIL_MEMORY_LIMIT:-\}\s*$/m);
+    unsetEnv("PAAS_MAIL_MEMORY_LIMIT");
+    setEnv("PAAS_MAIL_MEMORY_LIMIT", "");
+    expect(loadConfig().mailMemory).toEqual({ limitMb: 1024 });
     unsetEnv("PAAS_MAIL_MEMORY_LIMIT");
     expect(loadConfig().mailMemory).toEqual({ limitMb: 1024 });
     setEnv("PAAS_MAIL_MEMORY_LIMIT", "1.5g");

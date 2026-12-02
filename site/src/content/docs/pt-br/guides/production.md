@@ -63,6 +63,13 @@ padrão — que precisam estar **abertas no provedor e no UFW**:
 OCI, etc.). Abra um chamado pedindo a liberação antes de configurar e-mail — sem ela, você não
 recebe mensagens de outros servidores.
 
+**Memória do servidor de e-mail (opcional):** o container do Stalwart tem um teto de memória de 1 GiB, para que um
+ataque que tente esgotar a memória derrube só o servidor de e-mail (o Docker o sobe de novo), e não a VPS inteira.
+Para mudar, defina `PAAS_MAIL_MEMORY_LIMIT` no `.env` (ex.: `PAAS_MAIL_MEMORY_LIMIT=2g`; aceita `m` e `g`, inclusive
+`1.5g`) e rode `sudo docker compose up -d`. O painel aplica o valor novo sem reiniciar o servidor de e-mail.
+`0` ou `off` tiram o teto só de um container novo: o Docker não remove o limite de um container que já existe.
+Valor inválido não impede a subida: o painel usa 1 GiB (ou o limite mais próximo, entre `256m` e `64g`) e avisa no log.
+
 ### 1.2 `PAAS_PUBLIC_IP`
 
 Defina o IP público real da VPS no ambiente do servidor:
