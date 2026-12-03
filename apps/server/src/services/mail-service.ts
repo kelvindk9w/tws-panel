@@ -824,6 +824,8 @@ export class MailService {
     }
     if (!needed) return "none";
     if (!shouldAttemptUpgrade(this.data.stalwartUpgrade, this.now(), forced)) return "pending";
+    // servidor parado de propósito: a sincronização não o liga; a troca fica para o próximo "Iniciar"
+    if (!forced && !(await this.manager().status()).running) return "pending";
     // o container novo nasce com a configuração e os certificados de agora
     const certificates = await this.currentCertificates();
     const manager = this.manager(certificates);
