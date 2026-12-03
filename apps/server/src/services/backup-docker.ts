@@ -88,13 +88,14 @@ export interface BackupDocker {
   inspect(ids: string[]): Promise<ContainerInspect[]>;
   diff(container: string): Promise<string>;
   sizes(items: SizeRequest[]): Promise<{ sizes: Record<string, number | null>; files: Set<string> }>;
-  /** Roda o script no container e grava a saída em `outFile`. */
-  execToFile(container: string, script: string, args: string[], outFile: string): Promise<{ stderr: string }>;
+  /** Roda o script no container e grava a saída em `outFile`. `opts.onBytes`: cada pedaço gravado (o progresso do dump). */
+  execToFile(container: string, script: string, args: string[], outFile: string, opts?: ByteCounter): Promise<{ stderr: string }>;
   /** Roda o script e devolve a saída (curta). */
   execCapture(container: string, script: string, args: string[]): Promise<string>;
   /** Roda o script com `inFile` (arquivo, ou um fluxo já aberto) na entrada. `opts.timeoutMs`: prazo próprio (padrão: o do Docker, 2 h). */
   execFromFile(container: string, script: string, args: string[], inFile: string | Readable, opts?: { timeoutMs?: number }): Promise<{ stderr: string; stdout?: string }>;
-  copyOut(container: string, path: string, outFile: string): Promise<void>;
+  /** `docker cp` para um .tar em `outFile`. `opts.onBytes`: cada pedaço gravado (o progresso da cópia). */
+  copyOut(container: string, path: string, outFile: string, opts?: ByteCounter): Promise<void>;
   copyIn(container: string, parentPath: string, tarFile: string): Promise<void>;
   /** Esvazia `destination` e extrai o .tar (do `docker cp`) nela, com o container parado. */
   restorePath(container: string, destination: string, tarFile: string, isFile: boolean): Promise<void>;
@@ -119,6 +120,11 @@ export interface BackupDocker {
   listSandboxes(): Promise<SandboxEntry[]>;
 }
 
+/** Quem acompanha os bytes de um comando que grava num arquivo (o progresso do backup). */
+export interface ByteCounter {
+  onBytes?: (bytes: number) => void;
+}
+
 export interface DockerCliOptions {
   socketPath: string;
   helperImage: string;
@@ -129,6 +135,8 @@ export interface DockerCliOptions {
 interface RunOptions {
   stdinFile?: string | Readable;
   stdoutFile?: string;
+  /** Cada pedaço da saída padrão que vai para `stdoutFile` (contagem de bytes; um erro nela é ignorado). */
+  onStdoutBytes?: (bytes: number) => void;
   timeoutMs?: number;
 }
 
@@ -249,6 +257,16 @@ export class DockerCli implements BackupDocker {
           child.stdout.resume();
           failFile(fileFailure("gravar", err));
         });
+        const onBytes = o.onStdoutBytes;
+        if (onBytes) {
+          child.stdout.on("data", (c: Buffer) => {
+            try {
+              onBytes(c.length);
+            } catch {
+              /* a medição nunca derruba o backup */
+            }
+          });
+        }
         child.stdout.pipe(sink);
         sinkDone = new Promise((r) => sink.on("close", () => r()));
       } else {
@@ -338,8 +356,8 @@ export class DockerCli implements BackupDocker {
     return { sizes, files };
   }
 
-  async execToFile(container: string, script: string, args: string[], outFile: string): Promise<{ stderr: string }> {
-    const { stderr } = await this.run(["exec", container, "sh", "-c", script, "sh", ...args], { stdoutFile: outFile });
+  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: ByteCounter): Promise<{ stderr: string }> {
+    const { stderr } = await this.run(["exec", container, "sh", "-c", script, "sh", ...args], { stdoutFile: outFile, onStdoutBytes: opts?.onBytes });
     return { stderr };
   }
 
@@ -351,8 +369,8 @@ export class DockerCli implements BackupDocker {
     return this.run(["exec", "-i", container, "sh", "-c", script, "sh", ...args], { stdinFile: inFile, timeoutMs: opts?.timeoutMs });
   }
 
-  async copyOut(container: string, path: string, outFile: string): Promise<void> {
-    await this.run(["cp", `${container}:${path}`, "-"], { stdoutFile: outFile });
+  async copyOut(container: string, path: string, outFile: string, opts?: ByteCounter): Promise<void> {
+    await this.run(["cp", `${container}:${path}`, "-"], { stdoutFile: outFile, onStdoutBytes: opts?.onBytes });
   }
 
   async copyIn(container: string, parentPath: string, tarFile: string): Promise<void> {
