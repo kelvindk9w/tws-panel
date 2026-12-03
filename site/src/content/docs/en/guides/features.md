@@ -409,6 +409,10 @@ In **Settings → Backups** and in each project's **Backups** tab.
 **When.** Once a day, every 12 hours or every 6 hours, starting at 03:00 in the VPS time zone, with
 the number of copies kept on the VPS and externally. **Back up now** at any time.
 
+**Progress.** While a backup runs, the project's tab and **Settings → Backups** show a bar with the
+phase (copying databases and files, compressing, uploading or checking the external copy), the bytes
+done ("1.2 GB of about 3.4 GB"), the speed and, when it can be predicted, how much time is left.
+
 **Database only.** In the project's **Backups** tab, next to **Back up now**, the **Database only**
 button makes a quick backup of just the selected databases, without volumes, files or code. Use it
 to save the database before changing it (a migration, a cleanup, an import) without waiting for the

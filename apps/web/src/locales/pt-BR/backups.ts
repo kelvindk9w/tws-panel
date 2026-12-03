@@ -55,6 +55,17 @@ export default {
   "verifyDetail.vpsCopy": "cópia da VPS",
   "verifyDetail.externalCopy": "cópia externa",
 
+  // BackupProgress: barra do backup em andamento
+  "progress.phase.dump": "Copiando bancos e arquivos",
+  "progress.phase.compress": "Compactando",
+  "progress.phase.encrypt": "Cifrar e enviar: cifrando a cópia externa",
+  "progress.phase.upload": "Enviando para a cópia externa",
+  "progress.phase.verify": "Conferindo a cópia",
+  "progress.bytesOf": "{done} de {total}",
+  "progress.bytesOfAbout": "{done} de cerca de {total}",
+  "progress.bytesOverEstimate": "{done} (passou da estimativa de cerca de {total})",
+  "progress.eta": "faltam cerca de {time}",
+
   // backup-ui: selos e linha do histórico
   "badge.remoteVerified": "Externa conferida",
   "badge.remoteFailed": "Externa falhou",
