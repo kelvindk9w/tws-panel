@@ -185,6 +185,37 @@ describe("StalwartManager.start — criação", () => {
   });
 });
 
+describe("StalwartManager.status — imagem do container que existe", () => {
+  const LEGACY_IMAGE = "stalwartlabs/mail-server:v0.11.8";
+  const statusDaemon = (inspect: Result, version: Record<string, Result> = {}) => (args: string[]): Result => {
+    if (args[0] === "inspect") return inspect;
+    if (args[0] === "exec") return version[args[2]!] ?? fail("not found");
+    return ok();
+  };
+
+  it("versão anterior rodando (troca pendente): mostra a imagem antiga, não a configurada", async () => {
+    responder = statusDaemon(ok(`true|${LEGACY_IMAGE}\n`), { "stalwart-mail": ok("stalwart-mail 0.11.8\n") });
+    const s = await manager().status();
+    expect(s).toMatchObject({ installed: true, running: true, version: "0.11.8", image: LEGACY_IMAGE });
+    expect(s.image).not.toBe(STALWART_IMAGE);
+  });
+
+  it("versão nova parada: a imagem do container, com o aviso de parado", async () => {
+    responder = statusDaemon(ok(`false|${STALWART_IMAGE}\n`));
+    const s = await manager().status();
+    expect(s).toMatchObject({ installed: true, running: false, version: null, image: STALWART_IMAGE });
+    expect(s.message).toMatch(/parado/);
+    expect(calls.some((a) => a[0] === "exec")).toBe(false);
+  });
+
+  it("sem container: a imagem que será criada; leitura sem imagem também cai nela", async () => {
+    responder = statusDaemon(fail("Error: No such object: paas-stalwart"));
+    await expect(manager().status()).resolves.toMatchObject({ installed: false, running: false, image: STALWART_IMAGE });
+    responder = statusDaemon(ok("true|\n"), { stalwart: ok("stalwart 0.15.5\n") });
+    await expect(manager().status()).resolves.toMatchObject({ installed: true, running: true, version: "0.15.5", image: STALWART_IMAGE });
+  });
+});
+
 describe("StalwartManager.start — container existente", () => {
   it("parado com montagem nova: regrava a config e inicia", async () => {
     responder = daemon({ running: false, mounts: NEW });

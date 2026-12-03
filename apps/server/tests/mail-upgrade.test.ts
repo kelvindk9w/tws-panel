@@ -41,6 +41,8 @@ let containerMissing: boolean | Error = false;
 let backupOk = true;
 /** O gerenciador deixa a versão anterior rodando num bloqueio pedido (startOld); false simula o `docker start` falhando. */
 let oldStarts = true;
+/** status() devolve a imagem configurada (a nova) mesmo com o container na antiga (contrato de antes da correção). */
+let statusShowsConfigured = false;
 
 let principals: Array<{ name: string; description?: string }> | Error = [];
 const nameCalls: Array<{ email: string; name: string }> = [];
@@ -79,7 +81,10 @@ vi.mock("@paas/mailer", async (importOriginal) => {
     async containerImage() {
       order.push("containerImage");
       if (containerMissing instanceof Error) throw containerMissing;
-      return containerMissing ? null : this.image;
+      if (containerMissing) return null;
+      if (needed instanceof Error) throw needed;
+      // a antiga enquanto a troca não acontece
+      return needed !== null ? needed.image : this.image;
     }
     async backupComplete() {
       order.push("backupComplete");
@@ -89,8 +94,9 @@ vi.mock("@paas/mailer", async (importOriginal) => {
       return layout;
     }
     async status() {
-      // imagem do container que existe: a antiga enquanto a troca não acontece
-      const image = needed !== null && !(needed instanceof Error) ? needed.image : this.image;
+      // contrato do gerenciador: a imagem do container que existe (a antiga enquanto a troca não acontece). Com
+      // statusShowsConfigured, o contrato de antes (sempre a configurada): a decisão do Iniciar não pode depender dele.
+      const image = statusShowsConfigured || needed === null || needed instanceof Error ? this.image : needed.image;
       return { installed: true, running, version: "0.15.5", image, containerName: "paas-stalwart", hostname: "h", ports: MAIL_DEFAULT_PORTS, message: null };
     }
     async connectContainer() {
@@ -215,6 +221,7 @@ beforeEach(async () => {
   containerMissing = false;
   backupOk = true;
   oldStarts = true;
+  statusShowsConfigured = false;
   principals = [
     { name: "contato@exemplo.com", description: "Nome antigo no servidor" },
     { name: "vendas@exemplo.com", description: "Vendas" },
@@ -662,6 +669,8 @@ describe("Iniciar o servidor", () => {
       it(reason, async () => {
         await seed();
         running = false;
+        // a decisão vem da imagem do container, não da que o status() mostra
+        statusShowsConfigured = true;
         outcome = { kind: "blocked", reason, detail, backupVolume: "v" };
         const status = await make().startServer();
         // pedido do Iniciar: num bloqueio, o gerenciador deixa a versão anterior rodando
@@ -692,6 +701,29 @@ describe("Iniciar o servidor", () => {
       expect(err!.message).toContain("não subiu");
       expect(err!.message).toContain("o Stalwart não respondeu em 900 s");
       expect((await stored()).stalwartUpgrade).toMatchObject({ state: "start_failed" });
+    });
+
+    it("a página mostra a imagem da versão anterior enquanto ela está no ar", async () => {
+      await seed();
+      running = false;
+      outcome = { kind: "blocked", reason: "no_space", detail: "falta espaço", backupVolume: "v" };
+      const status = await make().startServer();
+      expect(status.image).toBe(LEGACY);
+      expect((await make().status()).image).toBe(LEGACY);
+    });
+
+    it("bloqueou e depois não deu para ler a imagem do container: 409 com o motivo, sem dizer 'versão anterior'", async () => {
+      await seed();
+      running = false;
+      outcome = { kind: "blocked", reason: "pull_failed", detail: "sem internet", backupVolume: "v" };
+      containerMissing = new Error("daemon fora");
+      const err = await make().startServer().then(
+        () => null,
+        (e: unknown) => e as { statusCode: number; code: string; message: string },
+      );
+      expect(err).toMatchObject({ statusCode: 409, code: "mail_upgrade_pending" });
+      expect(err!.message).toContain("sem internet");
+      expect(err!.message).not.toMatch(/ligado na versão anterior/);
     });
 
     it("a versão anterior não voltou a rodar: 409 com o motivo", async () => {

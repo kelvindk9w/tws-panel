@@ -280,7 +280,8 @@ export class StalwartManager {
       this.containerName,
     ]);
     const installed = inspect.code === 0;
-    const running = installed && inspect.stdout.split("|")[0]?.trim() === "true";
+    const [state, containerImage] = inspect.stdout.split("|");
+    const running = installed && state?.trim() === "true";
 
     let version: string | null = null;
     if (running) {
@@ -300,7 +301,8 @@ export class StalwartManager {
       installed,
       running,
       version,
-      image: this.image,
+      // a do container que existe (a antiga enquanto a troca de versão está pendente); sem container, a que será criada
+      image: (installed && containerImage?.trim()) || this.image,
       containerName: this.containerName,
       hostname: this.opts.hostname,
       ports: this.opts.ports,
