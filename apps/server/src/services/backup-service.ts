@@ -58,6 +58,13 @@ import {
   orderBackupFiles,
   parseBackupFileStamp,
   scopedRetentionVictims,
+  MAX_EXCLUDED_DATABASES,
+  MAX_EXCLUDED_DATABASE_SERVICES,
+  allDatabasesExcluded,
+  allowsDatabaseChoice,
+  isValidDatabaseName,
+  type BackupExcludedDatabases,
+  type ExcludedDatabasesOfService,
   type BackupScope,
   type BackupApplyDefaultsResult,
   type BackupCatalog,
@@ -131,7 +138,9 @@ import {
   PG_SWEEP_LIST,
   REDIS_SAVE,
   buildDetection,
+  databaseListScript,
   dumpPlan,
+  parseDatabaseList,
   engineFromImage,
   hasDatabaseSignal,
   itemFileName,
@@ -367,6 +376,8 @@ interface StoredTarget {
   lastSlot: number | null;
   enabledSince: string;
   choices: Record<string, boolean>;
+  /** Bancos desmarcados de cada servidor ("db:<serviço>" → nomes). Ausente = todos entram (configuração antiga). */
+  excludedDatabases?: BackupExcludedDatabases;
   extraFolders: ExtraBackupFolder[];
   lastSuccessAt: string | null;
   lastRemoteVerifiedAt: string | null;
@@ -445,6 +456,8 @@ interface StoredCopyInfo {
    * completa por causa dele.
    */
   incomplete?: boolean;
+  /** Bancos que ficaram de fora deste backup por escolha (não é incompleto: a retenção não muda). */
+  excludedDatabases?: ExcludedDatabasesOfService[];
 }
 
 interface StoredFileChecks {
@@ -482,6 +495,11 @@ interface ManifestItem {
   engine?: BackupDatabaseEngine;
   /** Postgres: um arquivo por banco. */
   databases?: Array<{ name: string; file: string }>;
+  /**
+   * MySQL/MariaDB: os bancos que estão no arquivo (um arquivo para todos). Ausente = backup anterior à escolha por
+   * banco (o arquivo tem todos os bancos do servidor da época).
+   */
+  databaseNames?: string[];
   globalsFile?: string;
   file?: string;
   destination?: string;
@@ -504,6 +522,11 @@ interface Manifest {
    */
   scope?: BackupScope;
   items: ManifestItem[];
+  /**
+   * Bancos que ficaram de fora POR ESCOLHA (desmarcados na aba Backups ou só para aquele backup). A restauração não
+   * toca neles. Ausente = nenhum (ou manifesto anterior à escolha por banco).
+   */
+  excludedDatabases?: ExcludedDatabasesOfService[];
 }
 
 interface Job {
@@ -647,6 +670,43 @@ function withoutProgress(r: BackupRecord): BackupRecord {
   if (!("progress" in r)) return r;
   const { progress: _progress, ...rest } = r;
   return rest;
+}
+
+/**
+ * Confere e arruma bancos desmarcados vindos de um pedido (configuração ou "só para este backup"): chave
+ * "db:<serviço>", lista de nomes válidos (1 a 128 caracteres, sem caractere nulo), sem repetidos, em ordem.
+ * Qualquer coisa fora disso é 400 (o nome de um banco é dado de fora e acaba em comando e em nome de arquivo).
+ */
+export function normalizeExclusions(input: unknown): BackupExcludedDatabases {
+  const bad = (why: string) => httpError(400, "invalid_excluded_databases", `Bancos desmarcados inválidos: ${why}.`);
+  if (input === null || typeof input !== "object" || Array.isArray(input)) throw bad("esperado um objeto por servidor de banco");
+  const entries = Object.entries(input as Record<string, unknown>);
+  if (entries.length > MAX_EXCLUDED_DATABASE_SERVICES) throw bad(`no máximo ${MAX_EXCLUDED_DATABASE_SERVICES} servidores`);
+  const out: BackupExcludedDatabases = {};
+  for (const [key, names] of entries) {
+    if (!/^db:[^\0\n/]{1,200}$/.test(key)) throw bad(`servidor "${key.slice(0, 60)}" não reconhecido`);
+    if (!Array.isArray(names)) throw bad(`a lista de "${key.slice(3, 60)}" não é uma lista`);
+    if (names.length > MAX_EXCLUDED_DATABASES) throw bad(`no máximo ${MAX_EXCLUDED_DATABASES} bancos por servidor`);
+    for (const n of names) if (!isValidDatabaseName(n)) throw bad("nome de banco vazio, longo demais ou com caractere inválido");
+    out[key] = [...new Set(names as string[])].sort();
+  }
+  return out;
+}
+
+/**
+ * Os bancos que a restauração de um serviço vai sobrescrever, pelo manifesto: PostgreSQL = um por arquivo;
+ * MySQL/MariaDB = a lista do arquivo (`databaseNames`). null = não se sabe (backup do MySQL de antes da escolha por
+ * banco, com o servidor inteiro, ou MongoDB): a cópia de segurança leva tudo, como antes.
+ */
+function restoredDatabaseNames(manifest: Manifest, service: string): Set<string> | null {
+  const items = manifest.items.filter((i) => i.type === "database" && i.service === service);
+  const names = new Set<string>();
+  for (const i of items) {
+    if (i.engine === "postgres") for (const d of i.databases ?? []) names.add(d.name);
+    else if ((i.engine === "mysql" || i.engine === "mariadb") && Array.isArray(i.databaseNames)) for (const n of i.databaseNames) names.add(n);
+    else return null;
+  }
+  return items.length > 0 ? names : null;
 }
 
 function formatBytes(n: number): string {
@@ -1392,6 +1452,7 @@ export class BackupService {
       target: this.targetStatus(id, "project", name, folder, true, project!.createdAt),
       detection: this.config.detections[project!.id] ?? null,
       choices: { ...t.choices },
+      excludedDatabases: Object.fromEntries(Object.entries(t.excludedDatabases ?? {}).map(([k, v]) => [k, [...v]])),
       extraFolders: [...t.extraFolders],
       history: this.decorate(
         [...this.history].reverse().filter((r) => r.target === id).slice(0, 30),
@@ -1417,6 +1478,21 @@ export class BackupService {
     if (req.choices) {
       t.choices = { ...t.choices, ...req.choices };
       changes.push("itens escolhidos");
+    }
+    if (req.excludedDatabases !== undefined) {
+      const given = normalizeExclusions(req.excludedDatabases);
+      const next: BackupExcludedDatabases = { ...(t.excludedDatabases ?? {}) };
+      for (const [key, names] of Object.entries(given)) {
+        if (names.length > 0) next[key] = names;
+        else delete next[key];
+      }
+      if (Object.keys(next).length > MAX_EXCLUDED_DATABASE_SERVICES) {
+        throw httpError(400, "invalid_excluded_databases", `No máximo ${MAX_EXCLUDED_DATABASE_SERVICES} servidores de banco com bancos desmarcados.`);
+      }
+      if (Object.keys(next).length > 0) t.excludedDatabases = next;
+      else delete t.excludedDatabases;
+      const summary = Object.entries(given).map(([key, names]) => `${key.slice(3)}: ${names.length > 0 ? names.join(", ") : "todos"}`);
+      changes.push(`bancos fora do backup (${summary.join("; ").slice(0, 300) || "nenhum"})`);
     }
     if (req.extraFolders) {
       if (req.extraFolders.length > MAX_EXTRA_FOLDERS) throw httpError(400, "too_many_folders", `No máximo ${MAX_EXTRA_FOLDERS} pastas.`);
@@ -1969,9 +2045,14 @@ export class BackupService {
    * pastas nem código): só para projetos com pelo menos um banco marcado. Ele não conta para a agenda nem para o
    * aviso de atraso (ver finishArchive): o backup automático completo continua no horário dele.
    */
-  async runNow(id: string, actor: string | null, scope: BackupScope = "full"): Promise<BackupRecord> {
+  async runNow(id: string, actor: string | null, scope: BackupScope = "full", opts: { excludedDatabases?: BackupExcludedDatabases } = {}): Promise<BackupRecord> {
     await this.ensureLoaded();
+    // Bancos desmarcados só para esta execução: validados antes de qualquer coisa (nome de banco é dado de fora).
+    const override = opts.excludedDatabases !== undefined ? normalizeExclusions(opts.excludedDatabases) : null;
     const t = await this.resolveTarget(id);
+    if (override && t.kind !== "project") {
+      throw httpError(400, "invalid_excluded_databases", "A escolha de bancos existe só para projetos.");
+    }
     if (scope === "database" && t.kind !== "project") {
       throw httpError(400, "scope_not_supported", "O backup só do banco de dados existe só para projetos. O painel e o e-mail têm só o backup completo.");
     }
@@ -1981,14 +2062,23 @@ export class BackupService {
     if (t.project && !t.project.lastDeployAt) {
       throw httpError(409, "not_deployed", "Faça o primeiro deploy do projeto antes do backup.");
     }
-    if (scope === "database") await this.requireDatabases(t.project!);
+    if (scope === "database") await this.requireDatabases(t.project!, override ?? undefined);
     const record = this.newRecord(id, t.name, "backup", actor ? "manual" : "schedule");
     record.scope = scope;
     const queued = this.enqueue(record, (r) => this.runBackup(r, t.kind, t.folder, t.project));
+    // A escolha só desta execução vale para o registro que vai rodar: o novo, ou o do mesmo escopo que ainda espera
+    // na fila (o último pedido vence). Um que já está rodando segue com a escolha com que começou.
+    if (override && (queued === record || this.queue.some((j) => j.record === queued))) this.runExclusions.set(queued, override);
     if (actor && queued === record) {
-      this.audit("backups.run", `Backup ${scope === "database" ? "só do banco de dados " : ""}de ${t.name} pedido (Fazer backup agora).`, actor, t.name);
+      const only = override ? " com bancos escolhidos só para este backup" : "";
+      this.audit("backups.run", `Backup ${scope === "database" ? "só do banco de dados " : ""}de ${t.name} pedido (Fazer backup agora)${only}.`, actor, t.name);
     }
     return queued;
+  }
+
+  /** Bancos desmarcados valendo para um backup: os guardados, com os de uma escolha só desta execução por cima. */
+  private exclusionsFor(t: StoredTarget, override: BackupExcludedDatabases | undefined): BackupExcludedDatabases {
+    return { ...(t.excludedDatabases ?? {}), ...(override ?? {}) };
   }
 
   /**
@@ -1997,10 +2087,10 @@ export class BackupService {
    * sem banco nenhum, detecta agora. Detecção que falha: 409 `detection_failed` (nunca "sem banco"). Sem banco:
    * 400 `no_databases`.
    */
-  private async requireDatabases(project: Project): Promise<void> {
+  private async requireDatabases(project: Project, override?: BackupExcludedDatabases): Promise<void> {
     let detection: ProjectBackupDetection | undefined = this.config.detections[project.id];
     if (!detection || detection.error || detection.databases.length === 0) {
-      detection = await this.detect(project).catch((err: unknown) => {
+      detection = await this.detect(project, true).catch((err: unknown) => {
         throw httpError(409, "detection_failed", reasonOf(err));
       });
       if (detection.error) throw httpError(409, "detection_failed", detection.error);
@@ -2009,15 +2099,24 @@ export class BackupService {
     if (detection.databases.length === 0) {
       throw httpError(400, "no_databases", "Este projeto não tem banco de dados que o painel reconheça: não há o que copiar num backup só do banco. Use o backup completo.");
     }
-    if (this.chosenDatabases(project.id, detection).length === 0) {
+    const t = this.target(projectTargetId(project.id));
+    const marked = detection.databases.filter((d) => t.choices[d.id] ?? d.defaultSelected);
+    if (marked.length === 0) {
       throw httpError(400, "no_databases", "Nenhum banco de dados deste projeto está marcado para o backup. Marque pelo menos um na aba Backups do projeto ou use o backup completo.");
+    }
+    if (this.chosenDatabases(project.id, detection, this.exclusionsFor(t, override)).length === 0) {
+      throw httpError(400, "no_databases", "Todos os bancos dos servidores marcados estão desmarcados: não há o que copiar no backup só do banco. Marque pelo menos um banco na aba Backups do projeto ou use o backup completo.");
     }
   }
 
-  /** Bancos que entram no backup: a escolha da pessoa na aba Backups (ausente = o padrão de cada um). */
-  private chosenDatabases(projectId: string, detection: ProjectBackupDetection): ProjectBackupDetection["databases"] {
+  /**
+   * Servidores de banco que entram no backup: a escolha da pessoa na aba Backups (ausente = o padrão de cada um),
+   * menos os que têm TODOS os bancos (da lista conhecida) desmarcados — esses valem como servidor desmarcado.
+   */
+  private chosenDatabases(projectId: string, detection: ProjectBackupDetection, exclusions?: BackupExcludedDatabases): ProjectBackupDetection["databases"] {
     const t = this.target(projectTargetId(projectId));
-    return detection.databases.filter((d) => t.choices[d.id] ?? d.defaultSelected);
+    const excluded = exclusions ?? t.excludedDatabases ?? {};
+    return detection.databases.filter((d) => (t.choices[d.id] ?? d.defaultSelected) && !allDatabasesExcluded(d, excluded[d.id]));
   }
 
   /**
@@ -2086,7 +2185,7 @@ export class BackupService {
     await this.ensureLoaded();
     const project = await this.opts.projects.get(projectId);
     if (!project) throw httpError(404, "not_found", "Projeto não encontrado.");
-    const detection = await this.detect(project);
+    const detection = await this.detect(project, true);
     this.config.detections[project.id] = detection;
     await this.persist({ config: true });
     return detection;
@@ -2128,7 +2227,7 @@ export class BackupService {
     }
   }
 
-  private async detect(project: Project): Promise<ProjectBackupDetection> {
+  private async detect(project: Project, listDatabases = false): Promise<ProjectBackupDetection> {
     const docker = this.opts.docker;
     const containers = await docker.projectContainers(project.slug);
     const inspects = await docker.inspect(containers.map((c) => c.id));
@@ -2156,7 +2255,7 @@ export class BackupService {
     const source = project.ingestMode !== "git" ? this.opts.projects.srcDir(project) : null;
     if (source) sizeItems.push({ id: "src", kind: "bind", source });
     const { sizes, files } = await docker.sizes(sizeItems);
-    return buildDetection({
+    const detection = buildDetection({
       containers: inspects,
       diffs,
       sizes,
@@ -2165,6 +2264,31 @@ export class BackupService {
       sourceFolder: source ? { path: source, sizeBytes: sizes.src ?? null } : null,
       now: new Date(this.now()),
     });
+    if (listDatabases) await this.listServerDatabases(detection, containers);
+    return detection;
+  }
+
+  /**
+   * Os bancos dentro de cada servidor PostgreSQL e MySQL/MariaDB, com o tamanho (aba Backups: escolher banco por
+   * banco). Servidor parado ou que não responde: a lista fica null com o motivo; o backup lista de novo na hora.
+   */
+  private async listServerDatabases(detection: ProjectBackupDetection, containers: ProjectContainer[]): Promise<void> {
+    for (const db of detection.databases) {
+      if (!allowsDatabaseChoice(db.engine)) continue;
+      const running = containers.find((c) => c.service === db.service && c.running);
+      if (!running) {
+        db.databases = null;
+        db.databasesError = "O servidor do banco está parado: ligue o projeto e clique em Detectar de novo para ver a lista de bancos.";
+        continue;
+      }
+      try {
+        db.databases = parseDatabaseList(await this.opts.docker.execCapture(running.id, databaseListScript(db.engine), ["sizes"]));
+        db.databasesError = null;
+      } catch (err) {
+        db.databases = null;
+        db.databasesError = `Não deu para listar os bancos deste servidor agora (${reasonOf(err).slice(0, 160)}).`;
+      }
+    }
   }
 
   /**
@@ -2177,11 +2301,26 @@ export class BackupService {
     const t = this.target(id);
     const onlyDatabases = scope === "database";
     this.step(r, onlyDatabases ? "Conferir os bancos de dados (backup só do banco)" : "Conferir o que entra no backup");
-    const detection = await this.detect(project);
+    const detection = await this.detect(project, true);
     this.config.detections[project.id] = detection;
     if (detection.error) throw new BackupFailure(detection.error);
     const chosen = (itemId: string, def: boolean) => t.choices[itemId] ?? def;
-    const dbs = this.chosenDatabases(project.id, detection);
+    const override = this.runExclusions.get(r);
+    const exclusions = this.exclusionsFor(t, override);
+    if (override) this.step(r, "Bancos escolhidos só para este backup (a escolha salva na aba Backups não mudou)");
+    const dbs = this.chosenDatabases(project.id, detection, exclusions);
+    // Bancos de fora por ESCOLHA (não é backup incompleto: sem alerta, a retenção não muda). Servidor com todos os
+    // bancos desmarcados fica fora inteiro, como se estivesse desmarcado.
+    const leftOut: ExcludedDatabasesOfService[] = [];
+    const noteLeftOut = (service: string, names: string[]) => {
+      if (names.length > 0) leftOut.push({ service, names: [...names] });
+    };
+    for (const d of detection.databases) {
+      if ((t.choices[d.id] ?? d.defaultSelected) && allDatabasesExcluded(d, exclusions[d.id])) {
+        this.step(r, `Todos os bancos de ${d.service} estão desmarcados: o servidor ficou fora deste backup`);
+        noteLeftOut(d.service, (d.databases ?? []).map((x) => x.name));
+      }
+    }
     const chosenMounts = detection.mounts.filter((m) => !m.coveredByDump && chosen(m.id, m.defaultSelected));
     const mounts = onlyDatabases ? [] : chosenMounts;
     // Pasta de dados de banco que o painel não reconheceu: copiar a quente não é backup de banco.
@@ -2232,6 +2371,7 @@ export class BackupService {
     // o arquivo de cada item, então a restauração não muda.
     const namer = uniqueNamer();
     const unique = namer.unique;
+    let emptiedByChoice = false;
     if (dbs.length > 0) {
       this.step(r, "Copiar os bancos de dados");
       await mkdir(path.join(content, "bancos"), { recursive: true });
@@ -2242,7 +2382,14 @@ export class BackupService {
         if (db.engine !== "redis") {
           try {
             if (db.engine === "postgres") await this.sweepLeftoverDatabases(c.id, db.service, (m) => r.warnings.push(m));
-            items.push(await this.dumpDatabaseItem(r, c.id, db, content, base, namer));
+            const exclude = allowsDatabaseChoice(db.engine) ? new Set(exclusions[db.id] ?? []) : undefined;
+            const dumped = await this.dumpDatabaseItem(r, c.id, db, content, base, namer, exclude ? { exclude } : {});
+            noteLeftOut(db.service, dumped.excluded);
+            if (dumped.item) items.push(dumped.item);
+            else {
+              emptiedByChoice = true;
+              this.step(r, `Todos os bancos de ${db.service} estão desmarcados: o servidor ficou fora deste backup`);
+            }
           } catch (err) {
             // Banco reconhecido só por sinais/sonda (não pela imagem) e o dump falhou: pode ser um falso positivo.
             // Um erro de detecção nunca derruba o backup inteiro do projeto: vira aviso e o backup fica incompleto.
@@ -2311,16 +2458,46 @@ export class BackupService {
       }
       items.push({ type: "source", destination: src, file: "codigo/codigo.tar" });
     }
+    // Os servidores marcados ficaram vazios só agora (a lista lida na hora do dump tinha tudo desmarcado) e não
+    // sobrou nada: é o mesmo caso de "nada marcado".
+    if (items.length === 0 && emptiedByChoice && !this.incomplete.has(r)) {
+      throw new NothingToBackup(
+        onlyDatabases
+          ? "Todos os bancos dos servidores marcados estão desmarcados: não há o que copiar no backup só do banco. Marque um banco na aba Backups do projeto ou use o backup completo."
+          : "Nada marcado para o backup. Marque pelo menos um item na aba Backups do projeto ou desligue o backup automático deste projeto.",
+      );
+    }
+    if (leftOut.length > 0) {
+      r.excludedDatabases = leftOut;
+      this.step(r, `Fora deste backup, por escolha: ${leftOut.map((x) => x.names.map((n) => `${x.service}/${n}`).join(", ")).join(", ").slice(0, 300)}`);
+    }
     const inputs = ["bancos", "volumes", "pastas", "codigo"].map((d) => path.join(content, d)).filter((p) => existsSync(p));
     return {
       inputs,
-      manifest: { version: 1, kind: "project", name: project.name, projectId: project.id, slug: project.slug, createdAt: new Date(this.now()).toISOString(), scope, items },
+      manifest: {
+        version: 1,
+        kind: "project",
+        name: project.name,
+        projectId: project.id,
+        slug: project.slug,
+        createdAt: new Date(this.now()).toISOString(),
+        scope,
+        items,
+        ...(leftOut.length > 0 ? { excludedDatabases: leftOut } : {}),
+      },
     };
   }
 
   /**
-   * Dump lógico de UM banco (PostgreSQL, MySQL/MariaDB, MongoDB) feito dentro do container. Grava em `content`
-   * e devolve o item do manifesto. Usado pelo backup do projeto e pela cópia de segurança de antes de restaurar.
+   * Dump lógico de UM servidor de banco (PostgreSQL, MySQL/MariaDB, MongoDB) feito dentro do container. Grava em
+   * `content` e devolve o item do manifesto. Usado pelo backup do projeto e pela cópia de segurança de antes de
+   * restaurar.
+   *
+   * Filtro (só PostgreSQL e MySQL/MariaDB; a lista de bancos é lida AGORA, no servidor):
+   *  - `exclude` (backup): os bancos desmarcados ficam de fora e voltam em `excluded`; um banco criado depois de
+   *    salva a escolha entra sozinho. Todos desmarcados = `item` null (o servidor fica fora, como desmarcado);
+   *  - `only` (cópia de segurança): só estes bancos, os que a restauração vai sobrescrever (o resto não é tocado).
+   * Os papéis do PostgreSQL (_papeis.sql) entram sempre que o servidor entra.
    */
   private async dumpDatabaseItem(
     r: BackupRecord,
@@ -2329,11 +2506,19 @@ export class BackupService {
     content: string,
     base: string,
     namer: { unique: (dir: string, base: string, ext: string) => string; reserve: (file: string) => void },
-  ): Promise<ManifestItem> {
+    filter: { exclude?: ReadonlySet<string>; only?: ReadonlySet<string> } = {},
+  ): Promise<{ item: ManifestItem | null; excluded: string[] }> {
     const docker = this.opts.docker;
+    const pick = async (): Promise<{ included: string[]; excluded: string[]; total: number }> => {
+      const names = parseDatabaseList(await docker.execCapture(container, databaseListScript(db.engine), [])).map((d) => d.name);
+      const excluded = names.filter((n) => filter.exclude?.has(n));
+      const included = names.filter((n) => !filter.exclude?.has(n) && (!filter.only || filter.only.has(n)));
+      return { included, excluded, total: names.length };
+    };
     if (db.engine === "postgres") {
-      const [list, globals, one] = dumpPlan("postgres");
-      const names = (await docker.execCapture(container, list!.script, [])).split("\n").map((s) => s.trim()).filter(Boolean);
+      const [, globals, one] = dumpPlan("postgres");
+      const { included, excluded, total } = await pick();
+      if (filter.exclude && total > 0 && included.length === 0) return { item: null, excluded };
       const dir = path.join(content, "bancos", base);
       await mkdir(dir, { recursive: true });
       namer.reserve(`bancos/${base}/_papeis.sql`);
@@ -2344,18 +2529,28 @@ export class BackupService {
       } catch {
         r.warnings.push(`${db.service}: os papéis (usuários) do Postgres não foram copiados; os bancos foram.`);
       }
-      for (const name of names) {
+      for (const name of included) {
+        // o nome vem do servidor: no arquivo só entram letras, números, ponto, hífen e sublinhado
         const file = namer.unique(`bancos/${base}`, name.replace(/[^A-Za-z0-9._-]+/g, "_"), ".sql");
         await this.dumpTo(r, container, one!.script, [name], path.join(content, file), db.service);
         item.databases!.push({ name, file });
       }
-      return item;
+      return { item, excluded };
     }
-    const [all] = dumpPlan(db.engine);
-    const file = namer.unique("bancos", base, all!.ext ?? "");
+    const plan = dumpPlan(db.engine);
+    const all = plan.find((p) => p.id === "all")!;
+    const file = namer.unique("bancos", base, all.ext ?? "");
+    if (db.engine === "mysql" || db.engine === "mariadb") {
+      const { included, excluded, total } = await pick();
+      if (filter.exclude && total > 0 && included.length === 0) return { item: null, excluded };
+      if (included.length === 0) throw new BackupFailure(`O dump do banco "${db.service}" falhou: nenhum banco para copiar`);
+      await mkdir(path.join(content, "bancos"), { recursive: true });
+      await this.dumpTo(r, container, all.script, included, path.join(content, file), db.service);
+      return { item: { type: "database", service: db.service, engine: db.engine, file, databaseNames: included }, excluded };
+    }
     await mkdir(path.join(content, "bancos"), { recursive: true });
-    await this.dumpTo(r, container, all!.script, [], path.join(content, file), db.service);
-    return { type: "database", service: db.service, engine: db.engine, file };
+    await this.dumpTo(r, container, all.script, [], path.join(content, file), db.service);
+    return { item: { type: "database", service: db.service, engine: db.engine, file }, excluded: [] };
   }
 
   /** Os bytes de um fluxo do backup somam no progresso dele (a cópia de segurança da restauração não mede). */
@@ -2494,6 +2689,8 @@ export class BackupService {
 
   /** Backups em andamento que ficaram incompletos (ver StoredCopyInfo.incomplete). */
   private readonly incomplete = new WeakSet<BackupRecord>();
+  /** Bancos desmarcados SÓ para um backup pedido à mão (por cima dos guardados; ver runNow). */
+  private readonly runExclusions = new WeakMap<BackupRecord, BackupExcludedDatabases>();
 
   /** Medidor de bytes de cada backup em andamento (record.progress). */
   private readonly trackers = new WeakMap<BackupRecord, BackupProgressTracker>();
@@ -2574,7 +2771,11 @@ export class BackupService {
   private async finishArchive(r: BackupRecord, folder: string, staging: string, inputs: string[], encryptedOnly: string[] = []): Promise<void> {
     const t = this.target(r.target);
     const complete = !this.incomplete.has(r);
-    const mark: StoredCopyInfo = complete ? {} : { incomplete: true };
+    // Bancos de fora por escolha ficam guardados junto da cópia (a tela de restaurar avisa); não mudam o "completo".
+    const mark: StoredCopyInfo = {
+      ...(complete ? {} : { incomplete: true }),
+      ...(r.excludedDatabases && r.excludedDatabases.length > 0 ? { excludedDatabases: r.excludedDatabases } : {}),
+    };
     const scope = backupScopeOf(r);
     // Só o backup COMPLETO conta para a agenda e para os avisos (último sucesso, última cópia externa conferida e
     // enviada, aviso de atraso): o só do banco não adia o completo automático nem cala o backup_stale.
@@ -2967,6 +3168,12 @@ export class BackupService {
       const at = recorded ? Date.parse(recorded) : NaN;
       return Number.isNaN(at) ? null : at;
     };
+    // Bancos que ficaram de fora por escolha, quando o painel sabe (o backup foi feito ou guardado por ele).
+    for (const p of points) {
+      const entry = this.config.checks[BackupService.checkKey(folder, p.fileName)];
+      const excluded = entry?.local?.excludedDatabases ?? entry?.remote?.excludedDatabases;
+      if (excluded && excluded.length > 0) p.excludedDatabases = excluded.map((x) => ({ service: x.service, names: [...x.names] }));
+    }
     const byName = new Map(points.map((p) => [p.fileName, p]));
     return orderBackupFiles([...byName.keys()], when)
       .reverse()
@@ -3328,6 +3535,15 @@ export class BackupService {
       manifest = { ...manifest, items: manifest.items.filter((i) => i.type === "database") };
       this.step(r, "Backup só do banco: restaurar só os bancos de dados (volumes, pastas e código ficam como estão)");
     }
+    // Bancos que ficaram de fora deste backup por escolha: a restauração só mexe no que o backup tem.
+    const leftOut = (Array.isArray(manifest.excludedDatabases) ? manifest.excludedDatabases : []).filter(
+      (x) => x && typeof x.service === "string" && Array.isArray(x.names) && x.names.length > 0,
+    );
+    if (leftOut.length > 0) {
+      const list = leftOut.map((x) => x.names.map((n) => `${x.service}/${n}`).join(", ")).join(", ").slice(0, 300);
+      this.step(r, `Este backup não tem ${list} (ficaram de fora por escolha quando ele foi feito): esses bancos não são tocados`);
+      r.excludedDatabases = leftOut.map((x) => ({ service: x.service, names: x.names.filter((n) => typeof n === "string") }));
+    }
     let containers = await docker.projectContainers(project.slug);
     let sourceFirst = false;
     if (containers.length === 0) {
@@ -3486,7 +3702,10 @@ export class BackupService {
         await this.waitReady(c.id, item.engine!);
         const base = itemFileName(service, "").replace(/__raiz$/, "");
         try {
-          items.set(service, await this.dumpDatabaseItem(r, c.id, { service, engine: item.engine! }, dir, base, namer));
+          // Só os bancos que este backup traz (os que vão ser sobrescritos): um banco que ficou de fora do backup
+          // não é tocado na restauração, então não precisa de cópia. Backup antigo do MySQL (sem a lista) = todos.
+          const only = restoredDatabaseNames(manifest, service);
+          items.set(service, (await this.dumpDatabaseItem(r, c.id, { service, engine: item.engine! }, dir, base, namer, only ? { only } : {})).item);
         } catch (err) {
           // servidor sem nenhum banco de usuário (recém-criado): não há estado a guardar
           if (/nenhum banco para copiar/.test(reasonOf(err))) items.set(service, null);
@@ -4763,6 +4982,14 @@ function readme(m: Manifest): string {
         "",
       );
     }
+    if (m.excludedDatabases && m.excludedDatabases.length > 0) {
+      lines.push(
+        "Ficaram de fora deste backup, por escolha (desmarcados na aba Backups do projeto):",
+        ...m.excludedDatabases.map((x) => `- serviço ${x.service}: ${x.names.join(", ")}`),
+        "A restauração pelo painel não toca nesses bancos.",
+        "",
+      );
+    }
     lines.push("Conteúdo:");
     for (const i of m.items) {
       if (i.type === "database" && i.engine === "postgres") {
@@ -4772,7 +4999,8 @@ function readme(m: Manifest): string {
         lines.push(`- ${i.file}: a pasta /data do Redis (serviço ${i.service}), em .tar.`);
       } else if (i.type === "database") {
         const how = i.engine === "mongo" ? `mongorestore --archive=${i.file} --drop` : `mysql -u root -p < ${i.file}`;
-        lines.push(`- ${i.file}: ${BACKUP_ENGINE_LABELS[i.engine!]} (serviço ${i.service}). ${how}`);
+        const which = i.databaseNames ? ` Bancos: ${i.databaseNames.join(", ")}.` : "";
+        lines.push(`- ${i.file}: ${BACKUP_ENGINE_LABELS[i.engine!]} (serviço ${i.service}).${which} ${how}`);
       } else if (i.type === "source") {
         lines.push(`- ${i.file}: o código do projeto (pasta ${i.destination}), em .tar.`);
       } else {

@@ -25,6 +25,8 @@ import { BackupService, projectTargetId, type Archiver, type BackupServiceOption
 import type { NotificationEvent } from "../src/services/notification-service.js";
 import { RestoreReconciliation } from "../src/services/restore-reconciliation.js";
 import { removeDir } from "./helpers/tmp.js";
+import { databaseListOutput } from "./helpers/database-list.js";
+import { DATABASE_LIST_MARK } from "../src/services/backup-detect.js";
 import type { Readable } from "node:stream";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -160,6 +162,12 @@ class FakeDocker implements BackupDocker {
   failRestore: { arg: string; times: number; error?: string; skip?: number } | null = null;
   /** Resposta do execCapture da sonda de motor (script com `command -v`). */
   probeAnswer = "";
+  /** Bancos que o servidor tem (listagem do painel): PostgreSQL e MySQL/MariaDB. */
+  pgDatabases: Array<string | { name: string; size?: number | null }> = ["app", "postgres"];
+  myDatabases: Array<string | { name: string; size?: number | null }> = ["loja"];
+  /** Erro injetado na listagem de bancos. */
+  failList: string | null = null;
+  listCalls: Array<{ container: string; args: string[] }> = [];
   /** Registro das trocas do PostgreSQL (restaurar num banco novo e trocar) e das falhas injetadas. */
   swaps: Array<{ kind: "swap" | "revert" | "drop" | "fix"; args: string[] }> = [];
   swapAnswer = "swapped\n";
@@ -225,6 +233,11 @@ class FakeDocker implements BackupDocker {
       this.swaps.push({ kind: "fix", args });
       if (this.failFix) throw new Error("docker exec: contêiner reiniciando");
       return this.fixAnswer;
+    }
+    if (script.includes(DATABASE_LIST_MARK)) {
+      this.listCalls.push({ container, args });
+      if (this.failList) throw new Error(this.failList);
+      return databaseListOutput(script.includes("psql") ? this.pgDatabases : this.myDatabases);
     }
     if (script.includes("pg_database_size")) return this.spaceAnswer;
     if (script.includes("tws_new_") && script.includes("select case when")) return this.sweepAnswer;
@@ -950,8 +963,7 @@ describe("backup de projeto", () => {
   });
 
   it("nomes que colidem depois de normalizados ganham sufixo: nenhum dump ou pasta sobrescreve outro (achado 13)", async () => {
-    const capture = docker.execCapture.bind(docker);
-    docker.execCapture = async (c, script) => (script.includes("pg_database") ? "a b\na/b\na_b\nA_B\n" : capture(c, script));
+    docker.pgDatabases = ["a b", "a/b", "a_b", "A_B"];
     await service.updateTarget(
       projectTargetId("p1"),
       { extraFolders: [{ service: "web", path: "/data/x" }, { service: "web", path: "/data_x" }] },
@@ -3301,7 +3313,8 @@ process.stdin.on("end", () => {
     expect(r.warnings.join(" ")).toMatch(/incompleto/);
     expect((await service.status()).targets.find((t) => t.id === P1)!.lastSuccessAt).toBeNull();
     // erro do comando (código diferente de zero) também
-    docker.execCapture = async (c, script) => (script.includes("SAVE") ? Promise.reject(new Error("redis-cli: conexão recusada")) : "app\n");
+    docker.execCapture = async (c, script) =>
+      script.includes("SAVE") ? Promise.reject(new Error("redis-cli: conexão recusada")) : script.includes(DATABASE_LIST_MARK) ? databaseListOutput(["app"]) : "app\n";
     now += H;
     const r2 = await backup();
     expect(r2.warnings.join(" ")).toMatch(/não confirmou o SAVE \(redis-cli: conexão recusada\)/);
@@ -4203,7 +4216,8 @@ describe("restauração do banco: cópia de segurança, parada no primeiro erro 
       await service.idle();
       const done = await service.record(r.id);
       expect(done.error).toMatch(/voltou o banco ao estado de antes/);
-      expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  banco", "dump c-db  banco ATUAL"]);
+      // o dump do MySQL leva os bancos pelo nome (lidos do servidor), como argumentos
+      expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db loja banco", "dump c-db loja banco ATUAL"]);
     });
 
     it("servidor sem nenhum banco de usuário: não há estado a guardar e o erro diz isso", async () => {
@@ -4594,7 +4608,7 @@ describe("REVISÃO rodada 2: espaço, sobras, avisos e troca interrompida", () =
     const b = await backup();
     const exec = docker.execCapture.bind(docker);
     docker.execCapture = async (c, script, args = []) => {
-      if (script.includes("pg_database_size") || script.includes("select case when")) throw new Error("docker exec indisponível");
+      if (!script.includes(DATABASE_LIST_MARK) && (script.includes("pg_database_size") || script.includes("select case when"))) throw new Error("docker exec indisponível");
       return exec(c, script, args);
     };
     const r = await service.restore(projectTargetId("p1"), { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
