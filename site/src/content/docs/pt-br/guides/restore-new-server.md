@@ -266,7 +266,9 @@ nessa mesma página.
 1. No cartão, clique em **Restaurar o e-mail**, escolha a data do backup do e-mail que você anotou no passo 2 e confirme digitando a palavra que a tela mostra: `e-mail` com a interface em português, `email` com a interface em inglês. É a palavra literal, não o seu endereço de e-mail. Se a restauração
    terminar com o aviso "O servidor de e-mail ainda não existe nesta VPS: abra a página E-mail e
    clique em Iniciar" (aviso do servidor, sempre em português), abra **E-mail** e clique em **Iniciar servidor**. Ele sobe com os dados
-   restaurados.
+   restaurados. Backup feito antes da versão 0.2.0 do painel: o mesmo aviso diz que, ao iniciar, os dados são
+   convertidos para a versão nova do servidor de e-mail, e o clique demora alguns minutos (veja
+   [Se algo falhar](#se-algo-falhar)).
 2. Atualize o DNS (página **E-mail** → o domínio → **Checklist DNS**):
    - o registro **A** de `mail.envio.example.com` para o IP novo;
    - o registro **SPF**, que contém o IP antigo (`ip4:`): copie o valor novo do checklist;
@@ -334,11 +336,29 @@ começo: o IP novo ainda não tem reputação.
 
   ```bash
   # compara a senha de administração do servidor com a do painel; imprime só "iguais", "diferentes" ou "não deu para ler (rode com sudo?)", nunca a senha
-  a=$(sudo docker cp paas-stalwart:/opt/stalwart-mail/etc/config.toml - 2>/dev/null | tar -xO 2>/dev/null | sed -n 's/^secret = "\(.*\)"$/\1/p' | tr -d '\n')
+  a=$( { sudo docker cp paas-stalwart:/opt/stalwart/etc/config.toml - 2>/dev/null || sudo docker cp paas-stalwart:/opt/stalwart-mail/etc/config.toml - 2>/dev/null; } | tar -xO 2>/dev/null | sed -n 's/^secret = "\(.*\)"$/\1/p' | tr -d '\n')
   b=$(sudo docker exec tws-panel node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('/data/mail/mail.json','utf8')).adminSecret)" 2>/dev/null)
   if [ -z "$a" ] || [ -z "$b" ]; then echo "não deu para ler (rode com sudo?)"; elif [ "$a" = "$b" ]; then echo iguais; else echo diferentes; fi
   ```
 
+- **Backup do e-mail feito antes da versão 0.2.0 do painel (servidor de e-mail 0.11):** os dados desse backup estão
+  no formato da versão anterior do servidor de e-mail, e a versão atual os **converte** na primeira partida. O painel
+  reconhece o backup pela configuração que vem nele e cuida disso: não põe de volta a configuração antiga (ela
+  apontaria os dados para outra pasta), espera a conversão (até 15 minutos; alguns minutos é o comum, mais quando há
+  muito e-mail guardado) e, no fim, refaz o que a conversão não leva: os nomes de exibição das caixas (os do
+  cadastro do painel), as regras do filtro de spam, o **índice de busca** (sem ele, a busca do webmail e do IMAP não
+  acha as mensagens antigas) e a **cota** usada de cada caixa.
+  - **Com o servidor de e-mail já criado nesta VPS**, isso acontece durante a própria restauração (o passo
+    "Converter os dados do e-mail para a versão nova do servidor" pode levar alguns minutos) e o resultado avisa
+    "o painel converteu os dados para a versão nova" (aviso do servidor, em português).
+  - **Sem o servidor de e-mail** (o caminho deste guia), o aviso da restauração diz que a conversão fica para o
+    **Iniciar servidor**: clique nele em **E-mail**, como no passo 8. A página **E-mail** mostra que os dados restaurados
+    estão sendo convertidos, e o clique só termina depois da conversão. A sincronização automática não liga o servidor
+    sozinha.
+  - Se a conversão passar do prazo ou o painel reiniciar no meio, nada se perde: a página **E-mail** diz o que fazer
+    (em geral, **Iniciar servidor** de novo; a conversão continua de onde parou), e o painel termina sozinho quando o
+    servidor responder. Depois, use **Sincronizar com o servidor de e-mail** para cadastrar os domínios e caixas do
+    backup.
 - **A restauração falha no meio:** o painel guarda o estado anterior em
   `/data/backups/_painel/antes-da-restauracao/` e desfaz sozinho uma troca do painel que falhou.
   Leia o erro em **Últimos backups** e repita o passo.

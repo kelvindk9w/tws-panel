@@ -2,7 +2,7 @@
  * mail-envios.ts — rotas da página Envios (E-mail → Envios):
  *
  *  GET  /api/mail/envios/queue                  fila do servidor de e-mail agora
- *  POST /api/mail/envios/queue/:id/retry        tentar agora (última tentativa)
+ *  POST /api/mail/envios/queue/:id/retry        tentar agora (se falhar, o servidor segue tentando: até mais 10 vezes)
  *  POST /api/mail/envios/queue/:id/cancel       tirar da fila
  *  GET  /api/mail/envios/history                histórico (filtros na query)
  *  GET  /api/mail/envios/volume?tz=180          14 dias, por dia e por projeto
@@ -127,7 +127,7 @@ export function mailEnviosRoutes(app: FastifyInstance, deps: MailEnviosRouteDeps
         await app.auditService.record({
           action: `mail.queue.${action}`,
           target: request.params.id,
-          detail: action === "retry" ? "Tentar agora (última tentativa) na fila do e-mail." : "Mensagem tirada da fila do e-mail.",
+          detail: action === "retry" ? "Tentar agora na fila do e-mail." : "Mensagem tirada da fila do e-mail.",
         });
         return reply.send(result);
       } catch (err) {

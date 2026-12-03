@@ -350,6 +350,11 @@ const mailRoutes: FastifyPluginAsync = async (app) => {
   // usa ESTE serviço (o da tela); uma segunda instância deixaria a da tela desatualizada.
   if (app.hasDecorator("backupService")) {
     app.backupService.setMailAdopt({ adopt: () => service.adoptFromStalwart() });
+    // backup do e-mail feito na v0.11: a conversão dos dados restaurados fica registrada neste serviço (o que sincroniza)
+    app.backupService.setMailLegacyRestore({
+      mark: () => service.markRestoredLegacyData(),
+      finish: () => service.finishRestoredLegacyData(),
+    });
   }
   // Webmail (Roundcube em https://mail.<domínio>/): acompanha o servidor de
   // e-mail e conta ao proxy se os blocos mail.<domínio> abrem o webmail.

@@ -150,3 +150,53 @@ describe("queueItemFromMessage", () => {
     expect(item.recipients).toEqual([]);
   });
 });
+
+/**
+ * Formato da v0.15 (crates/http/src/management/queue.rs da tag v0.15.5 → Message/Recipient): sem `domains`; cada
+ * destinatário traz a própria fila, estado, tentativas e prazos, e o motivo vem com o contexto na frente.
+ */
+const V015 = `{"data":{"items":[{"id":444028896599011329,"return_path":"app@exemplo.test","recipients":[{"address":"temp1@destino.test","queue":"remote","status":{"temp_fail":"Error for mx.destino.test: Unexpected response for RCPT TO: Code: 451, Enhanced code: 4.7.28, Message: Our system has detected an unusual rate of unsolicited mail"},"retry_num":3,"next_retry":"2026-12-04T02:25:33Z","next_notify":"2026-12-05T02:22:32Z","expires":"2026-12-09T02:22:32Z"},{"address":"ok@destino.test","queue":"remote","status":{"completed":"Code: 250, Enhanced code: 2.0.0, Message: Queued as ABC"},"retry_num":1},{"address":"novo@outro.test","queue":"remote","status":"scheduled","retry_num":0,"next_retry":"2026-12-04T02:20:00Z","expires":"2026-12-08T02:00:00Z"},{"address":"nao@outro.test","queue":"remote","status":{"perm_fail":"Error for mx.outro.test: Unexpected response for RCPT TO: Code: 550, Enhanced code: 5.1.1, Message: No such user"},"retry_num":1}],"created":"2026-12-04T02:22:32Z","size":512,"blob_hash":"abc"}],"total":1,"status":true}}`;
+
+describe("fila no formato da v0.15 (recipients[])", () => {
+  const [msg] = parseQueueResponse(V015).items;
+
+  it("o id grande continua exato", () => {
+    expect(msg!.id).toBe("444028896599011329");
+  });
+
+  it("cada destinatário com o próprio estado e o motivo limpo (sem o contexto 'Error for ...')", () => {
+    const item = queueItemFromMessage(msg!);
+    expect(item.recipients).toEqual([
+      { address: "temp1@destino.test", domain: "destino.test", state: "deferred", detail: "451 4.7.28 Our system has detected an unusual rate of unsolicited mail" },
+      { address: "ok@destino.test", domain: "destino.test", state: "delivered", detail: "250 2.0.0 Queued as ABC" },
+      { address: "novo@outro.test", domain: "outro.test", state: "waiting", detail: null },
+      { address: "nao@outro.test", domain: "outro.test", state: "bounced", detail: "550 5.1.1 No such user" },
+    ]);
+    expect(item.lastError).toBe("451 4.7.28 Our system has detected an unusual rate of unsolicited mail");
+  });
+
+  it("tentativas = a maior entre os destinatários; próxima tentativa e prazo = os mais cedo entre os pendentes", () => {
+    const item = queueItemFromMessage(msg!);
+    expect(item.attempts).toBe(3);
+    expect(item.nextRetryAt).toBe("2026-12-04T02:20:00.000Z");
+    expect(item.expiresAt).toBe("2026-12-08T02:00:00.000Z");
+  });
+
+  it("destinatário sem tentativas nem prazos (campos opcionais ausentes) não quebra", () => {
+    const item = queueItemFromMessage({
+      id: "9",
+      return_path: "x@y.test",
+      created: "2026-12-04T02:00:00Z",
+      size: 1,
+      blob_hash: "",
+      recipients: [{ address: "a@b.test", status: "scheduled" } as never],
+    });
+    expect(item).toMatchObject({ attempts: 0, nextRetryAt: null, expiresAt: null, lastError: null });
+    expect(item.recipients[0]!.state).toBe("waiting");
+  });
+
+  it("recipients vazio vence domains (não mistura os formatos)", () => {
+    const item = queueItemFromMessage({ id: "1", return_path: "x@y.test", created: "", size: 1, blob_hash: "", recipients: [], domains: [{ name: "z.test", status: "scheduled", recipients: [{ address: "q@z.test", status: "scheduled" }], retry_num: 0, next_retry: "", next_notify: "", expires: "" }] } as never);
+    expect(item.recipients).toEqual([]);
+  });
+});

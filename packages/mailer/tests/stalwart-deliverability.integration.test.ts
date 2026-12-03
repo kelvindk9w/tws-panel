@@ -1,10 +1,10 @@
 /**
- * Integração REAL com o Stalwart v0.11.8 em Docker: assinatura DKIM, cabeçalhos
+ * Integração REAL com o Stalwart da versão fixada (packages/core/src/images.ts) em Docker: assinatura DKIM, cabeçalhos
  * que o servidor acrescenta, chave publicada que o painel consegue ler (2048
  * bits) e o diagnóstico de atraso a partir da fila verdadeira.
  *
  * Só roda com STALWART_INTEGRATION=1 E PAAS_TEST_REAL_DOCKER=1 (precisa de
- * Docker e da imagem stalwartlabs/mail-server:v0.11.8 e node:22-alpine já
+ * Docker e da imagem fixada do Stalwart e da node:22-alpine já
  * baixadas; docs/processo/testes-e-docker.md). Fora disso é pulado, e a suíte
  * comum continua sem Docker.
  *
@@ -24,15 +24,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { StalwartClient } from "../src/client.js";
 import { classifyDelay, evaluateHealth } from "../src/deliverability-health.js";
 import { queueItemFromMessage } from "../src/queue-view.js";
-import { renderConfigToml } from "../src/server.js";
+import { renderConfigToml, STALWART_BASE_DIR, STALWART_IMAGE } from "../src/server.js";
 import { sendSmtpMail } from "../src/smtp-send.js";
 import type { DnsResolverLike } from "../src/dns-checklist.js";
 
 const enabled = process.env.STALWART_INTEGRATION === "1" && process.env.PAAS_TEST_REAL_DOCKER === "1";
 const suite = enabled ? describe : describe.skip;
 
-// Pela tag (a imagem local já existe); o painel usa a referência com digest.
-const STALWART_IMAGE = "stalwartlabs/mail-server:v0.11.8";
 const ID = randomBytes(4).toString("hex");
 const INTERNAL = `tws-it-int-${ID}`;
 const EXTERNAL = `tws-it-ext-${ID}`;
@@ -131,7 +129,7 @@ async function imapHeaders(port: number, user: string, password: string): Promis
   }
 }
 
-suite("Stalwart v0.11.8 real (Docker, rede interna)", () => {
+suite("Stalwart real na versão fixada (Docker, rede interna)", () => {
   let work = "";
   let client: StalwartClient;
   let smtpPort = 0;
@@ -142,28 +140,29 @@ suite("Stalwart v0.11.8 real (Docker, rede interna)", () => {
     work = mkdtempSync(path.join(tmpdir(), "tws-it-"));
     mkdirSync(path.join(work, "etc"));
     // Tudo que não é do domínio local vai para um receptor falso (SINK): é o jeito de ver a mensagem
-    // como ela SAI do servidor, já assinada. TLS opcional só aqui, porque o receptor falso não tem TLS.
+    // como ela SAI do servidor, já assinada. Rotas `relay` da v0.15 (crates/common/src/config/smtp/queue.rs →
+    // parse_route) no lugar da rota MX do painel; STARTTLS opcional é o padrão (o receptor falso não tem TLS).
     const base = renderConfigToml(HOST, SECRET, [], { reportDomain: DOMAIN });
-    const [first, ...rest] = base.split("\n");
-    const config = [
-      first,
-      `queue.outbound.next-hop = [{if = "rcpt_domain == '${DOMAIN}'", then = "'local'"}, {if = "rcpt_domain == '${DOWN_DOMAIN}'", then = "'down'"}, {else = "'sink'"}]`,
-      'queue.outbound.tls.starttls = "optional"',
-      ...rest,
-      "",
-      "[remote.down]",
-      `address = "${DEFER_ALIAS}"`,
-      "port = 25",
-      'protocol = "smtp"',
-      "tls.implicit = false",
-      "",
-      "[remote.sink]",
-      `address = "${SINK_ALIAS}"`,
+    const route = /^queue\.strategy\.route = .*$/m;
+    expect(base).toMatch(route);
+    const relay = (id: string, address: string) => [
+      `[queue.route.${id}]`,
+      'type = "relay"',
+      `address = "${address}"`,
       "port = 25",
       'protocol = "smtp"',
       "tls.implicit = false",
       "tls.allow-invalid-certs = true",
       "",
+    ];
+    const config = [
+      base.replace(
+        route,
+        `queue.strategy.route = [{if = "rcpt_domain == '${DOMAIN}'", then = "'paas-local'"}, {if = "rcpt_domain == '${DOWN_DOMAIN}'", then = "'down'"}, {else = "'sink'"}]`,
+      ),
+      "",
+      ...relay("down", DEFER_ALIAS),
+      ...relay("sink", SINK_ALIAS),
     ].join("\n");
     writeFileSync(path.join(work, "etc", "config.toml"), config, { mode: 0o600 });
 
@@ -191,7 +190,7 @@ suite("Stalwart v0.11.8 real (Docker, rede interna)", () => {
     ].join("");
     docker("run", "-d", "--name", DEFER, "--network", INTERNAL, "--network-alias", DEFER_ALIAS, "node:22-alpine", "node", "-e", deferScript);
     docker("create", "--name", STALWART, "--network", INTERNAL, "--network-alias", ALIAS, STALWART_IMAGE);
-    docker("cp", path.join(work, "etc"), `${STALWART}:/opt/stalwart-mail/`);
+    docker("cp", path.join(work, "etc"), `${STALWART}:${STALWART_BASE_DIR}/`);
     docker("start", STALWART);
 
     const proxyScript = [
@@ -220,7 +219,7 @@ suite("Stalwart v0.11.8 real (Docker, rede interna)", () => {
     await client.createDomain(DOMAIN);
     const signatureId = await client.createDkimSignature(DOMAIN);
     dkimPublicKey = await client.getDkimPublicKey(signatureId);
-    // Como o painel faz ao cadastrar o domínio: sem reiniciar, o Stalwart v0.11.8 não assina com a chave
+    // Como o painel faz ao cadastrar o domínio: sem reiniciar, o Stalwart (v0.11.8 e v0.15.5, conferido) não assina com a chave
     // nova (nem com /api/reload) e a mensagem sai sem DKIM-Signature.
     docker("restart", STALWART);
     await until("API depois do reinício", async () => client.listQueue().then(() => true).catch(() => false));

@@ -17,6 +17,13 @@ const managers: Array<Record<string, unknown>> = [];
 vi.mock("@paas/mailer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@paas/mailer")>();
   class FakeStalwartManager {
+    // já na versão fixada (a troca da v0.11 tem testes próprios: mail-upgrade.test.ts)
+    async upgradeNeeded() {
+      return null;
+    }
+    async configUsesCurrentLayout() {
+      return true;
+    }
     constructor(opts: Record<string, unknown>) {
       managers.push(opts);
     }

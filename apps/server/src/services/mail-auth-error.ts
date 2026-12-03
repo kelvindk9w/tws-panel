@@ -6,7 +6,7 @@
  * divergir e toda chamada dá "You have to authenticate first". A mensagem é
  * única para todas as telas (E-mail, Envios, Webmail).
  */
-import { StalwartApiError } from "@paas/mailer";
+import { StalwartApiError, StalwartUpgradePendingError } from "@paas/mailer";
 import { httpError, type HttpError } from "./http-error.js";
 
 export const MAIL_AUTH_FAILED_MESSAGE =
@@ -35,11 +35,19 @@ export function mailAuthRepairFailedError(result: "ok" | "failed" | "unreachable
   );
 }
 
-/** 409 `mail_auth_failed` se o erro é um 401/403 do Stalwart; senão null (o erro segue como estava). */
+export const MAIL_UPGRADE_PENDING_MESSAGE =
+  "O servidor de e-mail ainda está na versão anterior: a atualização para a versão nova (correções de segurança da Stalwart) está pendente, e o painel não regrava a configuração nem reinicia o servidor antigo. Ele continua funcionando como estava. O motivo da pendência aparece na página E-mail; quando a atualização terminar (sozinha, na sincronização, ou com Iniciar servidor depois de resolver o motivo), tente de novo.";
+
+/**
+ * 409 `mail_auth_failed` se o erro é um 401/403 do Stalwart; 409 `mail_upgrade_pending` se a ação precisava regravar
+ * a configuração ou reiniciar um servidor que ainda roda a v0.11 (StalwartUpgradePendingError: chave DKIM nova, reparo
+ * da senha, certificado de um nome novo); senão null (o erro segue como estava).
+ */
 export function mailAuthError(err: unknown): HttpError | null {
   if (err instanceof StalwartApiError && (err.status === 401 || err.status === 403)) {
     return httpError(409, "mail_auth_failed", MAIL_AUTH_FAILED_MESSAGE);
   }
+  if (err instanceof StalwartUpgradePendingError) return httpError(409, "mail_upgrade_pending", MAIL_UPGRADE_PENDING_MESSAGE);
   return null;
 }
 
@@ -69,6 +77,8 @@ const NEXT_STEP_MESSAGE =
  * continua recusando". O motivo vai curto e sem a senha de administração.
  */
 export function mailAuthRepairIncompleteError(cause: unknown, secret: string | null): HttpError {
+  // servidor ainda na v0.11: "pare e inicie" não é o próximo passo certo; a mensagem diz o que está pendente
+  if (cause instanceof StalwartUpgradePendingError) return httpError(409, "mail_upgrade_pending", MAIL_UPGRADE_PENDING_MESSAGE);
   let reason = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
   if (secret) reason = reason.split(secret).join("***");
   reason = reason.replace(/\s+/g, " ").trim().slice(0, 160);

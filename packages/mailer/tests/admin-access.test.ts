@@ -3,7 +3,7 @@
  *
  * Defeito: o ouvinte HTTP (porta 8080: API de gerenciamento e console) escutava em todas as interfaces do container,
  * e o Stalwart está nas redes de e-mail de cada projeto e na do webmail — qualquer container de projeto chegava à
- * administração. Agora `server.http.allowed-endpoint` devolve 403 a quem não vem da paas-mail-admin (nem do gateway,
+ * administração. Agora `http.allowed-endpoint` devolve 403 a quem não vem da paas-mail-admin (nem do gateway,
  * por onde chega a porta publicada em 127.0.0.1 do host). A linguagem do Stalwart não tem "IP em CIDR": a sub-rede
  * vira prefixos de texto que a cobrem exatamente.
  */
@@ -63,7 +63,9 @@ describe("condição e seção do config.toml", () => {
       "remote_ip == '10.99.0.1' || remote_ip == '172.18.0.1' || starts_with(remote_ip, '10.99.')",
     );
     const section = adminAccessSection(access);
-    expect(section).toContain("[server.http]");
+    // v0.12+: `http.*` (era `server.http.*` até a v0.11, UPGRADING/v0_12.md)
+    expect(section).toContain("[http]");
+    expect(section).not.toContain("[server.http]");
     expect(section.find((l) => l.startsWith("allowed-endpoint"))).toBe(
       `allowed-endpoint = [{if = "${adminAccessCondition(access)}", then = 200}, {else = ${ADMIN_DENIED_STATUS}}]`,
     );

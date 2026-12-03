@@ -120,6 +120,87 @@ docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.HostConfig.Memory}}
 `true` as the first value means the last stop was caused by running out of memory. If it happens under normal use,
 not during an attack, open an issue with the number of mailboxes and the message volume.
 
+## The mail server was updated (v0.11 to v0.15)
+
+Since panel version 0.2.0, the mail server runs Stalwart 0.15.5, which brings Stalwart's own security fixes. If you
+already had mail running, the panel switches on its own, on the first sync after the update (about 1 minute after the
+panel starts) or when you click **Start server**:
+
+1. it downloads the new version before stopping anything;
+2. it checks that there is disk space for a copy of the data;
+3. it stops the server, copies its whole folder (configuration and data) to the `paas_stalwart_data_copia_v0_11`
+   volume, checks the copy (files, bytes and the date of each file), flushes it to disk and only then marks the copy as
+   complete;
+4. it starts the new version, which converts the data on its first start, and then writes back the mailbox display
+   names, asks the server to rebuild the search index (without it, webmail search would not find older messages) and
+   recalculates the used quota of each mailbox.
+
+During the switch, mail is down: a few minutes, longer when a lot of mail is stored. Whoever sends a message in that
+time has it retried by their own server. The **Email** page says it is updating. If the panel or the VPS restarts in
+the middle, the panel resumes the switch on its own at the next sync, or starts the previous version again if it
+cannot go on.
+
+If the switch cannot be done, the page shows the reason and what to do. Without disk space, or when the new version
+cannot be downloaded, the server stays on the previous version, working, and the panel tries again later. If the copy
+fails, the partial copy is discarded and the old server runs again. If the copy finished and what failed was the
+container swap (before the old server was removed), the complete copy is kept and the old server runs again. With the
+server stopped, **Start server** always leaves it running: if the switch cannot be done, it starts on the previous
+version and the page says the update is still pending, with the reason. The mail backup keeps working while the
+server is on the previous version. The panel never deletes the copy;
+after a few days with mail working, you can remove it to free space:
+
+```bash
+sudo docker volume rm paas_stalwart_data_copia_v0_11
+```
+
+**Email backup made before version 0.2.0, restored after the update:** its data is in the previous version's format.
+The panel recognizes this during the restore and runs the same end of the update (waits for the conversion and redoes
+display names, spam rules, search index and quota). Without the mail server created, this happens on **Start
+server**. Details in [Restore on a new VPS](restore-new-server.md#if-something-fails).
+
+### Going back to the previous version
+
+Only if the new version does not start and there is no fix. You lose what the server received **after** the switch,
+because the copy is from before. The panel goes back too, because the new panel does not operate the old server. On
+the VPS:
+
+```bash
+# 1. the copy must have the complete marker (files, bytes and signature checked); without it, stop here
+sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/copia:ro --entrypoint sh \
+  stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f \
+  -c 'cat /copia/COPIA-COMPLETA && ls /copia/stalwart-mail/data | head'
+
+# 2. panel back on the version it had before the update (the previous commit shows in the reflog)
+cd /opt/tws-panel && sudo git reflog | head
+sudo git checkout -B main <previous-commit> && sudo docker compose up -d --build
+
+# 3. remove the new mail server (the data volume stays)
+sudo docker rm -f paas-stalwart
+
+# 4. keep the converted data in a separate volume and put the copy's data back
+sudo docker volume create paas_stalwart_data_v0_15
+sudo docker run --rm --network none -v paas_stalwart_data:/dados -v paas_stalwart_data_v0_15:/migrados \
+  -v paas_stalwart_data_copia_v0_11:/copia:ro --entrypoint sh \
+  stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f \
+  -c 'test -f /copia/COPIA-COMPLETA && cp -a /dados/. /migrados/ && find /dados -mindepth 1 -delete && cp -a /copia/stalwart-mail/data/. /dados/ && echo pronto'
+```
+
+Then, on the **Email** page, click **Start server** (the previous panel creates the server on version 0.11.8 with the
+data back) and **Sync with the mail server**. Check that the page shows version 0.11.8, that mailboxes log in to the
+webmail and that a test email goes out. The `paas_stalwart_data_copia_v0_11` and `paas_stalwart_data_v0_15` volumes
+stay until you decide to delete them.
+
+**What if the panel is updated again later?** The switch runs again on its own. Before converting, the panel compares
+the stored copy with the current data: since the server received mail after going back, they no longer match, and the
+panel **deletes the old copy and copies again** the current data. To keep the copy from before the first switch, copy
+it to another volume before updating the panel:
+
+```bash
+sudo docker volume create paas_stalwart_data_copia_v0_11_antiga
+sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/de:ro -v paas_stalwart_data_copia_v0_11_antiga:/para \
+  --entrypoint sh stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f -c 'cp -a /de/. /para/ && echo pronto'
+```
+
 ## Server logs
 
 If the problem looks like the mail server or the proxy, see [Server logs](server-logs.md).

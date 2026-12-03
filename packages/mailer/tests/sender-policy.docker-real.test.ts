@@ -1,5 +1,6 @@
 /**
- * O servidor de e-mail exige que o remetente da mensagem seja a própria caixa — conferido no Stalwart v0.11.8 REAL,
+ * O servidor de e-mail exige que o remetente da mensagem seja a própria caixa — conferido no Stalwart REAL da versão
+ * fixada (packages/core/src/images.ts),
  * com o config.toml que o painel gera (sender-policy.ts): respostas SMTP de verdade para cada forma de cabeçalho, o
  * e-mail de teste do painel e um aviso de entrega gerado pelo próprio servidor.
  *
@@ -22,7 +23,7 @@ import tls from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { StalwartClient } from "../src/client.js";
 import { SENDER_POLICY_REPLIES } from "../src/sender-policy.js";
-import { renderConfigToml, STALWART_IMAGE } from "../src/server.js";
+import { renderConfigToml, STALWART_BASE_DIR, STALWART_IMAGE } from "../src/server.js";
 import { formatFromHeader, sendSmtpMail } from "../src/smtp-send.js";
 
 const suite = describe.skipIf(process.env.PAAS_TEST_REAL_DOCKER !== "1");
@@ -185,7 +186,7 @@ interface Outcome {
   data: string | null;
 }
 
-suite("remetente da mensagem — Stalwart v0.11.8 real (Docker, rede interna)", () => {
+suite("remetente da mensagem — Stalwart real na versão fixada (Docker, rede interna)", () => {
   let work = "";
   let client: StalwartClient;
   let submissionsPort = 0;
@@ -268,16 +269,16 @@ suite("remetente da mensagem — Stalwart v0.11.8 real (Docker, rede interna)", 
   beforeAll(async () => {
     work = mkdtempSync(path.join(tmpdir(), "tws-sp-"));
     mkdirSync(path.join(work, "etc"));
-    // O config.toml do painel; só a rota de saída muda: o que não é local vai para um servidor que recusa.
+    // O config.toml do painel; só a rota de saída muda: o que não é local vai para um servidor que recusa (rota
+    // `relay` da v0.15, crates/common/src/config/smtp/queue.rs → parse_route; STARTTLS opcional é o padrão).
     const base = renderConfigToml(HOST, SECRET, [], { reportDomain: DOMAIN });
-    const [first, ...rest] = base.split("\n");
+    const route = /^queue\.strategy\.route = .*$/m;
+    expect(base).toMatch(route);
     const config = [
-      first,
-      `queue.outbound.next-hop = [{if = "rcpt_domain == '${DOMAIN}' || rcpt_domain == '${OTHER}'", then = "'local'"}, {else = "'refuser'"}]`,
-      'queue.outbound.tls.starttls = "optional"',
-      ...rest,
+      base.replace(route, `queue.strategy.route = [{if = "rcpt_domain == '${DOMAIN}' || rcpt_domain == '${OTHER}'", then = "'paas-local'"}, {else = "'refuser'"}]`),
       "",
-      "[remote.refuser]",
+      "[queue.route.refuser]",
+      'type = "relay"',
       `address = "${REFUSER_ALIAS}"`,
       "port = 25",
       'protocol = "smtp"',
@@ -299,7 +300,7 @@ suite("remetente da mensagem — Stalwart v0.11.8 real (Docker, rede interna)", 
     ].join("");
     docker("run", "-d", "--name", REFUSER, "--network", INTERNAL, "--network-alias", REFUSER_ALIAS, "node:22-alpine", "node", "-e", refuserScript);
     docker("create", "--name", STALWART, "--network", INTERNAL, "--network-alias", ALIAS, STALWART_IMAGE);
-    docker("cp", path.join(work, "etc"), `${STALWART}:/opt/stalwart-mail/`);
+    docker("cp", path.join(work, "etc"), `${STALWART}:${STALWART_BASE_DIR}/`);
     docker("start", STALWART);
 
     const proxyScript = [

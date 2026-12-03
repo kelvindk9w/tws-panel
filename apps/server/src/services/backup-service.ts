@@ -153,6 +153,8 @@ import { CADDY_RELOAD_MARKER_FILE } from "./caddy-restore-reload.js";
 import { CADDY_ARCHIVE_DIR, PANEL_PRESERVED, PANEL_RESTORE_DIR, PANEL_RESTORE_MARKER, PANEL_RESTORE_PROGRESS, type PanelRestoreMarker } from "./panel-restore.js";
 import type { NotificationEvent } from "./notification-service.js";
 import { mailAuthError } from "./mail-auth-error.js";
+import { readTarEntry } from "./tar-entry.js";
+import { isLegacyStalwartConfig } from "@paas/mailer";
 
 // ---------------------------------------------------------------------------
 // Dependências
@@ -209,6 +211,11 @@ export interface MailBackupTargets {
   dataPath: string;
   /** Pasta da configuração dentro do container. */
   etcPath: string;
+  /**
+   * Pastas do container que existe agora, quando dependem da imagem dele (troca de versão do Stalwart pendente: o
+   * container ainda é o da v0.11, com tudo em /opt/stalwart-mail). Sem esta opção, valem `dataPath` e `etcPath`.
+   */
+  pathsFor?(container: string): Promise<{ dataPath: string; etcPath: string }>;
   webmailContainer: string;
   webmailVolume: string;
   webmailPath: string;
@@ -302,6 +309,17 @@ export interface BackupServiceOptions {
    */
   mailAdopt?: {
     adopt(): Promise<{ domains: string[]; mailboxes: string[]; skipped: string[]; skippedTotal?: number; truncated?: boolean; passwordsRealigned?: number; passwordsReapplied?: number; passwordsFailed?: string[] }>;
+  };
+  /**
+   * Backup do e-mail feito com o servidor ainda na v0.11 (o config.toml dele aponta para /opt/stalwart-mail/data):
+   * os dados que voltam são da v0.11 e a versão nova os migra na primeira partida. `mark` registra a conversão pendente
+   * (com o servidor parado, antes de pôr os dados de volta; "legacy_container" = o container ainda é o da v0.11 e a troca
+   * normal cuida dele); `finish` espera a migração e roda o fim da troca, com o servidor já religado. Ver
+   * MailService.markRestoredLegacyData. O plugin do e-mail entrega o serviço da tela (setMailLegacyRestore).
+   */
+  mailLegacyRestore?: {
+    mark(): Promise<"marked" | "legacy_container">;
+    finish(): Promise<"none" | "upgraded" | "pending">;
   };
   reconciliation?: {
     planStaged(staged: string): Promise<string[]>;
@@ -812,9 +830,11 @@ export class BackupService {
   private archiverOk: boolean | null = null;
   private emailAvailable: boolean | null = null;
   private mailAdopt: BackupServiceOptions["mailAdopt"];
+  private mailLegacyRestore: BackupServiceOptions["mailLegacyRestore"];
 
   constructor(private readonly opts: BackupServiceOptions) {
     this.mailAdopt = opts.mailAdopt;
+    this.mailLegacyRestore = opts.mailLegacyRestore;
     this.file = path.join(opts.dataDir, "backups.json");
     this.historyFile = path.join(opts.dataDir, "backups-history.json");
     this.keyFile = path.join(opts.dataDir, "backups-key");
@@ -2368,11 +2388,12 @@ export class BackupService {
     // Cópia consistente: o Stalwart fica parado só durante a cópia (quem
     // manda e-mail tenta de novo sozinho; ninguém perde mensagem).
     this.step(r, "Parar o e-mail por alguns segundos e copiar");
+    const paths = (await mail.pathsFor?.(mail.container)) ?? mail;
     if (state.running) await docker.stop(mail.container);
     try {
-      await docker.copyOut(mail.container, mail.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
+      await docker.copyOut(mail.container, paths.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
       items.push({ type: "email", part: "stalwart-data", file: "email/stalwart-data.tar" });
-      await docker.copyOut(mail.container, mail.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
+      await docker.copyOut(mail.container, paths.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
       items.push({ type: "email", part: "stalwart-etc", file: "email/stalwart-etc.tar" });
     } finally {
       if (state.running) await docker.start(mail.container);
@@ -3645,20 +3666,57 @@ export class BackupService {
     const mail = this.opts.mail;
     const part = (p: ManifestItem["part"]) => manifest.items.find((i) => i.part === p);
     const stalwart = await docker.state(mail.container);
+    const data = part("stalwart-data");
+    const etc = part("stalwart-etc");
+    // backup feito com o servidor ainda na v0.11: os dados que voltam precisam da conversão da versão nova
+    const legacyData = data !== undefined && etc !== undefined && this.mailLegacyRestore !== undefined && (await this.legacyStalwartEtc(path.join(content, etc.file!)));
     this.step(r, "Parar o e-mail e pôr os dados de volta");
+    const paths = stalwart.exists ? ((await mail.pathsFor?.(mail.container)) ?? mail) : mail;
     if (stalwart.running) await docker.stop(mail.container);
+    let converting = false;
     try {
-      const data = part("stalwart-data");
+      // ANTES de pôr os dados de volta, com o servidor parado: se o painel cair daqui em diante, a conversão segue
+      // pendente (a página avisa e o Iniciar termina)
+      if (legacyData) {
+        try {
+          converting = (await this.mailLegacyRestore!.mark()) === "marked";
+        } catch (err) {
+          // sem o registro, o reparo da senha (abaixo) ainda reconhece a configuração da v0.11 e converte
+          this.opts.log?.(`E-mail: não deu para registrar a conversão dos dados restaurados (${reasonOf(err)}).`);
+        }
+      }
       if (data) await docker.restoreVolume(mail.volume, path.join(content, data.file!));
-      const etc = part("stalwart-etc");
-      if (etc && stalwart.exists) await docker.copyIn(mail.container, path.posix.dirname(mail.etcPath), path.join(content, etc.file!));
+      // a configuração da v0.11 não serve à versão nova (apontaria os dados para a pasta antiga): fica a de agora
+      if (etc && stalwart.exists && !converting) await docker.copyIn(mail.container, path.posix.dirname(paths.etcPath), path.join(content, etc.file!));
     } finally {
       if (stalwart.exists) await docker.start(mail.container);
     }
     if (!stalwart.exists) {
       r.warnings.push(
-        "O servidor de e-mail ainda não existe nesta VPS: abra a página E-mail e clique em Iniciar. Ele sobe com os dados restaurados. Depois de iniciar, use Sincronizar com o servidor de e-mail para o painel cadastrar os domínios e caixas que vieram no backup.",
+        "O servidor de e-mail ainda não existe nesta VPS: abra a página E-mail e clique em Iniciar. Ele sobe com os dados restaurados. Depois de iniciar, use Sincronizar com o servidor de e-mail para o painel cadastrar os domínios e caixas que vieram no backup." +
+          (converting
+            ? " O backup foi feito na versão anterior do servidor de e-mail: ao iniciar, a versão nova converte os dados (alguns minutos, mais quando há muito e-mail guardado) e o painel termina a atualização sozinho (nomes de exibição, regras de spam, índice de busca e cota)."
+            : ""),
       );
+    }
+    // conversão que não terminou: o servidor ainda não responde; conferir a senha e cadastrar ficam para depois
+    let conversionPending = false;
+    if (stalwart.exists && converting) {
+      this.step(r, "Converter os dados do e-mail para a versão nova do servidor (pode levar alguns minutos)");
+      let outcome: "none" | "upgraded" | "pending" | "erro" = "erro";
+      try {
+        outcome = await this.mailLegacyRestore!.finish();
+      } catch (err) {
+        this.opts.log?.(`E-mail: a conversão dos dados restaurados não terminou (${reasonOf(err)}).`);
+      }
+      // "none": a sincronização, que roda na mesma fila, terminou a conversão antes
+      const converted = outcome === "upgraded" || outcome === "none";
+      r.warnings.push(
+        converted
+          ? "O backup do e-mail foi feito na versão anterior do servidor de e-mail: o painel converteu os dados para a versão nova e terminou a atualização (nomes de exibição, regras de spam, índice de busca e cota). Nenhum dado foi apagado."
+          : "O backup do e-mail foi feito na versão anterior do servidor de e-mail e a conversão dos dados para a versão nova ainda não terminou. Nenhum dado foi apagado. A página E-mail mostra o andamento; se o servidor estiver parado, clique em Iniciar (a conversão continua de onde parou). Depois que ela terminar, use Sincronizar com o servidor de e-mail para o painel cadastrar os domínios e caixas do backup.",
+      );
+      conversionPending = !converted;
     }
     const pending: ReconciliationId[] = [];
     if (!stalwart.exists) pending.push("mail-server");
@@ -3681,8 +3739,8 @@ export class BackupService {
       }
     }
     // O etc/ restaurado traz a senha de administração do servidor ANTIGO (config.toml); o painel usa a do mail.json desta VPS.
-    let canAdopt = stalwart.exists && this.mailAdopt !== undefined;
-    if (stalwart.exists && this.opts.mailAuth) {
+    let canAdopt = stalwart.exists && !conversionPending && this.mailAdopt !== undefined;
+    if (stalwart.exists && !conversionPending && this.opts.mailAuth) {
       let result: "ok" | "repaired" | "failed" | "unreachable" | "not_running" | "erro" = "erro";
       try {
         result = await this.opts.mailAuth.repair();
@@ -3779,6 +3837,22 @@ export class BackupService {
    */
   setMailAdopt(adopt: BackupServiceOptions["mailAdopt"]): void {
     this.mailAdopt = adopt;
+  }
+
+  /** Conversão de dados da v0.11 restaurados (ver BackupServiceOptions.mailLegacyRestore); entregue pelo plugin do e-mail. */
+  setMailLegacyRestore(hooks: BackupServiceOptions["mailLegacyRestore"]): void {
+    this.mailLegacyRestore = hooks;
+  }
+
+  /** O etc/ do backup é o de um servidor na v0.11 (config.toml com os dados em /opt/stalwart-mail/data)? */
+  private async legacyStalwartEtc(tarFile: string): Promise<boolean> {
+    try {
+      const config = await readTarEntry(tarFile, (name) => name === "etc/config.toml");
+      return config !== null && isLegacyStalwartConfig(config.toString("utf8"));
+    } catch (err) {
+      this.opts.log?.(`E-mail: não deu para ler a configuração do servidor de e-mail no backup (${reasonOf(err)}).`);
+      return false;
+    }
   }
 
   /** Painel: deixa pronto para a troca na próxima subida e pede o reinício. */

@@ -8,12 +8,29 @@ export {
   renderConfigToml,
   stalwartConfigFingerprint,
   STALWART_IMAGE,
+  STALWART_BASE_DIR,
+  STALWART_DATA_DIR,
+  STALWART_ETC_DIR,
+  StalwartUpgradePendingError,
+  stalwartBackupPaths,
   type StalwartCertificate,
   type StalwartManagerOptions,
   type RenderConfigOptions,
   type SendHookConfig,
   SEND_HOOK_TIMEOUT,
 } from "./server.js";
+export {
+  backupVolumeName,
+  isLegacyStalwartConfig,
+  isLegacyStalwartImage,
+  shouldAttemptUpgrade,
+  upgradeStatusMessage,
+  STALWART_LEGACY_BASE_DIR,
+  type StalwartUpgradeOutcome,
+  type StalwartUpgradeRecord,
+  type UpgradeBlockReason,
+  type UpgradeMaintenanceTask,
+} from "./upgrade.js";
 export {
   parseMailMemoryLimit,
   memoryLimitArgs,
@@ -85,6 +102,8 @@ export {
 export {
   cleanSmtpResponse,
   deliveryFromQueue,
+  queueRecipients,
+  type QueueRecipientState,
   findDeliveryReport,
   interpretDeliveryReport,
   type DeliveryInfo,

@@ -17,7 +17,7 @@
       "status": 200,
       "quando": "'docker stop' concluído (ou o container já não existia).",
       "corpo": { "ok": true, "status": "MailServerStatus" },
-      "exemplo": { "ok": true, "status": { "installed": true, "running": false, "version": null, "image": "stalwartlabs/mail-server:v0.11.8", "containerName": "paas-stalwart", "hostname": "mail.localhost", "ports": { "smtp": 25, "submission": 587, "submissions": 465, "imap": 143, "imaps": 993, "http": 8080 }, "message": "Servidor de e-mail parado. Inicie para provisionar domínios e caixas." } }
+      "exemplo": { "ok": true, "status": { "installed": true, "running": false, "version": null, "image": "stalwartlabs/stalwart:v0.15.5@sha256:dcf575db2d53d9ef86d6ced8abe4ba491984659a0f8862cc6079ee7b41c3c568", "containerName": "paas-stalwart", "hostname": "mail.localhost", "ports": { "smtp": 25, "submission": 587, "submissions": 465, "imap": 143, "imaps": 993, "http": 8080 }, "message": "Servidor de e-mail parado. Inicie para provisionar domínios e caixas." } }
     }
   ],
   "erros": [

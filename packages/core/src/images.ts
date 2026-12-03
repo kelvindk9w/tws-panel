@@ -17,8 +17,20 @@ export const HOST_HELPER_IMAGE =
 /** Caddy central. */
 export const CADDY_IMAGE =
   "caddy:2-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f";
-/** Servidor de e-mail (Stalwart, linha v0.11.x). */
+/**
+ * Servidor de e-mail (Stalwart, linha v0.15.x: a última com a API REST de gerenciamento e o config.toml que o painel
+ * gera). A imagem mudou de nome na v0.12 (`stalwartlabs/mail-server` → `stalwartlabs/stalwart`) e a pasta base dentro
+ * dela também (`/opt/stalwart-mail` → `/opt/stalwart`). A troca nas instalações existentes está em
+ * packages/mailer/src/upgrade.ts.
+ */
 export const STALWART_IMAGE_REF =
+  "stalwartlabs/stalwart:v0.15.5@sha256:dcf575db2d53d9ef86d6ced8abe4ba491984659a0f8862cc6079ee7b41c3c568";
+/**
+ * Versão anterior do servidor de e-mail (linha v0.11.x). O painel não a cria mais: serve para reconhecer o container
+ * antigo na atualização e para o roteiro de volta (comoFuncionaSistema/email/atualizar-servidor.json). Continua
+ * protegida da limpeza do Docker (repositório em PANEL_IMAGE_REPOSITORIES), para a volta não depender de baixá-la.
+ */
+export const STALWART_LEGACY_IMAGE_REF =
   "stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f";
 /** Caixa de teste de e-mail (Mailpit, versão fixa): recebe o SMTP do projeto no lugar do servidor de e-mail real. */
 export const MAILPIT_IMAGE =
@@ -53,6 +65,7 @@ export const PANEL_IMAGE_REPOSITORIES: readonly string[] = [
   "caddy",
   "nginx",
   "node",
+  "stalwartlabs/stalwart",
   "stalwartlabs/mail-server",
   "roundcube/roundcubemail",
   "axllent/mailpit",

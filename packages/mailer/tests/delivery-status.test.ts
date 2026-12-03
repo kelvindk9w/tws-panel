@@ -10,6 +10,7 @@ import {
   findDeliveryReport,
   interpretDeliveryReport,
   type QueuedMessage,
+  type QueueStatus,
 } from "../src/delivery-status.js";
 import { StalwartClient } from "../src/client.js";
 
@@ -93,10 +94,44 @@ describe("deliveryFromQueue", () => {
 });
 
 describe("cleanSmtpResponse", () => {
+  it("v0.15: tira o contexto que vem antes do código", () => {
+    expect(cleanSmtpResponse("Error for mx.a.test: Unexpected response for RCPT TO: Code: 550, Enhanced code: 5.7.1, Message: Rejected\n")).toBe("550 5.7.1 Rejected");
+  });
+
   it("transforma o formato do Stalwart em código + texto; outros textos passam como estão", () => {
     expect(cleanSmtpResponse("Code: 550, Enhanced code: 5.1.1, Message: No such user")).toBe("550 5.1.1 No such user");
     expect(cleanSmtpResponse("Code: 550, Enhanced code: 0.0.0, Message: Rejected")).toBe("550 Rejected");
     expect(cleanSmtpResponse("TLS error from 'mx': handshake")).toBe("TLS error from 'mx': handshake");
+  });
+});
+
+describe("v0.15: destinatários com estado próprio (recipients[])", () => {
+  const msg = (status: QueueStatus, next_retry?: string) =>
+    ({
+      id: 1,
+      return_path: "app@exemplo.test",
+      created: "2026-12-04T02:00:00Z",
+      size: 10,
+      blob_hash: "",
+      recipients: [{ address: "Alguem@Fora.test", queue: "remote", status, retry_num: 2, ...(next_retry ? { next_retry } : {}) }],
+    }) as QueuedMessage;
+
+  it("adiado, com o motivo limpo e a próxima tentativa do destinatário", () => {
+    const info = deliveryFromQueue(
+      msg({ temp_fail: "Error for mx.fora.test: Unexpected response for RCPT TO: Code: 451, Enhanced code: 4.7.1, Message: Try later" }, "2026-12-04T03:00:00Z"),
+      "alguem@fora.test",
+    );
+    expect(info).toEqual({ state: "deferred", detail: "451 4.7.1 Try later", nextRetryAt: "2026-12-04T03:00:00Z" });
+  });
+
+  it("entregue, recusado e ainda esperando", () => {
+    expect(deliveryFromQueue(msg({ completed: "Code: 250, Enhanced code: 2.0.0, Message: OK" }), "alguem@fora.test").state).toBe("delivered");
+    expect(deliveryFromQueue(msg({ perm_fail: "Code: 550, Enhanced code: 5.1.1, Message: No such user" }), "alguem@fora.test")).toMatchObject({ state: "bounced", detail: "550 5.1.1 No such user" });
+    expect(deliveryFromQueue(msg("scheduled"), "alguem@fora.test")).toEqual({ state: "queued", detail: null, nextRetryAt: null });
+  });
+
+  it("adiado sem data de próxima tentativa: null", () => {
+    expect(deliveryFromQueue(msg({ temp_fail: "x" }), "alguem@fora.test").nextRetryAt).toBeNull();
   });
 });
 
