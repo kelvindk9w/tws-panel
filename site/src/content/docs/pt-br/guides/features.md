@@ -406,6 +406,10 @@ Em **Configurações → Backups** e na aba **Backups** de cada projeto.
 **Quando.** Uma vez por dia, a cada 12 ou a cada 6 horas, a partir das 03:00 no fuso da VPS, com
 o número de cópias que ficam na VPS e fora. **Fazer backup agora** a qualquer momento.
 
+**Andamento.** Enquanto um backup roda, a aba do projeto e **Configurações → Backups** mostram uma
+barra com a fase (copiando bancos e arquivos, compactando, enviando ou conferindo a cópia externa), os
+bytes feitos ("1,2 GB de cerca de 3,4 GB"), a velocidade e, quando dá para prever, quanto tempo falta.
+
 **Só o banco.** Na aba **Backups** do projeto, ao lado de **Fazer backup agora**, o botão **Só o
 banco** faz um backup rápido só dos bancos de dados marcados, sem volumes, arquivos e código. Serve
 para guardar o banco antes de mexer nele (uma migração, uma limpeza, uma importação) sem esperar a
