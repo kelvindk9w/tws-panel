@@ -43,6 +43,11 @@ export function errorText(err: unknown): string {
   return apiErrorText(err, "backups.error.generic");
 }
 
+/** "serviço/banco, …" para os textos de "fora deste backup, por escolha". */
+export function excludedNames(list: ReadonlyArray<{ service: string; names: string[] }> | undefined): string {
+  return (list ?? []).flatMap((x) => x.names.map((n) => `${x.service}/${n}`)).join(", ");
+}
+
 export function when(iso: string): string {
   return formatDateTime(iso, { dateStyle: "short", timeStyle: "short" });
 }
@@ -427,6 +432,11 @@ export function RecordLine({ record, showTarget = true, onVerify }: { record: Ba
         {record.operation === "verify" && <VerifyDetail record={record} />}
         {record.error && <span className="block text-xs text-red-400">{record.error}</span>}
         {record.remoteDetail && <span className="block text-xs text-amber-400">{record.remoteDetail}</span>}
+        {record.excludedDatabases && record.excludedDatabases.length > 0 && (
+          <span className="block text-xs text-muted-foreground" data-testid="record-excluded-databases">
+            {t("backups.record.excludedByChoice", { names: excludedNames(record.excludedDatabases) })}
+          </span>
+        )}
         {record.warnings.map((w, i) => (
           <span key={i} className="block text-xs text-amber-400">
             {w}
@@ -990,6 +1000,15 @@ export function RestoreDialog({
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden /> {t("backups.restore.onlyDatabasePoints")}
               </p>
             )}
+            {chosen?.excludedDatabases && chosen.excludedDatabases.length > 0 && (
+              <p
+                data-testid="restore-excluded-databases"
+                role="note"
+                className="flex items-start gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 p-3 text-sm text-sky-200"
+              >
+                <Database className="mt-0.5 h-4 w-4 shrink-0" aria-hidden /> {t("backups.restore.excludedByChoice", { names: excludedNames(chosen.excludedDatabases) })}
+              </p>
+            )}
             {chosenDatabaseOnly && (
               <p
                 data-testid="restore-database-only"
@@ -1085,6 +1104,11 @@ export function RestoreDialog({
             </div>
             <StepList record={record} />
             {record.error && <p className="text-sm text-destructive">{record.error}</p>}
+            {record.excludedDatabases && record.excludedDatabases.length > 0 && (
+              <p className="text-sm text-sky-300" data-testid="restore-record-excluded">
+                {t("backups.restore.excludedByChoice", { names: excludedNames(record.excludedDatabases) })}
+              </p>
+            )}
             {record.warnings.map((w, i) => (
               <p key={i} className="text-sm text-amber-400">
                 {w}
