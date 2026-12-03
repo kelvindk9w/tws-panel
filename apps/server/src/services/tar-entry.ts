@@ -2,7 +2,7 @@
  * Lê UM arquivo de dentro de um .tar sem extrair o resto (nem gravar nada no disco). Serve para olhar o config.toml do
  * Stalwart que veio num backup do e-mail (email/stalwart-etc.tar, gerado pelo `docker cp`) antes de restaurá-lo.
  *
- * Formatos: ustar (com o prefixo do nome), GNU (nome longo em entrada 'L', tamanho em base 256) e pax (nome em
+ * Formatos: ustar POSIX (com o prefixo do nome), GNU (nome longo em entrada 'L', tamanho em base 256) e pax (nome em
  * `path=` de uma entrada 'x'). Sem compressão. Só percorre os cabeçalhos e pula o conteúdo das outras entradas.
  */
 import { open } from "node:fs/promises";
@@ -36,6 +36,11 @@ function checksumOk(header: Buffer): boolean {
   let sum = 0;
   for (let i = 0; i < BLOCK; i++) sum += i >= 148 && i < 156 ? 0x20 : header[i]!;
   return sum === parseInt(stored, 8);
+}
+
+/** Cabeçalho ustar POSIX: marca "ustar\0" (257-262) e versão "00" (263-264). */
+function isPosixUstar(header: Buffer): boolean {
+  return header.subarray(257, 265).toString("latin1") === "ustar\0" + "00";
 }
 
 /** Valor de `path` nos registros pax ("<tamanho> chave=valor\n"). */
@@ -93,7 +98,9 @@ export async function readTarEntry(file: string, wanted: (name: string) => boole
         continue;
       }
       if (type === "g") continue;
-      const prefix = header.subarray(257, 262).toString("latin1") === "ustar" ? field(header, 345, 155) : "";
+      // prefixo do nome só no ustar POSIX (marca "ustar\0" e versão "00"): no GNU antigo (marca "ustar  \0") esses
+      // bytes guardam as datas de acesso e de mudança (tar GNU incremental), não parte do nome
+      const prefix = isPosixUstar(header) ? field(header, 345, 155) : "";
       const ownName = prefix ? `${prefix}/${field(header, 0, 100)}` : field(header, 0, 100);
       const name = normalize(longName ?? ownName);
       longName = null;

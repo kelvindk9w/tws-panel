@@ -328,6 +328,9 @@ const mailRoutes: FastifyPluginAsync = async (app) => {
   });
   app.decorate("mailService", service);
   if (app.hasDecorator("mailSecrets")) app.mailSecrets.read = () => service.secretValues();
+  // O reparo da senha do fim da restauração e da conferência do Dashboard usa ESTE serviço: ele pode gravar o registro
+  // da troca de versão, e a tela precisa vê-lo (uma segunda instância o perderia na próxima gravação da tela).
+  if (app.hasDecorator("mailAuthRepair")) app.mailAuthRepair.run = () => service.repairAdminAuth();
   // Cloudflare (Configurações → Integrações): os registros de e-mail saem do cadastro do domínio, que só este plugin enxerga.
   if (app.hasDecorator("cloudflareDns")) app.cloudflareDns.setMailPlanInput((domain) => service.healthPlanInput(domain));
   // Avisos do painel por e-mail (Configurações → Notificações): o serviço de

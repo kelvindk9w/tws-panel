@@ -51,6 +51,8 @@ let spamError: Error | null = null;
 let spamCalls = 0;
 let reindexCalls = 0;
 let reindexError: Error | null = null;
+/** Segura o pedido de reconstrução do índice até ser solto (corrida com outra gravação do registro da troca). */
+let reindexGate: { reached: () => void; release: Promise<void> } | null = null;
 const quotaCalls: string[] = [];
 let failQuotaFor: string | null = null;
 
@@ -147,6 +149,10 @@ vi.mock("@paas/mailer", async (importOriginal) => {
     }
     async reindexEmailSearch() {
       reindexCalls += 1;
+      if (reindexGate) {
+        reindexGate.reached();
+        await reindexGate.release;
+      }
       if (reindexError) throw reindexError;
     }
     async recalculateQuota(account: string) {
@@ -235,6 +241,7 @@ beforeEach(async () => {
   spamCalls = 0;
   reindexCalls = 0;
   reindexError = null;
+  reindexGate = null;
   quotaCalls.length = 0;
   failQuotaFor = null;
   clock = NOW;
@@ -992,6 +999,53 @@ describe("dados da v0.11 restaurados de um backup (servidor já na versão nova 
     await make().startServer();
     expect(waits).toContain(15 * 60_000);
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+  });
+
+  /** Segura o índice de busca: devolve quando a sincronização chegou nele e a função que o solta. */
+  const holdReindex = () => {
+    let reached!: () => void;
+    let release!: () => void;
+    const arrived = new Promise<void>((r) => (reached = r));
+    reindexGate = { reached, release: new Promise<void>((r) => (release = r)) };
+    return { arrived, release: () => release() };
+  };
+
+  describe("registro gravado na mesma fila da sincronização: nada grava por cima da conversão pendente", () => {
+    const cases = [
+      ["repetindo o índice e a cota pendentes", { state: "done", at: "2026-12-01T00:00:00.000Z", detail: null, backupVolume: "v", maintenancePending: ["reindex", "quota"] }],
+      ["terminando uma partida que falhou", { state: "start_failed", at: "2026-12-01T00:00:00.000Z", detail: "não respondeu", backupVolume: "v" }],
+    ] as const;
+    for (const [label, record] of cases) {
+      it(`restauração no meio da sincronização ${label}: a conversão fica registrada e roda depois`, async () => {
+        await seed({ stalwartUpgrade: record });
+        needed = null;
+        running = true;
+        const svc = make();
+        const hold = holdReindex();
+        const sync = svc.syncTls();
+        await hold.arrived;
+        // a restauração registra a conversão enquanto a sincronização ainda grava o registro dela
+        const marking = svc.markRestoredLegacyData();
+        hold.release();
+        await sync;
+        await expect(marking).resolves.toBe("marked");
+        expect((await stored()).stalwartUpgrade).toEqual(restoredRecord);
+        // a restauração religa o servidor e roda o fim da troca (antes, achava que não havia nada a converter)
+        reindexGate = null;
+        reindexCalls = 0;
+        await expect(svc.finishRestoredLegacyData()).resolves.toBe("upgraded");
+        expect(reindexCalls).toBe(1);
+        expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+      });
+    }
+
+    it("conversão já registrada: registrar de novo não mexe no registro", async () => {
+      const earlier = { ...restoredRecord, at: "2026-12-01T00:00:00.000Z" };
+      await seed({ stalwartUpgrade: earlier });
+      needed = null;
+      await expect(make().markRestoredLegacyData()).resolves.toBe("marked");
+      expect((await stored()).stalwartUpgrade).toEqual(earlier);
+    });
   });
 
   it("não deu para conferir o container: confere de novo depois, sem ligar nada", async () => {
