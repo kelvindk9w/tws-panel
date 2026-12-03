@@ -2042,8 +2042,12 @@ export class MailService {
     try {
       repair = await this.repairAdminAuth();
     } catch (err) {
-      // O reparo parou no meio (o erro já vem mascarado de doRepairAdminAuth; outro erro é mascarado aqui).
-      const incomplete = (err as { code?: string }).code === "mail_auth_repair_incomplete" ? (err as Error) : mailAuthRepairIncompleteError(err, this.data.adminSecret ?? null);
+      // O reparo parou no meio (o erro já vem limpo e mascarado de doRepairAdminAuth; outro erro é mascarado aqui).
+      // Servidor ainda na v0.11 (mail_upgrade_pending): vai como está, com o código e o aviso inteiro da atualização
+      // pendente, sem o "pare e inicie" do reparo incompleto.
+      const code = (err as { code?: string }).code;
+      const incomplete =
+        code === "mail_auth_repair_incomplete" || code === "mail_upgrade_pending" ? (err as Error) : mailAuthRepairIncompleteError(err, this.data.adminSecret ?? null);
       this.log(`Sincronizar: ${incomplete.message}`);
       throw incomplete;
     }

@@ -15,6 +15,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAIL_DEFAULT_PORTS, type Project } from "@paas/core";
 import type { ServerConfig } from "../src/config.js";
+import { MAIL_UPGRADE_PENDING_MESSAGE } from "../src/services/mail-auth-error.js";
 import { removeDir } from "./helpers/tmp.js";
 
 let running = true;
@@ -25,6 +26,8 @@ let applyTlsCalls = 0;
 let repairWorks = true;
 /** Docker falso que ecoa a senha de administração no stderr ao reiniciar. */
 let dockerEchoesSecret = false;
+/** Container ainda na v0.11 (troca pendente): o gerenciador recusa regravar a configuração e reiniciar. */
+let upgradePending = false;
 
 vi.mock("@paas/mailer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@paas/mailer")>();
@@ -39,6 +42,7 @@ vi.mock("@paas/mailer", async (importOriginal) => {
     constructor(private readonly opts: Record<string, unknown> = {}) {}
     async applyTls() {
       applyTlsCalls += 1;
+      if (upgradePending) throw new actual.StalwartUpgradePendingError("stalwartlabs/mail-server:v0.11.8");
       if (dockerEchoesSecret) throw new Error(`falha ao reiniciar paas-stalwart: secret = "${this.opts.adminSecret as string}" ${"x".repeat(300)}`);
       await new Promise((r) => setTimeout(r, 20));
       if (repairWorks) liveSecret = this.opts.adminSecret as string;
@@ -146,6 +150,7 @@ beforeEach(async () => {
   applyTlsCalls = 0;
   repairWorks = true;
   dockerEchoesSecret = false;
+  upgradePending = false;
   fetchCalls = [];
   fetchBodies = [];
   config = { dataDir: dir, mailPorts: MAIL_DEFAULT_PORTS, mailHostname: null, publicIp: "203.0.113.10", publicIpv6: null } as unknown as ServerConfig;
@@ -426,6 +431,15 @@ describe("MailService.adoptFromStalwart", () => {
     expect(err.message).toMatch(/Próximo passo/);
     expect(err.message).not.toContain(ADMIN);
     expect(err.message).not.toMatch(/continua recusando/);
+  });
+
+  it("servidor ainda na v0.11 com a senha que não confere: 409 mail_upgrade_pending com o aviso inteiro, sem 'pare e inicie'", async () => {
+    liveSecret = "senha-antiga-do-servidor";
+    upgradePending = true;
+    const err = (await service().adoptFromStalwart().catch((e: unknown) => e)) as Error & { code: string; statusCode: number };
+    expect(err).toMatchObject({ statusCode: 409, code: "mail_upgrade_pending", message: MAIL_UPGRADE_PENDING_MESSAGE });
+    expect(err.message).not.toMatch(/não terminou|Próximo passo/);
+    expect(applyTlsCalls).toBe(1);
   });
 
   describe("docker que ecoa a senha no stderr: erro limpo, sem segredo na resposta nem no log (os três caminhos)", () => {
