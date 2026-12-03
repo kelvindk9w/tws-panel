@@ -1,0 +1,470 @@
+/**
+ * Troca do servidor de e-mail da v0.11 para a versão fixada — lado do MailService: quando a troca roda (sincronização
+ * depois da atualização do painel, ou ao clicar em Iniciar), o que fica guardado em mail.json (stalwartUpgrade), o aviso
+ * da página, a reescrita dos nomes de exibição que a migração da v0.15 perde, as regras do filtro de spam e o reparo
+ * de uma configuração restaurada de um backup da versão anterior.
+ *
+ * StalwartManager/StalwartClient FALSOS (sem Docker nem rede). A troca em si (cópia, bloqueios, recriação) tem testes
+ * no @paas/mailer (server-upgrade.test.ts, upgrade.test.ts e o stalwart-upgrade.docker-real.test.ts).
+ */
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAIL_DEFAULT_PORTS } from "@paas/core";
+import type { ServerConfig } from "../src/config.js";
+import { removeDir } from "./helpers/tmp.js";
+
+const LEGACY = "stalwartlabs/mail-server:v0.11.8";
+
+type Outcome =
+  | { kind: "current" }
+  | { kind: "missing" }
+  | { kind: "upgraded"; from: string; backupVolume: string | null; copied: { files: number; bytes: number } | null }
+  | { kind: "blocked"; reason: string; detail: string; backupVolume: string };
+
+let needed: { image: string; legacy: boolean } | null | Error = null;
+let outcome: Outcome | Error = { kind: "current" };
+let running = true;
+let readyError: Error | null = null;
+let layout: boolean | null = true;
+let applyError: Error | null = null;
+const order: string[] = [];
+const waits: Array<number | undefined> = [];
+const managerCerts: unknown[] = [];
+
+let principals: Array<{ name: string; description?: string }> | Error = [];
+const nameCalls: Array<{ email: string; name: string }> = [];
+let failNameFor: string | null = null;
+let spamError: Error | null = null;
+let spamCalls = 0;
+
+vi.mock("@paas/mailer", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paas/mailer")>();
+  class FakeStalwartManager {
+    readonly image = "stalwartlabs/stalwart:v0.15.5";
+    constructor(opts: { certificates?: unknown[] }) {
+      managerCerts.push(opts.certificates ?? []);
+    }
+    async upgradeNeeded() {
+      order.push("upgradeNeeded");
+      if (needed instanceof Error) throw needed;
+      return needed;
+    }
+    async upgradeIfNeeded() {
+      order.push("upgradeIfNeeded");
+      if (outcome instanceof Error) throw outcome;
+      if (outcome.kind === "upgraded") needed = null;
+      return outcome;
+    }
+    async configUsesCurrentLayout() {
+      return layout;
+    }
+    async status() {
+      return { installed: true, running, version: "0.15.5", image: this.image, containerName: "paas-stalwart", hostname: "h", ports: MAIL_DEFAULT_PORTS, message: null };
+    }
+    async connectContainer() {
+      order.push("connect");
+    }
+    async start() {
+      order.push("start");
+      running = true;
+    }
+    async waitReady(timeoutMs?: number) {
+      order.push("waitReady");
+      waits.push(timeoutMs);
+      if (readyError) throw readyError;
+    }
+    async resolveAdminAccess() {
+      return { transient: "x" };
+    }
+    async applyTls() {
+      order.push("applyTls");
+      if (applyError) throw applyError;
+      return "restarted";
+    }
+    async ensureMemoryLimit() {
+      order.push("memory");
+      return "unchanged";
+    }
+    async ensureAliases() {}
+  }
+  class FakeStalwartClient {
+    async listPrincipals() {
+      if (principals instanceof Error || typeof principals === "string") throw principals;
+      return principals;
+    }
+    async setMailboxDisplayName(email: string, name: string) {
+      if (email === failNameFor) throw new Error("caixa não encontrada");
+      nameCalls.push({ email, name });
+    }
+    async updateSpamRules() {
+      spamCalls += 1;
+      if (spamError) throw spamError;
+      return "2.0.5";
+    }
+    async listQueue() {
+      return { items: [], total: 0 };
+    }
+  }
+  return { ...actual, StalwartManager: FakeStalwartManager, StalwartClient: FakeStalwartClient };
+});
+
+const { MailService } = await import("../src/services/mail-service.js");
+
+const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+let clock = NOW;
+let dir = "";
+let logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+
+const config = () =>
+  ({ dataDir: dir, mailPorts: { ...MAIL_DEFAULT_PORTS }, mailHostname: null, publicIp: "203.0.113.10", publicIpv6: null, panelDomain: null }) as unknown as ServerConfig;
+const make = (inContainer = false) =>
+  new MailService(config(), {
+    inContainer,
+    log: (message, meta) => logs.push({ message, ...(meta ? { meta } : {}) }),
+    readCertificate: async () => null,
+    now: () => clock,
+  });
+
+const box = (email: string, extra: Record<string, unknown> = {}) => {
+  const [localPart, domain] = email.split("@");
+  return { id: email, localPart, domain, kind: "user", createdAt: "2026-10-01T00:00:00.000Z", password: "senha-guardada-1", ...extra };
+};
+
+async function seed(extra: Record<string, unknown> = {}) {
+  await mkdir(path.join(dir, "mail"), { recursive: true });
+  await writeFile(
+    path.join(dir, "mail", "mail.json"),
+    JSON.stringify({
+      adminSecret: "s",
+      hostname: null,
+      domains: { "exemplo.com": { name: "exemplo.com", dkimSelector: "paas", dkimPublicKey: "x".repeat(120), dkimKeyBits: 2048, dmarcStage: "none", createdAt: "2026-10-01T00:00:00.000Z", dkimRestartPending: true } },
+      mailboxes: {
+        "contato@exemplo.com": box("contato@exemplo.com", { displayName: "Contato da Loja" }),
+        "vendas@exemplo.com": box("vendas@exemplo.com"),
+      },
+      projects: {},
+      ...extra,
+    }),
+  );
+}
+
+async function stored() {
+  return JSON.parse(await readFile(path.join(dir, "mail", "mail.json"), "utf8")) as Record<string, unknown> & {
+    stalwartUpgrade?: { state: string; at: string; detail: string | null; backupVolume: string | null; displayNames?: Record<string, string> };
+    domains: Record<string, Record<string, unknown>>;
+    tls?: unknown;
+  };
+}
+
+const upgraded: Outcome = { kind: "upgraded", from: LEGACY, backupVolume: "paas_stalwart_data_copia_v0_11", copied: { files: 42, bytes: 1024 } };
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), "paas-mail-upgrade-"));
+  needed = { image: LEGACY, legacy: true };
+  outcome = upgraded;
+  running = true;
+  readyError = null;
+  layout = true;
+  applyError = null;
+  order.length = 0;
+  waits.length = 0;
+  managerCerts.length = 0;
+  principals = [
+    { name: "contato@exemplo.com", description: "Nome antigo no servidor" },
+    { name: "vendas@exemplo.com", description: "Vendas" },
+    { name: "semnome@exemplo.com" },
+  ];
+  nameCalls.length = 0;
+  failNameFor = null;
+  spamError = null;
+  spamCalls = 0;
+  clock = NOW;
+  logs = [];
+});
+afterEach(async () => {
+  await removeDir(dir);
+});
+
+const messages = () => logs.map((l) => l.message);
+
+describe("sincronização depois da atualização do painel", () => {
+  it("troca, espera a migração, reaplica os nomes (vale o do painel) e as regras de spam, e marca como feita", async () => {
+    await seed();
+    await expect(make().syncTls()).resolves.toBe("restarted");
+    expect(order).toEqual(["upgradeNeeded", "upgradeIfNeeded", "waitReady"]);
+    // migração da v0.15 roda antes de abrir as portas: espera longa
+    expect(waits).toEqual([15 * 60_000]);
+    expect(nameCalls).toEqual([
+      { email: "contato@exemplo.com", name: "Contato da Loja" },
+      { email: "vendas@exemplo.com", name: "Vendas" },
+    ]);
+    expect(spamCalls).toBe(1);
+    const disk = await stored();
+    expect(disk.stalwartUpgrade).toEqual({ state: "done", at: new Date(NOW).toISOString(), detail: null, backupVolume: "paas_stalwart_data_copia_v0_11" });
+    // o servidor novo já carregou todas as chaves DKIM e a configuração de agora
+    expect(disk.domains["exemplo.com"]).not.toHaveProperty("dkimRestartPending");
+    expect(disk.tls).toBeDefined();
+    expect(messages().some((m) => m.includes("atualizando o servidor de e-mail") && m.includes("correções de segurança"))).toBe(true);
+    expect(messages().some((m) => m.includes("cópia dos dados da versão anterior guardada no volume paas_stalwart_data_copia_v0_11 (42 arquivos)"))).toBe(true);
+    expect(messages()).toContain("E-mail: servidor de e-mail atualizado e respondendo; a cópia dos dados da versão anterior fica no volume paas_stalwart_data_copia_v0_11.");
+    // página sem aviso depois de terminar
+    expect((await make().status()).message).toBeNull();
+  });
+
+  it("já na versão fixada: não troca nem lê nomes; a sincronização segue como antes", async () => {
+    await seed();
+    needed = null;
+    await make().syncTls();
+    expect(order).not.toContain("upgradeIfNeeded");
+    expect(order).toContain("memory");
+    expect(nameCalls).toEqual([]);
+    expect((await stored()).stalwartUpgrade).toBeUndefined();
+  });
+
+  it("servidor nunca iniciado: nada", async () => {
+    await seed({ adminSecret: null });
+    await make().syncTls();
+    expect(order).toEqual([]);
+  });
+
+  it("servidor parado de propósito: a sincronização não o liga; a troca fica para o Iniciar", async () => {
+    await seed();
+    running = false;
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect(order).not.toContain("upgradeIfNeeded");
+    expect((await stored()).stalwartUpgrade).toBeUndefined();
+  });
+
+  it("não deu para ler a versão: registra no log e confere de novo depois, sem gravar estado", async () => {
+    await seed();
+    needed = new Error("daemon fora");
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui conferir a versão do servidor de e-mail; confiro de novo na próxima sincronização",
+      meta: { error: "daemon fora" },
+    });
+  });
+
+  it("troca de uma imagem que não é a antiga: sem leitura de nomes", async () => {
+    await seed();
+    needed = { image: "stalwartlabs/stalwart:v0.15.4", legacy: false };
+    outcome = { kind: "upgraded", from: "stalwartlabs/stalwart:v0.15.4", backupVolume: null, copied: null };
+    await make().syncTls();
+    expect(nameCalls).toEqual([{ email: "contato@exemplo.com", name: "Contato da Loja" }]);
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done", backupVolume: null });
+    expect(messages()).toContain("E-mail: servidor de e-mail atualizado e respondendo.");
+  });
+
+  it("container sumiu entre a conferência e a troca: nada a fazer", async () => {
+    await seed();
+    outcome = { kind: "missing" };
+    await make().syncTls();
+    expect((await stored()).stalwartUpgrade).toBeUndefined();
+  });
+});
+
+describe("bloqueios: a versão anterior segue no ar e a página diz o motivo", () => {
+  it("sem espaço: guarda o motivo, aplica só o teto de memória e mostra o aviso; tenta de novo na próxima", async () => {
+    await seed();
+    outcome = { kind: "blocked", reason: "no_space", detail: "a cópia precisa de 1.0 GiB livres", backupVolume: "v" };
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect(order).toEqual(["upgradeNeeded", "upgradeIfNeeded", "memory"]);
+    const disk = await stored();
+    expect(disk.stalwartUpgrade).toMatchObject({ state: "no_space", detail: "a cópia precisa de 1.0 GiB livres" });
+    // nomes lidos ficam guardados para depois
+    expect(disk.stalwartUpgrade!.displayNames).toEqual({ "contato@exemplo.com": "Nome antigo no servidor", "vendas@exemplo.com": "Vendas" });
+    expect((await make().status()).message).toMatch(/falta espaço em disco.*Libere espaço/);
+    expect(messages().some((m) => m.includes("não foi feita agora (no_space)"))).toBe(true);
+
+    order.length = 0;
+    await make().syncTls();
+    expect(order).toContain("upgradeIfNeeded");
+  });
+
+  it("cópia que falhou: a sincronização só tenta de novo depois de 6 horas", async () => {
+    await seed();
+    outcome = { kind: "blocked", reason: "copy_failed", detail: "a cópia falhou", backupVolume: "v" };
+    await make().syncTls();
+    order.length = 0;
+    clock = NOW + 60 * 60 * 1000;
+    await make().syncTls();
+    expect(order).toEqual(["upgradeNeeded", "memory"]);
+    clock = NOW + 6 * 60 * 60 * 1000;
+    order.length = 0;
+    await make().syncTls();
+    expect(order).toContain("upgradeIfNeeded");
+  });
+
+  it("erro que não é Error (texto solto) chega ao log como texto", async () => {
+    await seed();
+    principals = "recusado" as never;
+    await make().syncTls();
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui ler os nomes de exibição antes da atualização; uso os do cadastro do painel",
+      meta: { error: "recusado" },
+    });
+  });
+
+  it("não conseguiu ler os nomes antes: segue com os do painel", async () => {
+    await seed();
+    principals = new Error("401");
+    await make().syncTls();
+    expect(nameCalls).toEqual([{ email: "contato@exemplo.com", name: "Contato da Loja" }]);
+    expect(messages()).toContain("E-mail: não consegui ler os nomes de exibição antes da atualização; uso os do cadastro do painel");
+  });
+});
+
+describe("a versão nova não subiu", () => {
+  it("erro depois de remover o container antigo: estado start_failed, aviso com o roteiro de volta, sem tentar sozinho", async () => {
+    await seed();
+    outcome = new Error("falha ao remover o container antigo paas-stalwart: busy");
+    await expect(make().syncTls()).resolves.toBe("none");
+    const disk = await stored();
+    expect(disk.stalwartUpgrade).toMatchObject({ state: "start_failed", detail: "falha ao remover o container antigo paas-stalwart: busy" });
+    const msg = (await make().status()).message!;
+    expect(msg).toContain("não subiu");
+    expect(msg).toContain("atualizar-servidor.json");
+
+    order.length = 0;
+    await make().syncTls();
+    expect(order).not.toContain("upgradeIfNeeded");
+  });
+
+  it("API não respondeu no prazo: start_failed com o motivo e a cópia; depois, quando responde, termina", async () => {
+    await seed();
+    readyError = new Error("o Stalwart não respondeu em 900 s");
+    await make().syncTls();
+    let disk = await stored();
+    expect(disk.stalwartUpgrade).toMatchObject({ state: "start_failed", detail: "o Stalwart não respondeu em 900 s", backupVolume: "paas_stalwart_data_copia_v0_11" });
+    expect(nameCalls).toEqual([]);
+    expect(messages()).toContain("E-mail: o servidor de e-mail na versão nova não respondeu");
+
+    // a migração terminou sozinha: a sincronização seguinte vê a API e reaplica o que faltava
+    readyError = null;
+    await make().syncTls();
+    disk = await stored();
+    expect(disk.stalwartUpgrade).toMatchObject({ state: "done", backupVolume: "paas_stalwart_data_copia_v0_11" });
+    expect(nameCalls.map((c) => c.email)).toEqual(["contato@exemplo.com", "vendas@exemplo.com"]);
+  });
+
+  it("ainda sem resposta na sincronização seguinte: continua pendente", async () => {
+    await seed({ stalwartUpgrade: { state: "start_failed", at: new Date(NOW).toISOString(), detail: "x", backupVolume: "v" } });
+    needed = null;
+    readyError = new Error("ainda migrando");
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "start_failed" });
+    // não reinicia o servidor no meio da migração nem mexe no teto de memória
+    expect(order).not.toContain("applyTls");
+    expect(order).not.toContain("memory");
+  });
+
+  it("Iniciar depois de uma partida que falhou: espera a migração e termina a troca", async () => {
+    await seed({ stalwartUpgrade: { state: "start_failed", at: new Date(NOW).toISOString(), detail: "x", backupVolume: "v", displayNames: { "outra@exemplo.com": "Outra" } } });
+    needed = null;
+    running = false;
+    const status = await make().startServer();
+    expect(order).toContain("start");
+    expect(waits.at(-1)).toBe(15 * 60_000);
+    expect(nameCalls).toContainEqual({ email: "outra@exemplo.com", name: "Outra" });
+    expect(nameCalls).toContainEqual({ email: "contato@exemplo.com", name: "Contato da Loja" });
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done", backupVolume: "v" });
+    expect((await stored()).stalwartUpgrade).not.toHaveProperty("displayNames");
+    expect(status.message).toBeNull();
+  });
+});
+
+describe("Iniciar o servidor", () => {
+  it("container antigo: troca antes de subir (mesmo depois de uma falha) e segue normalmente", async () => {
+    await seed({ stalwartUpgrade: { state: "copy_failed", at: new Date(NOW).toISOString(), detail: "x", backupVolume: "v" } });
+    await make().startServer();
+    expect(order.indexOf("upgradeIfNeeded")).toBeGreaterThan(-1);
+    expect(order.indexOf("upgradeIfNeeded")).toBeLessThan(order.indexOf("start"));
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+  });
+
+  it("troca bloqueada: 409 com o motivo, e o start não roda (nada de configuração nova no container antigo)", async () => {
+    await seed();
+    outcome = { kind: "blocked", reason: "pull_failed", detail: "sem internet", backupVolume: "v" };
+    await expect(make().startServer()).rejects.toMatchObject({ statusCode: 409, code: "mail_upgrade_pending" });
+    expect(order).not.toContain("start");
+  });
+
+  it("não deu para ler a versão: 409 com aviso genérico, sem subir nada", async () => {
+    await seed();
+    needed = new Error("daemon fora");
+    await expect(make().startServer()).rejects.toMatchObject({
+      statusCode: 409,
+      code: "mail_upgrade_pending",
+      message: "A atualização do servidor de e-mail ainda não terminou; tente de novo em instantes.",
+    });
+    expect(order).not.toContain("start");
+  });
+
+  it("painel em container: liga o painel à rede da administração do servidor novo antes de esperar a API", async () => {
+    await seed();
+    await make(true).startServer();
+    const upgrade = order.indexOf("upgradeIfNeeded");
+    expect(order.slice(upgrade, upgrade + 3)).toEqual(["upgradeIfNeeded", "connect", "waitReady"]);
+  });
+
+  it("instalação nova (sem container): nada a trocar", async () => {
+    await seed();
+    needed = null;
+    running = false;
+    await make().startServer();
+    expect(order).not.toContain("upgradeIfNeeded");
+    expect(order).toContain("start");
+    expect(waits.at(-1)).toBeUndefined();
+  });
+});
+
+describe("falhas depois da troca não desfazem nada", () => {
+  it("nome que não deu para regravar e regras de spam que não baixaram: vão para o log, a troca fica feita", async () => {
+    await seed();
+    failNameFor = "vendas@exemplo.com";
+    spamError = new Error("Failed to update spam filter rules");
+    await make().syncTls();
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui regravar o nome de exibição de vendas@exemplo.com depois da atualização",
+      meta: { error: "caixa não encontrada" },
+    });
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui atualizar as regras do filtro de spam depois da atualização",
+      meta: { error: "Failed to update spam filter rules" },
+    });
+    expect(messages().some((m) => m.includes("(1 nome(s) de exibição para conferir)"))).toBe(true);
+  });
+});
+
+describe("reparo da senha: configuração restaurada de um backup da versão anterior", () => {
+  it("config.toml com a pasta antiga dentro do container: regrava e reinicia uma vez", async () => {
+    await seed();
+    needed = null;
+    layout = false;
+    await make().repairAdminAuth();
+    expect(order.filter((o) => o === "applyTls")).toHaveLength(1);
+    expect(messages().some((m) => m.includes("é de outra versão (backup antigo restaurado)"))).toBe(true);
+  });
+
+  it("o reinício pedido falhou: erro limpo de reparo incompleto (sem o stderr do Docker)", async () => {
+    await seed();
+    needed = null;
+    layout = false;
+    applyError = new Error("docker: secret = \"s\" ...");
+    await expect(make().repairAdminAuth()).rejects.toMatchObject({ code: "mail_auth_repair_incomplete" });
+  });
+
+  it("config da versão atual ou sem como saber: não reinicia por isso", async () => {
+    await seed();
+    needed = null;
+    for (const value of [true, null]) {
+      layout = value;
+      order.length = 0;
+      await make().repairAdminAuth();
+      expect(order).not.toContain("applyTls");
+    }
+  });
+});

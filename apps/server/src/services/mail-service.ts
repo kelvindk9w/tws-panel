@@ -293,6 +293,13 @@ export interface RemoveDomainResult {
 /** Reparos da senha de administração em andamento, por pasta de dados. */
 const REPAIRS_IN_FLIGHT = new Map<string, Promise<"ok" | "repaired" | "failed" | "unreachable" | "not_running">>();
 
+/** Texto de um erro qualquer, para o log. */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+const noop = (): void => undefined;
+
 /**
  * Reinícios do Stalwart por pasta de dados: um de cada vez, e quem pede enquanto
  * outro ainda ESPERA para começar entra no mesmo (cadastros simultâneos, a
@@ -803,22 +810,18 @@ export class MailService {
     const slot = RESTARTS.get(this.mailDir) ?? { tail: Promise.resolve(), waiting: null };
     RESTARTS.set(this.mailDir, slot);
     const run = slot.tail.catch(() => undefined).then(() => this.doUpgradeServer(forced));
-    slot.tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
+    slot.tail = run.then(noop, noop);
     return run;
   }
 
   private async doUpgradeServer(forced: boolean): Promise<"none" | "upgraded" | "pending"> {
     await this.ensureLoaded();
-    if (!this.data.adminSecret) return "none";
     let needed: Awaited<ReturnType<StalwartManager["upgradeNeeded"]>>;
     try {
       needed = await this.manager().upgradeNeeded();
     } catch (err) {
       this.log("E-mail: não consegui conferir a versão do servidor de e-mail; confiro de novo na próxima sincronização", {
-        error: err instanceof Error ? err.message : String(err),
+        error: errorText(err),
       });
       return "pending";
     }
@@ -845,7 +848,7 @@ export class MailService {
       outcome = await manager.upgradeIfNeeded();
     } catch (err) {
       // o container antigo já tinha sido removido: só o roteiro de volta (ou uma nova partida) resolve
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = errorText(err);
       this.data.stalwartUpgrade = record("start_failed", detail, null);
       await this.save();
       this.log("E-mail: a troca de versão do servidor de e-mail falhou depois de remover o container antigo", { error: detail });
@@ -870,7 +873,7 @@ export class MailService {
       if (this.inContainer) await manager.connectContainer(PANEL_CONTAINER);
       await manager.waitReady(UPGRADE_READY_TIMEOUT_MS);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = errorText(err);
       this.data.stalwartUpgrade = { ...this.data.stalwartUpgrade, detail };
       await this.save();
       this.log("E-mail: o servidor de e-mail na versão nova não respondeu", { error: detail });
@@ -890,7 +893,7 @@ export class MailService {
       return Object.fromEntries(boxes.filter((b) => b.description).map((b) => [b.name, b.description!]));
     } catch (err) {
       this.log("E-mail: não consegui ler os nomes de exibição antes da atualização; uso os do cadastro do painel", {
-        error: err instanceof Error ? err.message : String(err),
+        error: errorText(err),
       });
       return {};
     }
@@ -914,7 +917,7 @@ export class MailService {
       } catch (err) {
         failed += 1;
         this.log(`E-mail: não consegui regravar o nome de exibição de ${email} depois da atualização`, {
-          error: err instanceof Error ? err.message : String(err),
+          error: errorText(err),
         });
       }
     }
@@ -922,7 +925,7 @@ export class MailService {
       await client.updateSpamRules();
     } catch (err) {
       this.log("E-mail: não consegui atualizar as regras do filtro de spam depois da atualização", {
-        error: err instanceof Error ? err.message : String(err),
+        error: errorText(err),
       });
     }
     this.data.stalwartUpgrade = {
@@ -1090,14 +1093,17 @@ export class MailService {
     if (upgrade === "upgraded") return { result: "restarted", certificates };
     if (!(await this.manager().status()).running) return { result: "none", certificates };
     // troca que não tinha respondido e subiu depois (partida manual, reinício do Docker): termina o que faltou
-    // (só quando a API já responde: a migração dos dados pode ainda estar rodando)
+    // Só quando a API já responde; antes disso a migração dos dados pode estar rodando, e reiniciar no meio dela só
+    // atrasa: a sincronização não mexe em nada e confere de novo na próxima.
     if (this.data.stalwartUpgrade?.state === "start_failed") {
-      await this.manager()
+      const ready = await this.manager()
         .waitReady(30_000)
         .then(
-          () => this.finishUpgrade(),
-          () => undefined,
+          () => true,
+          () => false,
         );
+      if (!ready) return { result: "none", certificates };
+      await this.finishUpgrade();
     }
     // instalação existente ganha o teto de memória na primeira sincronização depois da atualização (1 min após o boot)
     await this.applyMemoryLimit(this.manager());
