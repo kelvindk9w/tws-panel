@@ -1,6 +1,6 @@
 # Estado do trabalho — TWS Panel
 
-Atualizado em: 2026-12-02
+Atualizado em: 2026-12-03
 
 Este arquivo cobre **só o trabalho do painel** (este repositório público) e só o que é **de longa
 duração**: itens parados, pendências, ideias, decisões e uma lista curta do que entrou por último. A
@@ -148,7 +148,8 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 ### Tarefas despachadas e integradas em 2026-12-02 (continuação)
 
 - **A3 concluída:** `feat/backup-so-banco-tela` integrada na `dev` em 2026-12-02 (aprovada em `a09487f6`, ciclo 2; merge `4c31262c7e84128bde29e52c85bb6694ef5f5c4e`); fora da `sandbox` e da `main`. A **A4** (docs do site) está coberta pela própria A3, que atualizou o guia de funcionalidades e o "Restaurar de outro servidor", em pt-br e en. **Parte B:** B1 + B2 concluídas (ver abaixo); a B3 (tela da barra de progresso) foi despachada.
-- `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público) em andamento.
+- `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público): **em revisão (hash `0c579acc`)** desde 2026-12-03; o executor terminou e a branch já contém a `dev` atual.
+- **PRs do Dependabot (2026-12-03):** o **#48** (react-router 7.18.5, aberto contra a `main`) está **superado**, porque a `dev` já está na 7.18.6; fica para o Kelvin fechar. O **#49** (npm-minor-patch, contra a `dev`, CI verde) aguarda revisão e integração.
 - `test/troca-sem-queda-docker-real`: integrada na `dev` (aprovada em `21e58192`, ciclo 3; merge
   `1abf905f7a1a39653aec4c4b49ee7963486dc514`); fora da `sandbox` e da `main`. Medição: com a troca ligada, 0 falhas e no máximo cerca de
   60 a 140 ms sem resposta; sem a troca, de 6 a 14 s de "Atualizando".
@@ -227,7 +228,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   recusadas" (hoje aparece como "Sem confirmação" em Envios); o painel avisar quando o script
   `paas-sender-check` não compilar, porque a regra falha aberta; fixar a `node:22-alpine` por digest
   no CI e no teste.
-- **T2 `fix/stalwart-0-15`: liberada para começar** (a `fix/email-cabecalho-remetente` já está na
+- **T2 `fix/stalwart-0-15`: em revisão (hash `0c579acc`, 2026-12-03); foi liberada para começar** (a `fix/email-cabecalho-remetente` já está na
   `dev`). Na T2: confirmar no CI que o `sender-policy.docker-real.test.ts` passa com a imagem nova, e
   tratar as renomeações de chave da 0.12 (`server.http.*` para `http.*`, que inclui o
   `allowed-endpoint`, e as `jmap.*`/`storage.encryption.*`).
@@ -241,7 +242,9 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 
 ### Pendências do Kelvin
 
-- DNS de `docs.tws.tec.br` na Cloudflare e o repositório do site de usuário.
+- DNS de `docs.tws.tec.br` na Cloudflare e o repositório do site de usuário; em 2026-12-03 `https://docs.tws.tec.br/tws-panel/` ainda não respondia.
+- Confirmar se a VPS de testes (sandbox) terminou de ser instalada.
+- Fechar o PR #48 do Dependabot (superado pela 7.18.6 que já está na `dev`).
 - Conferir de onde vêm os 1,4 GB do backup do projeto grande.
 
 ## Itens parados
