@@ -16,7 +16,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDecipheriv } from "node:crypto";
 import { ingestCode, writeProjectDotenv } from "@paas/deploy";
-import { BACKUP_ROOT_FOLDER, backupFileStamp, backupRetentionVictims as retentionVictims, orderBackupFiles as orderBackups, type BackupProgress, type Project } from "@paas/core";
+import { BACKUP_ROOT_FOLDER, backupFileStamp, backupRetentionVictims as retentionVictims, orderBackupFiles as orderBackups, nextBackupProgress, type BackupProgress, type BackupProgressSample, type Project } from "@paas/core";
 import { ArchiveError } from "../src/services/backup-archive.js";
 import type { ContainerInspect } from "../src/services/backup-detect.js";
 import type { BackupDocker, ProjectContainer } from "../src/services/backup-docker.js";
@@ -47,6 +47,8 @@ let onMeasure: (() => void) | null = null;
 class FakeArchiver implements Archiver {
   calls: Array<{ op: string; password: string | null }> = [];
   ok = true;
+  /** Porcentagens que o "7-Zip" informa ao criar com acompanhamento. */
+  percents = [0, 50, 100];
   async available() {
     return this.ok;
   }
@@ -58,7 +60,7 @@ class FakeArchiver implements Archiver {
   }
   async create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }) {
     this.calls.push({ op: "create", password: opts.password ?? null });
-    for (const p of opts.onProgress ? [0, 50, 100] : []) {
+    for (const p of opts.onProgress ? this.percents : []) {
       opts.onProgress!(p);
       onMeasure?.();
     }
@@ -4995,42 +4997,126 @@ describe("progresso por bytes do backup em andamento", () => {
     expect("progress" in (await service.record(db.id))).toBe(false);
   });
 
-  it("e-mail e painel também medem o dump (cópia do volume / dos arquivos)", async () => {
+  it("e-mail mede o dump pelo volume de dados; sem o tamanho do volume, total desconhecido e só os bytes", async () => {
     service = build({ progress: { intervalMs: 0 } });
     const email = await watched("email");
     expect(phases(email.snaps)).toEqual(["dump", "compress"]);
     expect(email.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: 1000, totalEstimated: true });
-    // sem o tamanho do volume: total desconhecido, só os bytes
     docker.sizes = async () => ({ sizes: {}, files: new Set<string>() });
     now += 60_000;
     const unknown = await watched("email");
     expect(unknown.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: null, totalEstimated: false });
     expect(unknown.snaps[0]!.progress!.bytesDone).toBeGreaterThan(0);
-    const panel = await watched("panel");
-    expect(phases(panel.snaps)).toEqual(["compress"]); // a cópia dos arquivos do painel não passa pelos dublês
-    expect((await service.record(panel.id)).status).toBe("success");
   });
 
-  it("no máximo uma atualização a cada 500 ms (relógio do serviço)", async () => {
-    docker.dumpChunks = Array.from({ length: 10 }, () => 100);
-    docker.chunkMs = 100;
-    const { snaps } = await watched();
-    const dump = snaps.filter((s) => s.progress?.phase === "dump");
-    expect(dump.length).toBeGreaterThanOrEqual(20);
-    let lastChange = -Infinity;
-    let prev = dump[0]!.progress!.bytesDone;
-    let changes = 0;
-    for (const s of dump.slice(1)) {
-      if (s.progress!.bytesDone !== prev) {
-        expect(s.at - lastChange).toBeGreaterThanOrEqual(500);
-        lastChange = s.at;
-        prev = s.progress!.bytesDone;
-        changes++;
+  /** Guarda cada leitura que o serviço passa ao cálculo (o compute real continua calculando). */
+  function recordingCompute(): { samples: BackupProgressSample[]; compute: typeof nextBackupProgress } {
+    const samples: BackupProgressSample[] = [];
+    return {
+      samples,
+      compute: (meter, sample) => {
+        samples.push({ ...sample });
+        return nextBackupProgress(meter, sample);
+      },
+    };
+  }
+
+  /** Arquivos do .7z (dublê) com o tamanho de cada um, sem o manifesto e o LEIA-ME (que o serviço escreve, não copia). */
+  async function copiedBytes(file: string): Promise<{ total: number; names: string[] }> {
+    const raw = JSON.parse(await readFile(file, "utf8")) as { files: Record<string, string> };
+    const names = Object.keys(raw.files).filter((n) => n !== "manifesto.json" && n !== "LEIA-ME.txt");
+    return { total: names.reduce((sum, n) => sum + Buffer.from(raw.files[n]!, "base64").length, 0), names };
+  }
+
+  const dumpOf = (samples: BackupProgressSample[]) => samples.filter((x) => x.phase === "dump");
+
+  it("painel: dump com o tamanho medido do diretório de dados (estimado) e a soma dos arquivos copiados", async () => {
+    await writeFile(path.join(dir, "projetos.json"), "x".repeat(5000));
+    await mkdir(path.join(dir, "sub"), { recursive: true });
+    await writeFile(path.join(dir, "sub", "a.json"), "y".repeat(777));
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute } });
+    const r = await backup("panel");
+    expect(r.status).toBe("success");
+    const copied = await copiedBytes(path.join(dir, "backups", "_painel", r.fileName!));
+    expect(copied.names).toEqual(expect.arrayContaining(["projetos.json", "sub/a.json", "users.json"]));
+    const dump = dumpOf(rec.samples);
+    expect(dump.length).toBeGreaterThan(2);
+    // total = o tamanho medido antes da cópia (os mesmos arquivos), marcado como estimativa
+    expect(dump.every((x) => x.bytesTotal === copied.total && x.totalEstimated)).toBe(true);
+    expect(dump[0]!.bytesDone).toBe(0);
+    // cada arquivo copiado soma: o fim do dump é a soma exata do que entrou no .7z
+    expect(dump.at(-1)!.bytesDone).toBe(copied.total);
+  });
+
+  it("painel cifrado: o .tar dos certificados do Caddy soma no dump por cima dos arquivos", async () => {
+    docker.states["paas-caddy"] = { exists: true, running: true };
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute }, caddy: { container: "paas-caddy", volume: "paas_caddy_data", dataPath: "/data" } });
+    await connect();
+    const r = await backup("panel");
+    expect(r.status).toBe("success");
+    expect(docker.calls).toContain("copyOut paas-caddy /data");
+    // a cópia da VPS não leva o Caddy: ela é exatamente os arquivos do painel
+    const files = (await copiedBytes(path.join(dir, "backups", "_painel", r.fileName!))).total;
+    const caddyTar = Buffer.byteLength("tar paas-caddy /data");
+    const dump = dumpOf(rec.samples);
+    expect(dump.at(-1)!.bytesDone).toBe(files + caddyTar);
+    expect(dump.at(-2)!.bytesDone).toBe(files);
+  });
+
+  it("projeto com código fora do GitHub: o .tar do código soma no dump (o fim do dump é tudo o que entrou no .7z)", async () => {
+    projects = [project({ ingestMode: "upload", source: "/x" })];
+    const rec = recordingCompute();
+    service = build({
+      progress: { intervalMs: 0, compute: rec.compute },
+      tar: { create: async (_parent, name, out) => writeFile(out, `codigo ${name} `.repeat(50)), extract: async () => undefined },
+    });
+    const r = await backup();
+    expect(r.status).toBe("success");
+    const copied = await copiedBytes(path.join(dir, "backups", "loja", r.fileName!));
+    expect(copied.names).toContain("codigo/codigo.tar");
+    const dump = dumpOf(rec.samples);
+    const tarSize = Buffer.byteLength("codigo src ".repeat(50));
+    expect(dump.at(-1)!.bytesDone).toBe(copied.total);
+    expect(dump.at(-1)!.bytesDone - dump.at(-2)!.bytesDone).toBe(tarSize);
+  });
+
+  it("compactação: a porcentagem que volta (o 7-Zip reescrevendo) nunca faz a barra voltar", async () => {
+    archiver.percents = [0, 60, 40, 100];
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute } });
+    await backup();
+    const compress = rec.samples.filter((x) => x.phase === "compress");
+    const fractions = compress.map((x) => x.bytesDone / x.bytesTotal!);
+    expect(fractions).toEqual([0, 0, 0.6, 0.6, 1].map((f) => expect.closeTo(f, 2)));
+  });
+
+  it("no máximo uma atualização a cada 500 ms (relógio do serviço; temporizadores falsos, nada depende do relógio real)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      docker.dumpChunks = Array.from({ length: 10 }, () => 100);
+      docker.chunkMs = 100;
+      const { snaps } = await watched();
+      const dump = snaps.filter((s) => s.progress?.phase === "dump");
+      expect(dump.length).toBeGreaterThanOrEqual(20);
+      let lastChange = -Infinity;
+      let prev = dump[0]!.progress!.bytesDone;
+      let changes = 0;
+      for (const s of dump.slice(1)) {
+        if (s.progress!.bytesDone !== prev) {
+          expect(s.at - lastChange).toBeGreaterThanOrEqual(500);
+          lastChange = s.at;
+          prev = s.progress!.bytesDone;
+          changes++;
+        }
       }
+      // houve atualização, mas bem menos que uma por pedaço
+      expect(changes).toBeGreaterThan(0);
+      expect(changes).toBeLessThan(dump.length / 3);
+    } finally {
+      vi.useRealTimers();
     }
-    // houve atualização, mas bem menos que uma por pedaço
-    expect(changes).toBeGreaterThan(0);
-    expect(changes).toBeLessThan(dump.length / 3);
   });
 
   it("no meio do backup, o progress sai também na situação (lastBackup) e no histórico da aba do projeto", async () => {

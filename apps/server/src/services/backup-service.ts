@@ -2568,9 +2568,14 @@ export class BackupService {
     const compress = async (archive: string, from: string[], password: string | null): Promise<void> => {
       const total = await this.inputsSize(from);
       progress.begin("compress", total, false);
+      // A maior porcentagem vista na fase: uma leitura menor (o 7-Zip reescrevendo a linha) nunca faz a barra voltar.
+      let best = 0;
       await this.opts.archiver.create(archive, from, {
         ...(password ? { password } : {}),
-        onProgress: (percent) => progress.set(Math.round((total * percent) / 100)),
+        onProgress: (percent) => {
+          best = Math.max(best, percent);
+          progress.set(Math.round((total * best) / 100));
+        },
       });
     };
     await compress(plain, inputs, null);
