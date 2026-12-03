@@ -1010,6 +1010,39 @@ describe("backup do e-mail e do painel", () => {
     expect(docker.calls).toContain("copyOut paas-webmail /var/roundcube");
   });
 
+  it("e-mail com a troca de versão pendente (container ainda na v0.11): copia as pastas do container que existe agora", async () => {
+    const asked: string[] = [];
+    service = build({
+      mail: {
+        container: "paas-stalwart",
+        volume: "paas_stalwart_data",
+        dataPath: "/opt/stalwart/data",
+        etcPath: "/opt/stalwart/etc",
+        pathsFor: async (container) => {
+          asked.push(container);
+          return { dataPath: "/opt/stalwart-mail/data", etcPath: "/opt/stalwart-mail/etc" };
+        },
+        webmailContainer: "paas-webmail",
+        webmailVolume: "paas_webmail_data",
+        webmailPath: "/var/roundcube",
+      },
+    });
+    const r = await backup("email");
+    expect(r.status).toBe("success");
+    expect(asked).toEqual(["paas-stalwart"]);
+    expect(docker.calls).toContain("copyOut paas-stalwart /opt/stalwart-mail/data");
+    expect(docker.calls).toContain("copyOut paas-stalwart /opt/stalwart-mail/etc");
+    expect(docker.calls.some((c) => c.startsWith("copyOut paas-stalwart /opt/stalwart/"))).toBe(false);
+
+    // a restauração devolve a configuração na pasta do container que existe agora
+    docker.calls = [];
+    const rr = await service.restore("email", { fileName: r.fileName!, source: "local", confirm: "E-MAIL" }, "admin");
+    await service.idle();
+    expect((await service.record(rr.id)).status).toBe("success");
+    expect(docker.calls).toContain("copyIn paas-stalwart /opt/stalwart-mail");
+    expect(asked).toEqual(["paas-stalwart", "paas-stalwart"]);
+  });
+
   it("painel: o diretório de dados, sem as cópias de backup nem temporários", async () => {
     await mkdir(path.join(dir, "mail"), { recursive: true });
     await writeFile(path.join(dir, "mail", "domains.json"), "{}");

@@ -209,6 +209,11 @@ export interface MailBackupTargets {
   dataPath: string;
   /** Pasta da configuração dentro do container. */
   etcPath: string;
+  /**
+   * Pastas do container que existe agora, quando dependem da imagem dele (troca de versão do Stalwart pendente: o
+   * container ainda é o da v0.11, com tudo em /opt/stalwart-mail). Sem esta opção, valem `dataPath` e `etcPath`.
+   */
+  pathsFor?(container: string): Promise<{ dataPath: string; etcPath: string }>;
   webmailContainer: string;
   webmailVolume: string;
   webmailPath: string;
@@ -2368,11 +2373,12 @@ export class BackupService {
     // Cópia consistente: o Stalwart fica parado só durante a cópia (quem
     // manda e-mail tenta de novo sozinho; ninguém perde mensagem).
     this.step(r, "Parar o e-mail por alguns segundos e copiar");
+    const paths = (await mail.pathsFor?.(mail.container)) ?? mail;
     if (state.running) await docker.stop(mail.container);
     try {
-      await docker.copyOut(mail.container, mail.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
+      await docker.copyOut(mail.container, paths.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
       items.push({ type: "email", part: "stalwart-data", file: "email/stalwart-data.tar" });
-      await docker.copyOut(mail.container, mail.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
+      await docker.copyOut(mail.container, paths.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
       items.push({ type: "email", part: "stalwart-etc", file: "email/stalwart-etc.tar" });
     } finally {
       if (state.running) await docker.start(mail.container);
@@ -3646,12 +3652,13 @@ export class BackupService {
     const part = (p: ManifestItem["part"]) => manifest.items.find((i) => i.part === p);
     const stalwart = await docker.state(mail.container);
     this.step(r, "Parar o e-mail e pôr os dados de volta");
+    const paths = stalwart.exists ? ((await mail.pathsFor?.(mail.container)) ?? mail) : mail;
     if (stalwart.running) await docker.stop(mail.container);
     try {
       const data = part("stalwart-data");
       if (data) await docker.restoreVolume(mail.volume, path.join(content, data.file!));
       const etc = part("stalwart-etc");
-      if (etc && stalwart.exists) await docker.copyIn(mail.container, path.posix.dirname(mail.etcPath), path.join(content, etc.file!));
+      if (etc && stalwart.exists) await docker.copyIn(mail.container, path.posix.dirname(paths.etcPath), path.join(content, etc.file!));
     } finally {
       if (stalwart.exists) await docker.start(mail.container);
     }

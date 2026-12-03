@@ -138,7 +138,7 @@ import {
   containerLogLimitsIssues,
   isDiscardedSubnetPool,
 } from "@paas/core";
-import { STALWART_DATA_DIR, STALWART_ETC_DIR } from "@paas/mailer";
+import { STALWART_DATA_DIR, STALWART_ETC_DIR, stalwartBackupPaths } from "@paas/mailer";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -363,9 +363,11 @@ export async function buildApp(options?: BuildAppOptions): Promise<FastifyInstan
     mail: {
       container: PAAS_STALWART_CONTAINER,
       volume: PAAS_STALWART_VOLUME,
-      // pastas da imagem fixada do Stalwart (v0.15: /opt/stalwart; a v0.11 usava /opt/stalwart-mail)
+      // pastas da imagem fixada do Stalwart (v0.15: /opt/stalwart); com a troca de versão pendente, o container ainda é
+      // o da v0.11 e o backup lê /opt/stalwart-mail (stalwartBackupPaths)
       dataPath: STALWART_DATA_DIR,
       etcPath: STALWART_ETC_DIR,
+      pathsFor: stalwartBackupPaths,
       webmailContainer: PAAS_WEBMAIL_CONTAINER,
       webmailVolume: PAAS_WEBMAIL_VOLUME,
       webmailPath: "/var/roundcube",
