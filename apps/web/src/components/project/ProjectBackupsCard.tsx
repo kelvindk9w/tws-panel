@@ -2,10 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
 import {
   BACKUP_ENGINE_LABELS,
+  allDatabasesExcluded,
+  allowsDatabaseChoice,
   backupScopeOf,
+  type BackupExcludedDatabases,
   type BackupRecord,
   type BackupScope,
   type BackupsStatus,
+  type DetectedDatabase,
   type ProjectBackupDetection,
   type ProjectBackupView,
   type ProjectEmailResponse,
@@ -33,6 +37,7 @@ import { cn } from "@/lib/utils";
 import { UploadRestoreDialog } from "@/components/backups/UploadRestoreDialog";
 import { BackupProgressBar, isRunningBackup, useBackupProgressPoll, withLiveRecord } from "@/components/backups/BackupProgress";
 import { RestoreCheckCard } from "@/components/project/RestoreCheckCard";
+import { BackupRunDialog, choosableServers } from "@/components/project/BackupRunDialog";
 import { AlertTriangle, Database, FolderPlus, HardDrive, Loader2, Mail, RefreshCw, RotateCcw, Trash2, Upload } from "lucide-react";
 
 type EmailBackupState = "active" | "paused" | "off" | "unavailable" | "unknown";
@@ -52,23 +57,42 @@ const EMAIL_NOTE = {
 } as const;
 
 /** Por que o "Só o banco" não está disponível (null = disponível). */
-type DbOnlyBlock = "noDetection" | "detectionError" | "noDatabases" | "noneMarked";
+type DbOnlyBlock = "noDetection" | "detectionError" | "noDatabases" | "noneMarked" | "allExcluded";
 const DB_ONLY_BLOCK = {
   noDetection: "backups.project.dbOnly.unavailable.noDetection",
   detectionError: "backups.project.dbOnly.unavailable.detectionError",
   noDatabases: "backups.project.dbOnly.unavailable.noDatabases",
   noneMarked: "backups.project.dbOnly.unavailable.noneMarked",
+  allExcluded: "backups.project.dbOnly.unavailable.allExcluded",
 } as const;
 
 /**
  * O backup só do banco usa a detecção e as escolhas GUARDADAS (as mesmas que o
- * servidor confere): precisa de pelo menos um banco marcado.
+ * servidor confere): precisa de pelo menos um banco marcado. Servidor com todos
+ * os bancos desmarcados vale como desmarcado.
  */
-export function dbOnlyBlock(detection: ProjectBackupDetection | null, savedChoices: Record<string, boolean>): DbOnlyBlock | null {
+export function dbOnlyBlock(
+  detection: ProjectBackupDetection | null,
+  savedChoices: Record<string, boolean>,
+  savedExcluded: BackupExcludedDatabases = {},
+): DbOnlyBlock | null {
   if (!detection) return "noDetection";
   if (detection.databases.length === 0) return detection.error ? "detectionError" : "noDatabases";
-  return detection.databases.some((db) => savedChoices[db.id] ?? db.defaultSelected) ? null : "noneMarked";
+  const marked = detection.databases.filter((db) => savedChoices[db.id] ?? db.defaultSelected);
+  if (marked.length === 0) return "noneMarked";
+  return marked.every((db) => allDatabasesExcluded(db, savedExcluded[db.id])) ? "allExcluded" : null;
 }
+
+/** Desmarcados em ordem, sem repetidos (para comparar com o salvo). */
+function normalizedExcluded(map: BackupExcludedDatabases): string {
+  return JSON.stringify(
+    Object.entries(map)
+      .map(([k, v]) => [k, [...new Set(v)].sort()] as const)
+      .filter(([, v]) => v.length > 0)
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+}
+
 
 /** Backup deste escopo esperando ou rodando (o registro vivo ou o histórico). */
 function scopeBusy(records: Array<BackupRecord | null | undefined>, scope: BackupScope): boolean {
@@ -88,6 +112,9 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
   const [status, setStatus] = useState<BackupsStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [choices, setChoices] = useState<Record<string, boolean>>({});
+  const [excluded, setExcluded] = useState<BackupExcludedDatabases>({});
+  // Janela de "Fazer backup agora" / "Só o banco" com a lista de bancos (só quando há o que escolher)
+  const [runDialog, setRunDialog] = useState<BackupScope | null>(null);
   const [extras, setExtras] = useState<Array<{ service: string; path: string }>>([]);
   const [newService, setNewService] = useState("");
   const [newPath, setNewPath] = useState("");
@@ -120,6 +147,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
         setView(v);
         setStatus(s);
         setChoices(v.choices);
+        setExcluded(v.excludedDatabases ?? {});
         setExtras(v.extraFolders.map((f) => ({ service: f.service, path: f.path })));
         setLoadError(null);
       })
@@ -189,8 +217,10 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
     d !== null && d.databases.length === 0 && d.mounts.length === 0 && d.sourceFolder === null && d.unsavedWrites.length === 0 && extras.length === 0;
   const chosen = (id: string, def: boolean) => choices[id] ?? def;
   const services = [...new Set([...(d?.databases.map((x) => x.service) ?? []), ...(d?.mounts.map((x) => x.service) ?? []), ...(d?.unsavedWrites.map((x) => x.service) ?? [])])];
+  const savedExcluded = view.excludedDatabases ?? {};
   const dirty =
     JSON.stringify(choices) !== JSON.stringify(view.choices) ||
+    normalizedExcluded(excluded) !== normalizedExcluded(savedExcluded) ||
     JSON.stringify(extras) !== JSON.stringify(view.extraFolders.map((f) => ({ service: f.service, path: f.path })));
 
   async function act(key: string, fn: () => Promise<unknown>, ok?: string) {
@@ -210,7 +240,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
 
   const fullBusy = scopeBusy([last, ...view.history], "full");
   const dbBusy = scopeBusy([last, ...view.history], "database");
-  const dbBlock = dbOnlyBlock(d, view.choices);
+  const dbBlock = dbOnlyBlock(d, view.choices, savedExcluded);
   const lastIsDatabase = last !== null && backupScopeOf(last) === "database";
   // Último completo de verdade: o lastSuccessAt do item. O servidor só o atualiza com um completo íntegro (nunca
   // com um "concluído com avisos" incompleto, um agendado sem nada a copiar ou um só do banco); o histórico não basta.
@@ -236,15 +266,23 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
     }
   }
 
-  async function runBackup(scope: BackupScope) {
+  /** Com bancos para escolher (lista conhecida num servidor marcado), abre a janela; senão, começa direto. */
+  function askBackup(scope: BackupScope) {
+    if (choosableServers(d, view!.choices).length > 0) setRunDialog(scope);
+    else void runBackup(scope, null);
+  }
+
+  async function runBackup(scope: BackupScope, override: BackupExcludedDatabases | null) {
     const key = scope === "database" ? "runDb" : "run";
+    setRunDialog(null);
     setBusy(key);
     setRunError(null);
     setRunNotice(null);
     try {
+      const body = { ...(scope === "database" ? { scope } : {}), ...(override ? { excludedDatabases: override } : {}) };
       const record = await apiFetch<BackupRecord>(`/api/backups/targets/project:${projectId}/run`, {
         method: "POST",
-        ...(scope === "database" ? { body: JSON.stringify({ scope }) } : {}),
+        ...(Object.keys(body).length > 0 ? { body: JSON.stringify(body) } : {}),
       });
       const queuedBehind = record?.status === "queued";
       setRunNotice(
@@ -274,12 +312,36 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
     }
   }
 
+  // Bancos desmarcados: só dos servidores com lista conhecida (o resto fica como está no servidor); nomes que não
+  // existem mais na lista saem da escolha ao salvar.
+  const excludedPayload = (): BackupExcludedDatabases | undefined => {
+    const out: BackupExcludedDatabases = {};
+    for (const db of d?.databases ?? []) {
+      if (!allowsDatabaseChoice(db.engine) || !Array.isArray(db.databases)) continue;
+      const known = new Set(db.databases.map((x) => x.name));
+      out[db.id] = [...new Set(excluded[db.id] ?? [])].filter((n) => known.has(n)).sort();
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
   const saveItems = () =>
     act(
       "save",
-      () => apiFetch(`/api/backups/targets/project:${projectId}`, { method: "PUT", body: JSON.stringify({ choices, extraFolders: extras }) }),
+      () => {
+        const excludedDatabases = excludedPayload();
+        return apiFetch(`/api/backups/targets/project:${projectId}`, {
+          method: "PUT",
+          body: JSON.stringify({ choices, ...(excludedDatabases ? { excludedDatabases } : {}), extraFolders: extras }),
+        });
+      },
       t("backups.project.itemsSaved"),
     );
+
+  function toggleDatabase(serverId: string, name: string, on: boolean) {
+    const cur = new Set(excluded[serverId] ?? []);
+    if (on) cur.delete(name);
+    else cur.add(name);
+    setExcluded({ ...excluded, [serverId]: [...cur].sort() });
+  }
 
   return (
     <div className="flex flex-col gap-6" data-testid="project-backups">
@@ -375,7 +437,8 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
                 <h3 className="font-medium">{t("backups.project.databases")}</h3>
                 {d.databases.length === 0 && <p className="text-muted-foreground">{t("backups.project.noDatabases")}</p>}
                 {d.databases.map((db) => (
-                  <label key={db.id} className="flex items-start gap-2">
+                  <div key={db.id} className="flex flex-col gap-1.5">
+                  <label className="flex items-start gap-2">
                     <input
                       type="checkbox"
                       className="mt-1 h-4 w-4 shrink-0 accent-sky-600"
@@ -396,6 +459,10 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
                       )}
                     </span>
                   </label>
+                  {allowsDatabaseChoice(db.engine) && chosen(db.id, db.defaultSelected) && (
+                    <ServerDatabases db={db} excluded={excluded[db.id] ?? []} onToggle={(name, on) => toggleDatabase(db.id, name, on)} />
+                  )}
+                  </div>
                 ))}
               </section>
 
@@ -620,7 +687,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
             </p>
           )}
           <div className="flex flex-wrap gap-2">
-            <Button variant="info" disabled={busy !== null || fullBusy || !status.archiverAvailable} onClick={() => void runBackup("full")}>
+            <Button variant="info" disabled={busy !== null || fullBusy || !status.archiverAvailable} onClick={() => askBackup("full")}>
               {busy === "run" || fullBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <HardDrive className="h-4 w-4" />} {t("backups.action.backupNow")}
             </Button>
             {dbBlock === null && (
@@ -628,7 +695,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
                 variant="outline"
                 data-testid="db-only-run"
                 disabled={busy !== null || dbBusy || !status.archiverAvailable}
-                onClick={() => void runBackup("database")}
+                onClick={() => askBackup("database")}
               >
                 {busy === "runDb" || dbBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />} {t("backups.project.dbOnly.button")}
               </Button>
@@ -659,7 +726,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
           ) : (
             <div data-testid="db-only-unavailable" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <span>{t(DB_ONLY_BLOCK[dbBlock])}</span>
-              {dbBlock !== "noneMarked" && (
+              {dbBlock !== "noneMarked" && dbBlock !== "allExcluded" && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -694,7 +761,56 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
           onFinished={load}
         />
       )}
+      {runDialog && d && (
+        <BackupRunDialog
+          scope={runDialog}
+          detection={d}
+          savedChoices={view.choices}
+          savedExcluded={savedExcluded}
+          onCancel={() => setRunDialog(null)}
+          onStart={(override) => void runBackup(runDialog, override)}
+        />
+      )}
       {uploading && <UploadRestoreDialog projectId={projectId} projectName={projectName} onClose={() => setUploading(false)} onFinished={load} />}
+    </div>
+  );
+}
+
+/**
+ * Os bancos dentro de um servidor marcado (Postgres, MySQL/MariaDB), com o tamanho: todos marcados por padrão; o que
+ * a pessoa desmarca fica fora dos backups. Sem lista (detecção antiga, servidor parado, erro), diz o porquê.
+ */
+function ServerDatabases({ db, excluded, onToggle }: { db: DetectedDatabase; excluded: string[]; onToggle: (name: string, on: boolean) => void }) {
+  const { t } = useI18n();
+  const out = new Set(excluded);
+  const list = db.databases;
+  return (
+    <div className="ml-6 flex flex-col gap-1 border-l border-border pl-3" data-testid={`db-list-${db.service}`}>
+      <span className="font-medium">{t("backups.project.dbList.title")}</span>
+      {list === undefined && <span className="text-muted-foreground">{t("backups.project.dbList.unknown")}</span>}
+      {list === null && <span className="text-amber-400">{t("backups.project.dbList.error", { reason: db.databasesError ?? "" })}</span>}
+      {Array.isArray(list) && list.length === 0 && <span className="text-muted-foreground">{t("backups.project.dbList.empty")}</span>}
+      {Array.isArray(list) && list.length > 0 && (
+        <>
+          <span className="text-muted-foreground">{t("backups.project.dbList.hint")}</span>
+          {list.map((x) => (
+            <label key={x.name} className="flex items-center gap-2">
+              <input type="checkbox" className="h-4 w-4 shrink-0 accent-sky-600" checked={!out.has(x.name)} onChange={(e) => onToggle(x.name, e.target.checked)} />
+              <span className="min-w-0 break-all">{t("backups.project.dbList.item", { name: x.name, size: formatBytes(x.sizeBytes) })}</span>
+            </label>
+          ))}
+          {allDatabasesExcluded(db, excluded) && (
+            <p className="flex items-start gap-2 text-amber-400" role="note" data-testid={`db-list-all-excluded-${db.service}`}>
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden /> {t("backups.project.dbList.allExcluded")}
+            </p>
+          )}
+        </>
+      )}
+      {!Array.isArray(list) && excluded.length > 0 && (
+        <span className="text-muted-foreground" data-testid={`db-list-saved-out-${db.service}`}>
+          {t("backups.project.dbList.savedOut", { names: excluded.join(", ") })}
+        </span>
+      )}
     </div>
   );
 }

@@ -453,6 +453,72 @@ export function mongoEnv(tool: "mongodump" | "mongorestore"): string {
   ].join("\n");
 }
 
+/**
+ * Põe em $CONNDB uma conninfo `dbname='…'` com o nome do banco ($1) entre aspas, com \\ e ' escapados (regra da
+ * libpq). Assim o nome nunca vira opção nem conexão do pg_dump/psql. O "x" no fim preserva quebras de linha finais.
+ */
+export const PG_DBNAME_CONNINFO = [
+  `CONNDB=$(printf '%sx' "$1" | sed -e 's/\\\\/\\\\\\\\/g' -e "s/'/\\\\\\\\'/g")`,
+  'CONNDB="dbname=\'${CONNDB%x}\'"',
+].join("\n");
+
+/** Marca dos scripts de listagem (os dublês dos testes a reconhecem). */
+export const DATABASE_LIST_MARK = "# tws:listar-bancos";
+
+/**
+ * Lista os bancos de um servidor PostgreSQL ou MySQL/MariaDB: uma linha por banco, "<nome em hexadecimal> <tamanho>"
+ * (tamanho vazio quando não pedido ou sem permissão). Com $1 = "sizes" mede o tamanho de cada um.
+ * O nome sai em hexadecimal para nenhum caractere (espaço, quebra de linha, barra) mudar a lista; o painel decodifica.
+ * Ficam de fora: template0/template1, bancos que não aceitam conexão e os temporários da restauração (Postgres);
+ * information_schema, performance_schema, mysql e sys (MySQL/MariaDB), que o backup nunca copiou.
+ */
+export function databaseListScript(engine: BackupDatabaseEngine): string {
+  if (engine === "postgres") {
+    return [
+      DATABASE_LIST_MARK,
+      PG_ENV,
+      `W="not datistemplate and datallowconn and datname not in ('template0', 'template1') and datname !~ '^tws_(new|old)_[0-9a-f]{12}$'"`,
+      `if [ "\${1:-}" = "sizes" ]; then S="case when has_database_privilege(datname, 'CONNECT') then pg_database_size(datname)::text else '' end"; else S="''"; fi`,
+      `psql -U "$U" -d template1 -AtX -F ' ' -c "select encode(convert_to(datname, getdatabaseencoding()), 'hex'), $S from pg_database where $W order by datname"`,
+    ].join("\n");
+  }
+  if (engine === "mysql" || engine === "mariadb") {
+    const system = "('information_schema', 'performance_schema', 'mysql', 'sys')";
+    return [
+      DATABASE_LIST_MARK,
+      MY_ENV,
+      `if [ "\${1:-}" = "sizes" ]; then`,
+      `  $CLI -u"$U" -N -B -e "SELECT HEX(s.SCHEMA_NAME), COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0) FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME WHERE s.SCHEMA_NAME NOT IN ${system} GROUP BY s.SCHEMA_NAME ORDER BY s.SCHEMA_NAME"`,
+      "else",
+      `  $CLI -u"$U" -N -B -e "SELECT HEX(SCHEMA_NAME), '' FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ${system} ORDER BY SCHEMA_NAME"`,
+      "fi",
+    ].join("\n");
+  }
+  return "";
+}
+
+/**
+ * Lê a saída de databaseListScript. Uma linha fora do formato é erro (nunca é pulada: um banco sumir da lista o
+ * deixaria fora do backup sem ninguém ter escolhido isso).
+ */
+export function parseDatabaseList(out: string): Array<{ name: string; sizeBytes: number | null }> {
+  const list: Array<{ name: string; sizeBytes: number | null }> = [];
+  const seen = new Set<string>();
+  for (const raw of out.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const [hex, size, ...rest] = line.split(/[\t ]+/);
+    if (rest.length > 0 || !hex || !/^(?:[0-9a-fA-F]{2})+$/.test(hex)) throw new Error("resposta inesperada ao listar os bancos do servidor");
+    const name = Buffer.from(hex, "hex").toString("utf8");
+    if (name.includes("\0")) throw new Error("resposta inesperada ao listar os bancos do servidor");
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const n = size !== undefined && /^\d{1,18}$/.test(size) ? Number(size) : null;
+    list.push({ name, sizeBytes: n !== null && Number.isSafeInteger(n) ? n : null });
+  }
+  return list;
+}
+
 export interface DumpStep {
   /** list: lista os bancos (um por linha); globals: papéis do Postgres; db: um banco ($1 = nome); all: tudo num arquivo. */
   id: "list" | "globals" | "db" | "all";
@@ -471,18 +537,23 @@ export function dumpPlan(engine: BackupDatabaseEngine): DumpStep[] {
           ext: null,
         },
         { id: "globals", script: `${PG_ENV}\npg_dumpall -U "$U" --globals-only`, ext: ".sql" },
-        { id: "db", script: `${PG_ENV}\npg_dump -U "$U" -d "$1" --clean --if-exists`, ext: ".sql" },
+        // O nome do banco vem do servidor (dado externo): vai como conninfo com aspas, nunca solto em -d. Um nome
+        // como "host=outro.example.com dbname=x" seria lido como conexão e mandaria a senha para outro servidor.
+        { id: "db", script: `${PG_ENV}\n${PG_DBNAME_CONNINFO}\npg_dump -U "$U" -d "$CONNDB" --clean --if-exists`, ext: ".sql" },
       ];
     case "mysql":
     case "mariadb":
       return [
+        { id: "list", script: databaseListScript(engine), ext: null },
         {
+          // Um arquivo só com os bancos pedidos ("$@", lidos antes por databaseListScript e filtrados pelo painel):
+          // a mesma transação para todos (--single-transaction) e o --add-drop-database só apaga, na restauração,
+          // os bancos que estão no arquivo. O "--" encerra as opções: um nome que começa com "-" é só um nome.
           id: "all",
           script: [
             MY_ENV,
-            `DBS=$($CLI -u"$U" -N -B -e 'SHOW DATABASES' | grep -Ev '^(information_schema|performance_schema|mysql|sys)$')`,
-            '[ -n "$DBS" ] || { echo "nenhum banco para copiar" >&2; exit 3; }',
-            '$DUMP -u"$U" --single-transaction --routines --triggers $EXTRA --add-drop-database --databases $DBS',
+            '[ "$#" -gt 0 ] || { echo "nenhum banco para copiar" >&2; exit 3; }',
+            '$DUMP -u"$U" --single-transaction --routines --triggers $EXTRA --add-drop-database --databases -- "$@"',
           ].join("\n"),
           ext: ".sql",
         },

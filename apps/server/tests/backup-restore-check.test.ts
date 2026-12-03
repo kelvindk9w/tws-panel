@@ -18,7 +18,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project } from "@paas/core";
 import { ArchiveError } from "../src/services/backup-archive.js";
-import type { ContainerInspect } from "../src/services/backup-detect.js";
+import { DATABASE_LIST_MARK, type ContainerInspect } from "../src/services/backup-detect.js";
+import { databaseListOutput } from "./helpers/database-list.js";
 import type { BackupDocker, ProjectContainer, SandboxSpec } from "../src/services/backup-docker.js";
 import { StorageError, type BackupStorage, type StoredObject } from "../src/services/backup-s3.js";
 import { BackupService, projectTargetId, type Archiver, type BackupServiceOptions } from "../src/services/backup-service.js";
@@ -226,6 +227,8 @@ class FakeDocker implements BackupDocker {
   listFails = false;
   dump = pgDump();
   myDump = MY_DUMP;
+  /** Bancos do servidor MySQL/MariaDB (listagem do painel). */
+  myDatabases: string[] = ["fazenda"];
   gate: Promise<void> | null = null;
   onRestore: (() => void) | null = null;
   /** O kernel matou o banco do container descartável por memória. */
@@ -289,6 +292,7 @@ class FakeDocker implements BackupDocker {
       return "T|1\n";
     }
     if (script.includes("SAVE")) return "OK\n";
+    if (script.includes(DATABASE_LIST_MARK)) return databaseListOutput(script.includes("psql") ? ["fazenda", "postgres"] : this.myDatabases);
     if (script.includes("pg_database")) return "fazenda\npostgres\n";
     return "";
   }
@@ -603,6 +607,19 @@ describe("depois do backup", () => {
     // ao lado do backup, no histórico do projeto
     const hist = (await service.projectView(SRC)).history.find((h) => h.operation === "backup")!;
     expect(hist.restoreCheck).toMatchObject({ status: "ok", reasonCode: null });
+  });
+
+  it("backup com um banco desmarcado: o teste restaura e confere só o que o backup tem (e não é 'incompleto')", async () => {
+    await service.updateTarget(SRC_ID, { excludedDatabases: { "db:db": ["postgres"] } }, "admin");
+    const b = await backup();
+    expect(b.excludedDatabases).toEqual([{ service: "db", names: ["postgres"] }]);
+    expect(docker.restores).toHaveLength(1);
+    const v = await view();
+    expect(v.last).toMatchObject({
+      status: "ok",
+      backupFileName: b.fileName,
+      databases: [{ service: "db", engine: "postgres", name: "fazenda", status: "ok", tables: 1, rows: 2 }],
+    });
   });
 
   it("nunca toca no projeto: nem containers, nem volumes, nem redes; só o manifesto e os dumps saem no disco", async () => {

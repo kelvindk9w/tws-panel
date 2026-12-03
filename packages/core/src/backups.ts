@@ -460,6 +460,66 @@ export interface DetectedDatabase {
   detectedBy?: "image" | "signals" | "probe";
   /** A sonda viu o servidor do banco RODANDO (confiança alta); sem isso, um dump que falha não derruba o backup. */
   serverRunning?: boolean;
+  /**
+   * Só PostgreSQL e MySQL/MariaDB: os bancos que existem dentro deste servidor, com o tamanho de cada um (lidos
+   * na detecção; os de sistema ficam de fora). null = não deu para listar agora (motivo em `databasesError`);
+   * ausente = detecção anterior a esta lista (ou motor sem a escolha por banco).
+   */
+  databases?: DatabaseListEntry[] | null;
+  /** Por que a lista de bancos não veio (servidor parado, erro ao consultar). */
+  databasesError?: string | null;
+}
+
+/** Um banco dentro de um servidor de banco (PostgreSQL, MySQL/MariaDB). */
+export interface DatabaseListEntry {
+  name: string;
+  /** Tamanho em bytes; null = desconhecido (sem permissão para medir). */
+  sizeBytes: number | null;
+}
+
+/**
+ * Bancos deixados de fora do backup, por servidor: "db:<serviço>" → nomes DESMARCADOS. Guarda as exclusões (não
+ * as inclusões): um banco criado depois entra sozinho. Ausente/vazio = todos entram (configuração antiga).
+ */
+export type BackupExcludedDatabases = Record<string, string[]>;
+
+/** Bancos que ficaram de fora de UM backup, por escolha (registro, manifesto e pontos de restauração). */
+export interface ExcludedDatabasesOfService {
+  service: string;
+  names: string[];
+}
+
+/** Motores em que dá para escolher banco por banco (os outros são copiados inteiros). */
+export const DATABASE_CHOICE_ENGINES: readonly BackupDatabaseEngine[] = ["postgres", "mysql", "mariadb"];
+
+export function allowsDatabaseChoice(engine: BackupDatabaseEngine): boolean {
+  return DATABASE_CHOICE_ENGINES.includes(engine);
+}
+
+/** No máximo quantos bancos desmarcados por servidor (e servidores com exclusão) o painel aceita guardar. */
+export const MAX_EXCLUDED_DATABASES = 500;
+export const MAX_EXCLUDED_DATABASE_SERVICES = 50;
+/** Nome de banco aceito numa exclusão (PostgreSQL: 63 bytes; MySQL: 64 caracteres; com folga). */
+export const MAX_DATABASE_NAME_LENGTH = 128;
+
+/** Nome de banco que pode ser guardado numa exclusão: texto de 1 a 128 caracteres, sem caractere nulo. */
+export function isValidDatabaseName(name: unknown): name is string {
+  return typeof name === "string" && name.length > 0 && name.length <= MAX_DATABASE_NAME_LENGTH && !name.includes("\0");
+}
+
+/** Os bancos da lista que entram no backup (os não desmarcados), na ordem da lista. */
+export function includedDatabaseNames(list: readonly DatabaseListEntry[], excluded: readonly string[] | undefined): string[] {
+  const out = new Set(excluded ?? []);
+  return list.map((d) => d.name).filter((n) => !out.has(n));
+}
+
+/**
+ * Todos os bancos (conhecidos) do servidor estão desmarcados: o servidor fica fora do backup, como se estivesse
+ * desmarcado. Lista desconhecida ou vazia = não (quem decide é a lista lida na hora do backup).
+ */
+export function allDatabasesExcluded(db: Pick<DetectedDatabase, "engine" | "databases">, excluded: readonly string[] | undefined): boolean {
+  if (!allowsDatabaseChoice(db.engine) || !db.databases || db.databases.length === 0) return false;
+  return includedDatabaseNames(db.databases, excluded).length === 0;
 }
 
 /** Um volume nomeado ou pasta montada de um serviço. */
@@ -635,6 +695,11 @@ export interface BackupRecord {
   scope?: BackupScope;
   /** Backup em andamento: progresso por bytes da fase atual (ausente/null = sem medição). */
   progress?: BackupProgress | null;
+  /**
+   * Backup: bancos que ficaram de fora POR ESCOLHA (desmarcados). Não é backup incompleto: não alerta e não muda a
+   * retenção. Ausente = nenhum (ou registro anterior a esta opção).
+   */
+  excludedDatabases?: ExcludedDatabasesOfService[];
 }
 
 export interface BackupTargetSettings {
@@ -698,6 +763,8 @@ export interface ProjectBackupView {
   detection: ProjectBackupDetection | null;
   /** Escolha da pessoa por item (ausente = o padrão de cada um). */
   choices: Record<string, boolean>;
+  /** Bancos desmarcados de cada servidor (ausente = nenhum: todos entram). */
+  excludedDatabases: BackupExcludedDatabases;
   extraFolders: ExtraBackupFolder[];
   history: BackupRecord[];
   destinationConnected: boolean;
@@ -849,6 +916,11 @@ export interface BackupPoint {
   remote: boolean;
   /** O que o backup leva, pelo nome do arquivo (`-banco` = só o banco). O servidor sempre preenche; ausente = completo. */
   scope?: BackupScope;
+  /**
+   * Bancos que ficaram de fora deste backup por escolha, quando o painel sabe (backup feito ou restaurado por
+   * ele). Ausente = nenhum ou desconhecido (cópia de outro servidor): a restauração diz ao ler o manifesto.
+   */
+  excludedDatabases?: ExcludedDatabasesOfService[];
 }
 
 /** "Restaurar de outro servidor": o que existe no armazenamento. */
@@ -883,7 +955,19 @@ export interface BackupTargetSettingsRequest {
   localKeep?: number;
   remoteKeep?: number;
   choices?: Record<string, boolean>;
+  /** Por servidor ("db:<serviço>"): a lista enviada SUBSTITUI a guardada; lista vazia = todos entram. */
+  excludedDatabases?: BackupExcludedDatabases;
   extraFolders?: Array<{ service: string; path: string }>;
+}
+
+/** "Fazer backup agora" / "Só o banco". */
+export interface BackupRunRequest {
+  scope?: BackupScope;
+  /**
+   * Bancos desmarcados SÓ PARA ESTA EXECUÇÃO, por servidor: a lista enviada vale no lugar da guardada para aquele
+   * servidor; servidor ausente = a escolha guardada. A configuração salva não muda.
+   */
+  excludedDatabases?: BackupExcludedDatabases;
 }
 
 /** "Padrão dos projetos" (só frequência, cópias e ligado/desligado). */

@@ -37,12 +37,15 @@ import {
   BACKUP_SCOPES,
   MAX_BACKUP_KEEP,
   MAX_BACKUP_PASSWORD_LENGTH,
+  MAX_DATABASE_NAME_LENGTH,
+  MAX_EXCLUDED_DATABASES,
+  MAX_EXCLUDED_DATABASE_SERVICES,
   type BackupApplyDefaultsRequest,
   type BackupDefaultsRequest,
   type BackupDestinationRequest,
   type BackupPasswordRequest,
   type BackupRestoreRequest,
-  type BackupScope,
+  type BackupRunRequest,
   type BackupTargetSettingsRequest,
   type BackupVerifyRequest,
   RESTORE_CHECK_FREQUENCIES,
@@ -111,6 +114,21 @@ const applyDefaultsSchema = {
   },
 } as const;
 
+/**
+ * Bancos desmarcados por servidor de banco: "db:<serviço>" → nomes (o nome vem do servidor do banco, então é
+ * texto livre; o serviço confere de novo e o nome só vai a comandos como argumento, nunca dentro do script).
+ */
+const excludedDatabasesSchema = {
+  type: "object",
+  maxProperties: MAX_EXCLUDED_DATABASE_SERVICES,
+  propertyNames: { pattern: "^db:[^\\u0000\\n/]{1,200}$" },
+  additionalProperties: {
+    type: "array",
+    maxItems: MAX_EXCLUDED_DATABASES,
+    items: { type: "string", minLength: 1, maxLength: MAX_DATABASE_NAME_LENGTH, pattern: "^[^\\u0000]+$" },
+  },
+} as const;
+
 const settingsSchema = {
   params: targetParams,
   body: {
@@ -127,6 +145,7 @@ const settingsSchema = {
         propertyNames: { maxLength: 300 },
         additionalProperties: { type: "boolean" },
       },
+      excludedDatabases: excludedDatabasesSchema,
       extraFolders: {
         type: "array",
         maxItems: 20,
@@ -171,7 +190,7 @@ const restoreSchema = {
 const runBody = {
   type: ["object", "null"],
   additionalProperties: false,
-  properties: { scope: { type: "string", enum: [...BACKUP_SCOPES] } },
+  properties: { scope: { type: "string", enum: [...BACKUP_SCOPES] }, excludedDatabases: excludedDatabasesSchema },
 } as const;
 
 const verifyBody = {
@@ -335,7 +354,14 @@ const backupsRoutes: FastifyPluginAsync = async (app) => {
   app.post(
     "/api/backups/targets/:target/run",
     { schema: { params: targetParams, body: runBody } },
-    handle((req, actor) => service.runNow(target(req), actor, (req.body as { scope?: BackupScope } | null | undefined)?.scope ?? "full")),
+    handle((req, actor) => {
+      const body = (req.body as BackupRunRequest | null | undefined) ?? {};
+      const scope = body.scope ?? "full";
+      // Sem escolha de bancos no corpo, a chamada é a de sempre (vale a escolha salva na aba Backups).
+      return body.excludedDatabases !== undefined
+        ? service.runNow(target(req), actor, scope, { excludedDatabases: body.excludedDatabases })
+        : service.runNow(target(req), actor, scope);
+    }),
   );
   app.get(
     "/api/backups/targets/:target/points",

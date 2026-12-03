@@ -25,6 +25,8 @@ import { BackupService, projectTargetId, type Archiver, type BackupServiceOption
 import type { NotificationEvent } from "../src/services/notification-service.js";
 import { RestoreReconciliation } from "../src/services/restore-reconciliation.js";
 import { removeDir } from "./helpers/tmp.js";
+import { databaseListOutput } from "./helpers/database-list.js";
+import { DATABASE_LIST_MARK } from "../src/services/backup-detect.js";
 import type { Readable } from "node:stream";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -160,6 +162,12 @@ class FakeDocker implements BackupDocker {
   failRestore: { arg: string; times: number; error?: string; skip?: number } | null = null;
   /** Resposta do execCapture da sonda de motor (script com `command -v`). */
   probeAnswer = "";
+  /** Bancos que o servidor tem (listagem do painel): PostgreSQL e MySQL/MariaDB. */
+  pgDatabases: Array<string | { name: string; size?: number | null }> = ["app", "postgres"];
+  myDatabases: Array<string | { name: string; size?: number | null }> = ["loja"];
+  /** Erro injetado na listagem de bancos. */
+  failList: string | null = null;
+  listCalls: Array<{ container: string; args: string[] }> = [];
   /** Registro das trocas do PostgreSQL (restaurar num banco novo e trocar) e das falhas injetadas. */
   swaps: Array<{ kind: "swap" | "revert" | "drop" | "fix"; args: string[] }> = [];
   swapAnswer = "swapped\n";
@@ -225,6 +233,11 @@ class FakeDocker implements BackupDocker {
       this.swaps.push({ kind: "fix", args });
       if (this.failFix) throw new Error("docker exec: contêiner reiniciando");
       return this.fixAnswer;
+    }
+    if (script.includes(DATABASE_LIST_MARK)) {
+      this.listCalls.push({ container, args });
+      if (this.failList) throw new Error(this.failList);
+      return databaseListOutput(script.includes("psql") ? this.pgDatabases : this.myDatabases);
     }
     if (script.includes("pg_database_size")) return this.spaceAnswer;
     if (script.includes("tws_new_") && script.includes("select case when")) return this.sweepAnswer;
@@ -950,8 +963,7 @@ describe("backup de projeto", () => {
   });
 
   it("nomes que colidem depois de normalizados ganham sufixo: nenhum dump ou pasta sobrescreve outro (achado 13)", async () => {
-    const capture = docker.execCapture.bind(docker);
-    docker.execCapture = async (c, script) => (script.includes("pg_database") ? "a b\na/b\na_b\nA_B\n" : capture(c, script));
+    docker.pgDatabases = ["a b", "a/b", "a_b", "A_B"];
     await service.updateTarget(
       projectTargetId("p1"),
       { extraFolders: [{ service: "web", path: "/data/x" }, { service: "web", path: "/data_x" }] },
@@ -3301,7 +3313,8 @@ process.stdin.on("end", () => {
     expect(r.warnings.join(" ")).toMatch(/incompleto/);
     expect((await service.status()).targets.find((t) => t.id === P1)!.lastSuccessAt).toBeNull();
     // erro do comando (código diferente de zero) também
-    docker.execCapture = async (c, script) => (script.includes("SAVE") ? Promise.reject(new Error("redis-cli: conexão recusada")) : "app\n");
+    docker.execCapture = async (c, script) =>
+      script.includes("SAVE") ? Promise.reject(new Error("redis-cli: conexão recusada")) : script.includes(DATABASE_LIST_MARK) ? databaseListOutput(["app"]) : "app\n";
     now += H;
     const r2 = await backup();
     expect(r2.warnings.join(" ")).toMatch(/não confirmou o SAVE \(redis-cli: conexão recusada\)/);
@@ -4203,7 +4216,8 @@ describe("restauração do banco: cópia de segurança, parada no primeiro erro 
       await service.idle();
       const done = await service.record(r.id);
       expect(done.error).toMatch(/voltou o banco ao estado de antes/);
-      expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  banco", "dump c-db  banco ATUAL"]);
+      // o dump do MySQL leva os bancos pelo nome (lidos do servidor), como argumentos
+      expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db loja banco", "dump c-db loja banco ATUAL"]);
     });
 
     it("servidor sem nenhum banco de usuário: não há estado a guardar e o erro diz isso", async () => {
@@ -4594,7 +4608,7 @@ describe("REVISÃO rodada 2: espaço, sobras, avisos e troca interrompida", () =
     const b = await backup();
     const exec = docker.execCapture.bind(docker);
     docker.execCapture = async (c, script, args = []) => {
-      if (script.includes("pg_database_size") || script.includes("select case when")) throw new Error("docker exec indisponível");
+      if (!script.includes(DATABASE_LIST_MARK) && (script.includes("pg_database_size") || script.includes("select case when"))) throw new Error("docker exec indisponível");
       return exec(c, script, args);
     };
     const r = await service.restore(projectTargetId("p1"), { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
@@ -5426,5 +5440,465 @@ describe("progresso por bytes do backup em andamento", () => {
     const rec = await service.record("velho1");
     expect(rec.status).toBe("failed");
     expect("progress" in rec).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Escolher os bancos de cada servidor (Postgres e MySQL/MariaDB)
+// ---------------------------------------------------------------------------
+
+describe("escolher os bancos de cada servidor", () => {
+  const P1 = projectTargetId("p1");
+  const MB = 1024 * 1024;
+  const GB = 1024 * MB;
+  const PASTA = () => path.join(dir, "backups", "loja");
+
+  beforeEach(() => {
+    docker.pgDatabases = [
+      { name: "app", size: 112 * MB },
+      { name: "dados_publicos", size: 11 * GB },
+    ];
+  });
+
+  const decoded = (files: Record<string, string>, name: string) => Buffer.from(files[name]!, "base64").toString();
+  async function filesOf(fileName: string): Promise<Record<string, string>> {
+    return (JSON.parse(await readFile(path.join(PASTA(), fileName), "utf8")) as { files: Record<string, string> }).files;
+  }
+  async function scheduled(id = P1) {
+    const r = await service.runNow(id, null);
+    await service.idle();
+    return service.record(r.id);
+  }
+  /** Os bancos que o dump do Postgres pediu (um pg_dump por banco; o dos papéis não tem argumento). */
+  const dumpedDatabases = () =>
+    docker.calls
+      .filter((c) => c.startsWith("execToFile c-db "))
+      .map((c) => c.slice("execToFile c-db ".length))
+      .filter(Boolean);
+  const asMysql = () => {
+    const inspect = docker.inspect.bind(docker);
+    docker.inspect = async (ids) =>
+      (await inspect(ids)).map((c) =>
+        c.Name === "/paas-loja-db-1"
+          ? { ...c, Config: { ...c.Config, Image: "mysql:8", Env: ["MYSQL_ROOT_PASSWORD=x"] }, Mounts: [{ Type: "volume", Name: "v", Source: "/x", Destination: "/var/lib/mysql" }] }
+          : c,
+      );
+  };
+
+  describe("detecção: a lista de bancos de cada servidor", () => {
+    it("lista os bancos com o tamanho de cada um (pedindo o tamanho ao servidor) e começa com todos marcados", async () => {
+      const d = await service.detectProject("p1");
+      const db = d.databases.find((x) => x.service === "db")!;
+      expect(db.databases).toEqual([
+        { name: "app", sizeBytes: 112 * MB },
+        { name: "dados_publicos", sizeBytes: 11 * GB },
+      ]);
+      expect(db.databasesError).toBeNull();
+      expect(docker.listCalls).toEqual([{ container: "c-db", args: ["sizes"] }]);
+      const view = await service.projectView("p1");
+      expect(view.excludedDatabases).toEqual({});
+      expect(view.detection!.databases[0]!.databases).toHaveLength(2);
+    });
+
+    it("servidor parado: lista null com o motivo, sem chamar o servidor; erro ao listar: null com o motivo", async () => {
+      docker.containers = [
+        { id: "c-db", name: "paas-loja-db-1", service: "db", running: false },
+        { id: "c-web", name: "paas-loja-web-1", service: "web", running: true },
+      ];
+      let db = (await service.detectProject("p1")).databases[0]!;
+      expect(db.databases).toBeNull();
+      expect(db.databasesError).toMatch(/parado/);
+      expect(docker.listCalls).toEqual([]);
+      docker.containers[0]!.running = true;
+      docker.failList = "psql: conexão recusada";
+      db = (await service.detectProject("p1")).databases[0]!;
+      expect(db.databases).toBeNull();
+      expect(db.databasesError).toMatch(/Não deu para listar os bancos deste servidor agora \(psql: conexão recusada\)/);
+    });
+
+    it("resposta fora do formato não vira lista pela metade (nenhum banco some sem ninguém escolher)", async () => {
+      const capture = docker.execCapture.bind(docker);
+      docker.execCapture = async (c, script, args = []) => (script.includes(DATABASE_LIST_MARK) ? "617070 10\nisto não é hexadecimal\n" : capture(c, script, args));
+      const db = (await service.detectProject("p1")).databases[0]!;
+      expect(db.databases).toBeNull();
+      expect(db.databasesError).toMatch(/resposta inesperada/);
+    });
+
+    it("Redis e MongoDB não têm lista (são copiados inteiros)", async () => {
+      const inspect = docker.inspect.bind(docker);
+      docker.inspect = async (ids) =>
+        (await inspect(ids)).map((c) => (c.Name === "/paas-loja-db-1" ? { ...c, Config: { ...c.Config, Image: "mongo:7", Env: [] }, Mounts: [] } : c));
+      const db = (await service.detectProject("p1")).databases[0]!;
+      expect(db.engine).toBe("mongo");
+      expect(db.databases).toBeUndefined();
+      expect(docker.listCalls).toEqual([]);
+    });
+  });
+
+  describe("configuração: guarda as EXCLUSÕES", () => {
+    it("salva, mostra e audita; lista vazia volta a incluir todos; outros servidores ficam como estavam", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos", "dados_publicos"], "db:outro": ["x"] } }, "admin");
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({ "db:db": ["dados_publicos"], "db:outro": ["x"] });
+      expect(audits.at(-1)).toMatchObject({ action: "backups.settings", detail: expect.stringContaining("bancos fora do backup (db: dados_publicos") });
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": [] } }, "admin");
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({ "db:outro": ["x"] });
+      // salvar outra coisa não mexe nas exclusões
+      await service.updateTarget(P1, { choices: { src: false } }, "admin");
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({ "db:outro": ["x"] });
+      await service.updateTarget(P1, { excludedDatabases: { "db:outro": [] } }, "admin");
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({});
+      await service.flush();
+      const stored = JSON.parse(await readFile(path.join(dir, "backups.json"), "utf8")) as { targets: Record<string, { excludedDatabases?: unknown }> };
+      expect(stored.targets[P1]!.excludedDatabases).toBeUndefined();
+    });
+
+    it.each([
+      ["objeto que não é por servidor", []],
+      ["chave sem db:", { db: ["x"] }],
+      ["chave com barra", { "db:a/b": ["x"] }],
+      ["lista que não é lista", { "db:db": "dados_publicos" }],
+      ["nome vazio", { "db:db": [""] }],
+      ["nome longo demais", { "db:db": ["x".repeat(129)] }],
+      ["nome com caractere nulo", { "db:db": ["a\0b"] }],
+      ["nome que não é texto", { "db:db": [42] }],
+      ["bancos demais", { "db:db": Array.from({ length: 501 }, (_, i) => `b${i}`) }],
+      ["servidores demais", Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`db:s${i}`, ["x"]]))],
+    ])("recusa %s com 400 invalid_excluded_databases e não guarda nada", async (_caso, value) => {
+      await expect(service.updateTarget(P1, { excludedDatabases: value as never }, "admin")).rejects.toMatchObject({ statusCode: 400, code: "invalid_excluded_databases" });
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({});
+    });
+
+    it("no limite: 128 caracteres e 500 bancos por servidor são aceitos", async () => {
+      const names = Array.from({ length: 500 }, (_, i) => `b${i}`.padEnd(128, "x"));
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": names } }, "admin");
+      expect((await service.projectView("p1")).excludedDatabases["db:db"]).toHaveLength(500);
+    });
+
+    it("configuração antiga (sem o campo) vale como tudo incluído", async () => {
+      await writeFile(
+        path.join(dir, "backups.json"),
+        JSON.stringify({ targets: { [P1]: { enabled: true, frequencyHours: 24, localKeep: 2, remoteKeep: 5, lastSlot: null, enabledSince: "2026-10-01T00:00:00Z", choices: {}, extraFolders: [], lastSuccessAt: null, lastRemoteVerifiedAt: null, lastStaleNoticeAt: null } } }),
+      );
+      service = build();
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({});
+      const r = await scheduled();
+      expect(r.status).toBe("success");
+      expect(dumpedDatabases()).toEqual(["app", "dados_publicos"]);
+      expect(r.excludedDatabases).toBeUndefined();
+    });
+  });
+
+  describe("backup automático", () => {
+    it("o banco desmarcado fica de fora; os papéis entram; registra 'fora, por escolha' sem virar incompleto", async () => {
+      await connect();
+      await service.updateTarget(P1, { localKeep: 1, excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const r = await scheduled();
+      expect(r).toMatchObject({ status: "success", warnings: [], excludedDatabases: [{ service: "db", names: ["dados_publicos"] }] });
+      expect(dumpedDatabases()).toEqual(["app"]);
+      expect(r.steps.map((s) => s.label)).toContain("Fora deste backup, por escolha: db/dados_publicos");
+      const files = await filesOf(r.fileName!);
+      expect(Object.keys(files).filter((f) => f.startsWith("bancos/")).sort()).toEqual(["bancos/db/_papeis.sql", "bancos/db/app.sql"]);
+      const manifest = JSON.parse(decoded(files, "manifesto.json")) as { excludedDatabases: unknown; items: Array<{ databases?: Array<{ name: string }> }> };
+      expect(manifest.excludedDatabases).toEqual([{ service: "db", names: ["dados_publicos"] }]);
+      expect(manifest.items[0]!.databases!.map((d) => d.name)).toEqual(["app"]);
+      expect(decoded(files, "LEIA-ME.txt")).toMatch(/Ficaram de fora deste backup, por escolha[\s\S]*serviço db: dados_publicos/);
+      // não é incompleto: conta como último completo, não alerta e substitui as cópias anteriores na retenção
+      expect((await service.status()).targets.find((t) => t.id === P1)!.lastSuccessAt).not.toBeNull();
+      expect(notices.filter((n) => n.kind === "backup_failed")).toEqual([]);
+      now += 24 * H;
+      const r2 = await scheduled();
+      expect(r2.status).toBe("success");
+      expect(await readdir(PASTA())).toEqual([r2.fileName]);
+      // o ponto de restauração sabe o que ficou de fora (local e externo)
+      const points = await service.points(P1);
+      expect(points[0]).toMatchObject({ fileName: r2.fileName, excludedDatabases: [{ service: "db", names: ["dados_publicos"] }] });
+    });
+
+    it("espaço em disco: o banco desmarcado não conta na conta de espaço (só os que entram)", async () => {
+      // o volume de dados do Postgres tem 11 GB (quase tudo do dados_publicos); a VPS tem 20 GB livres de 100 GB
+      docker.sizes = async (items: Array<{ id: string }>) => ({
+        sizes: Object.fromEntries(items.map((i) => [i.id, i.id === "mnt:db:/var/lib/postgresql/data" ? 11 * GB : 1000])),
+        files: new Set<string>(),
+      });
+      free = 20 * GB;
+      const sem = await scheduled();
+      expect(sem.status).toBe("failed");
+      expect(sem.error).toMatch(/espaço/i);
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      now += 24 * H;
+      const com = await scheduled();
+      expect(com.status).toBe("success");
+      // tamanho desconhecido de algum banco: volta à conta pelo volume inteiro (como antes)
+      docker.pgDatabases = [{ name: "app", size: null }, { name: "dados_publicos", size: 11 * GB }];
+      now += 24 * H;
+      expect((await scheduled()).status).toBe("failed");
+    });
+
+    it("um banco criado depois de salva a escolha entra sozinho", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      docker.pgDatabases = ["app", "dados_publicos", "relatorios"];
+      const r = await scheduled();
+      expect(dumpedDatabases()).toEqual(["app", "relatorios"]);
+      expect(r.excludedDatabases).toEqual([{ service: "db", names: ["dados_publicos"] }]);
+    });
+
+    it("nome desmarcado que não existe mais no servidor não aparece como 'fora' e não muda nada", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["apagado_ha_tempo"] } }, "admin");
+      const r = await scheduled();
+      expect(dumpedDatabases()).toEqual(["app", "dados_publicos"]);
+      expect(r.excludedDatabases).toBeUndefined();
+    });
+
+    it("todos os bancos de um servidor desmarcados = servidor desmarcado (nem papéis, nem dump), com aviso no registro", async () => {
+      await service.detectProject("p1");
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["app", "dados_publicos"] } }, "admin");
+      const r = await scheduled();
+      expect(r.status).toBe("success");
+      expect(docker.calls.filter((c) => c.startsWith("execToFile c-db"))).toEqual([]);
+      expect(r.steps.map((s) => s.label)).toContain("Todos os bancos de db estão desmarcados: o servidor ficou fora deste backup");
+      expect(r.excludedDatabases).toEqual([{ service: "db", names: ["app", "dados_publicos"] }]);
+      expect(Object.keys(await filesOf(r.fileName!)).some((f) => f.startsWith("bancos/"))).toBe(false);
+    });
+
+    it("todos desmarcados e nada mais marcado: o agendado desliga o automático, como com o servidor desmarcado", async () => {
+      await service.updateTarget(P1, { choices: { "mnt:web:/app/uploads": false }, excludedDatabases: { "db:db": ["app", "dados_publicos"] } }, "admin");
+      const r = await scheduled();
+      expect(r.status).toBe("warning");
+      expect(r.warnings.join(" ")).toMatch(/Nada marcado para o backup/);
+      expect((await service.projectView("p1")).target.enabled).toBe(false);
+    });
+
+    it("lista desconhecida na detecção e tudo desmarcado na hora do dump: o servidor fica fora do mesmo jeito", async () => {
+      // a detecção do backup não consegue listar; a listagem do dump (sem tamanho) responde
+      const capture = docker.execCapture.bind(docker);
+      docker.execCapture = async (c, script, args = []) => (script.includes(DATABASE_LIST_MARK) && args[0] === "sizes" ? Promise.reject(new Error("tempo esgotado")) : capture(c, script, args));
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["app", "dados_publicos"] } }, "admin");
+      const r = await scheduled();
+      expect(r.status).toBe("success");
+      expect(dumpedDatabases()).toEqual([]);
+      expect(r.excludedDatabases).toEqual([{ service: "db", names: ["app", "dados_publicos"] }]);
+      // e sem mais nada marcado: mesmo caso de "nada marcado"
+      await service.updateTarget(P1, { choices: { "mnt:web:/app/uploads": false } }, "admin");
+      now += 24 * H;
+      const r2 = await scheduled();
+      expect(r2.warnings.join(" ")).toMatch(/Nada marcado para o backup/);
+    });
+
+    it("servidor desmarcado na escolha antiga continua fora, sem 'fora por escolha' de bancos", async () => {
+      await service.updateTarget(P1, { choices: { "db:db": false }, excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const r = await scheduled();
+      expect(dumpedDatabases()).toEqual([]);
+      expect(r.excludedDatabases).toBeUndefined();
+    });
+  });
+
+  describe("backup manual com escolha só desta vez", () => {
+    it("a escolha da janela vale só para esta execução; a salva não muda", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const pedido = await service.runNow(P1, "admin", "full", { excludedDatabases: { "db:db": [] } });
+      await service.idle();
+      const r = await service.record(pedido.id);
+      expect(r.status).toBe("success");
+      expect(dumpedDatabases()).toEqual(["app", "dados_publicos"]);
+      expect(r.excludedDatabases).toBeUndefined();
+      expect(r.steps.map((s) => s.label)).toContain("Bancos escolhidos só para este backup (a escolha salva na aba Backups não mudou)");
+      expect(audits.at(-1)).toMatchObject({ action: "backups.run", detail: expect.stringContaining("com bancos escolhidos só para este backup") });
+      expect((await service.projectView("p1")).excludedDatabases).toEqual({ "db:db": ["dados_publicos"] });
+      // o próximo (sem escolha) volta à salva
+      docker.calls = [];
+      now += H;
+      await backup();
+      expect(dumpedDatabases()).toEqual(["app"]);
+    });
+
+    it("só do banco com escolha: deixa de fora o desmarcado; tudo desmarcado = 400 no_databases, nada na fila", async () => {
+      const pedido = await service.runNow(P1, "admin", "database", { excludedDatabases: { "db:db": ["app"] } });
+      await service.idle();
+      const r = await service.record(pedido.id);
+      expect(r).toMatchObject({ status: "success", scope: "database", excludedDatabases: [{ service: "db", names: ["app"] }] });
+      expect(dumpedDatabases()).toEqual(["dados_publicos"]);
+      const antes = (await service.status()).history.length;
+      await expect(service.runNow(P1, "admin", "database", { excludedDatabases: { "db:db": ["app", "dados_publicos"] } })).rejects.toMatchObject({
+        statusCode: 400,
+        code: "no_databases",
+        message: expect.stringMatching(/Todos os bancos dos servidores marcados estão desmarcados/),
+      });
+      // a escolha SALVA com tudo desmarcado também
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["app", "dados_publicos"] } }, "admin");
+      await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 400, code: "no_databases" });
+      expect((await service.status()).history).toHaveLength(antes);
+    });
+
+    it("escolha inválida é 400 antes de entrar na fila; painel e e-mail não têm escolha de bancos", async () => {
+      await expect(service.runNow(P1, "admin", "full", { excludedDatabases: { "db:db": ["x".repeat(200)] } })).rejects.toMatchObject({ statusCode: 400, code: "invalid_excluded_databases" });
+      await expect(service.runNow("panel", "admin", "full", { excludedDatabases: {} })).rejects.toMatchObject({ statusCode: 400, code: "invalid_excluded_databases" });
+      expect((await service.status()).history).toHaveLength(0);
+    });
+
+    it("pedido repetido enquanto espera na fila: vale a última escolha; um que já roda segue com a sua", async () => {
+      // segura o primeiro backup (do painel) no envio para os do projeto ficarem na fila
+      await connect();
+      let release!: () => void;
+      storage.gate = new Promise((res) => (release = res));
+      const painel = await service.runNow("panel", "admin");
+      const a = await service.runNow(P1, "admin", "full", { excludedDatabases: { "db:db": ["app"] } });
+      const b = await service.runNow(P1, "admin", "full", { excludedDatabases: { "db:db": ["dados_publicos"] } });
+      expect(b.id).toBe(a.id);
+      release();
+      await service.idle();
+      expect((await service.record(painel.id)).status).not.toBe("queued");
+      expect((await service.record(a.id)).excludedDatabases).toEqual([{ service: "db", names: ["dados_publicos"] }]);
+    });
+  });
+
+  describe("restauração de um backup sem alguns bancos", () => {
+    it("restaura só o que o backup tem; não apaga nem mexe no banco que ficou de fora; a cópia de segurança leva só o restaurado", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const b = await scheduled();
+      docker.calls = [];
+      docker.dbInput = [];
+      docker.swaps = [];
+      const r = await service.restore(P1, { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      const done = await service.record(r.id);
+      expect(done.status).toBe("success");
+      // só o app (e os papéis) chegam ao servidor; nenhuma troca, cópia ou DROP do dados_publicos
+      expect(docker.dbInput.map((d) => d.args[0] ?? "(papéis)")).toEqual(["(papéis)", "app"]);
+      expect(docker.swaps.every((s) => !s.args.includes("dados_publicos"))).toBe(true);
+      // cópia de segurança: só o banco que a restauração sobrescreve
+      expect(dumpedDatabases()).toEqual(["app"]);
+      expect(done.steps.map((s) => s.label)).toContain("Este backup não tem db/dados_publicos (ficaram de fora por escolha quando ele foi feito): esses bancos não são tocados");
+      expect(done.excludedDatabases).toEqual([{ service: "db", names: ["dados_publicos"] }]);
+    });
+
+    it("espaço da cópia de segurança: conta só os bancos que o backup traz (o de fora não é copiado)", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const b = await scheduled();
+      docker.sizes = async (items: Array<{ id: string }>) => ({
+        sizes: Object.fromEntries(items.map((i) => [i.id, i.id === "mnt:db:/var/lib/postgresql/data" ? 11 * GB : 1000])),
+        files: new Set<string>(),
+      });
+      free = 12 * GB;
+      const r = await service.restore(P1, { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r.id)).status).toBe("success");
+      // backup com o servidor inteiro: a conta é pelo volume (11 GB), e 12 GB livres de 100 GB não bastam
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": [] } }, "admin");
+      now += 24 * H;
+      free = 50 * GB;
+      const inteiro = await scheduled();
+      free = 12 * GB;
+      const r2 = await service.restore(P1, { fileName: inteiro.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r2.id)).error).toMatch(/A restauração NÃO começou[\s\S]*Espaço em disco insuficiente/);
+    });
+
+    it("backup de outro servidor (a cópia externa sem registro aqui) também avisa ao ler o manifesto", async () => {
+      await connect();
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const b = await scheduled();
+      // painel novo: só o armazenamento conhece o backup
+      await service.flush();
+      const stored = JSON.parse(await readFile(path.join(dir, "backups.json"), "utf8")) as { checks: Record<string, unknown> };
+      stored.checks = {};
+      await writeFile(path.join(dir, "backups.json"), JSON.stringify(stored));
+      await rm(PASTA(), { recursive: true, force: true });
+      service = build();
+      const ponto = (await service.points(P1)).find((p) => p.fileName === b.fileName)!;
+      expect(ponto.remote).toBe(true);
+      expect(ponto.excludedDatabases).toBeUndefined();
+      const r = await service.restore(P1, { fileName: b.fileName!, source: "remote", confirm: "Loja" }, "admin");
+      await service.idle();
+      const done = await service.record(r.id);
+      expect(done.status).toBe("success");
+      expect(done.steps.map((s) => s.label).join("\n")).toMatch(/Este backup não tem db\/dados_publicos/);
+    });
+
+    it("backup antigo (manifesto sem a informação nova) restaura como antes: todos os bancos do arquivo", async () => {
+      const b = await scheduled();
+      const files = await filesOf(b.fileName!);
+      const manifest = JSON.parse(decoded(files, "manifesto.json")) as Record<string, unknown>;
+      expect(manifest.excludedDatabases).toBeUndefined();
+      docker.dbInput = [];
+      const r = await service.restore(P1, { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r.id)).status).toBe("success");
+      expect(docker.dbInput.map((d) => d.args[0] ?? "(papéis)")).toEqual(["(papéis)", "app", "dados_publicos"]);
+    });
+  });
+
+  describe("MySQL/MariaDB: um arquivo com os bancos escolhidos", () => {
+    beforeEach(() => {
+      asMysql();
+      docker.myDatabases = ["loja", "dados_publicos"];
+    });
+
+    it("o dump leva só os bancos marcados, pelo nome; o manifesto diz quais", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const r = await scheduled();
+      expect(r).toMatchObject({ status: "success", excludedDatabases: [{ service: "db", names: ["dados_publicos"] }] });
+      expect(docker.calls.filter((c) => c.startsWith("execToFile c-db"))).toEqual(["execToFile c-db loja"]);
+      const files = await filesOf(r.fileName!);
+      const manifest = JSON.parse(decoded(files, "manifesto.json")) as { items: Array<{ databaseNames?: string[]; file?: string }> };
+      expect(manifest.items[0]).toMatchObject({ databaseNames: ["loja"], file: "bancos/db.sql" });
+      expect(decoded(files, "LEIA-ME.txt")).toMatch(/Bancos: loja\./);
+    });
+
+    it("restaurar: a cópia de segurança leva só os bancos do arquivo; backup antigo (sem a lista) leva todos, como antes", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const b = await scheduled();
+      docker.calls = [];
+      let r = await service.restore(P1, { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r.id)).status).toBe("success");
+      expect(docker.calls.filter((c) => c.startsWith("execToFile c-db"))).toEqual(["execToFile c-db loja"]);
+
+      // backup de antes desta opção: arquivo com o servidor inteiro e manifesto sem databaseNames
+      const files = await filesOf(b.fileName!);
+      const manifest = JSON.parse(decoded(files, "manifesto.json")) as { items: Array<Record<string, unknown>>; excludedDatabases?: unknown };
+      delete manifest.items[0]!.databaseNames;
+      delete manifest.excludedDatabases;
+      files["manifesto.json"] = Buffer.from(JSON.stringify(manifest)).toString("base64");
+      const antigo = "2026-10-01_03-00.7z";
+      await writeFile(path.join(PASTA(), antigo), JSON.stringify({ password: null, files }));
+      docker.calls = [];
+      r = await service.restore(P1, { fileName: antigo, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r.id)).status).toBe("success");
+      expect(docker.calls.filter((c) => c.startsWith("execToFile c-db"))).toEqual(["execToFile c-db loja,dados_publicos"]);
+    });
+
+    it("servidor MySQL vazio continua falhando com 'nenhum banco para copiar' (como antes)", async () => {
+      docker.myDatabases = [];
+      const r = await backup();
+      expect(r.status).toBe("failed");
+      expect(r.error).toMatch(/nenhum banco para copiar/);
+    });
+  });
+
+  describe("segurança: o nome do banco é dado de fora", () => {
+    const NOMES = ["x'; DROP DATABASE app; --", "--result-file=/tmp/x", "host=evil.example.com dbname=app", "../../etc", "a\nb", "$(id)"];
+
+    it("vai só como argumento (nunca dentro do script) e o nome do arquivo no .7z só tem caracteres seguros", async () => {
+      docker.pgDatabases = ["app", ...NOMES];
+      const scripts: string[] = [];
+      const toFile = docker.execToFile.bind(docker);
+      docker.execToFile = async (c, script, args, out, opts) => {
+        scripts.push(script);
+        return toFile(c, script, args, out, opts);
+      };
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": [NOMES[0]!] } }, "admin");
+      const r = await scheduled();
+      expect(r.status).toBe("success");
+      for (const s of scripts) for (const n of NOMES) expect(s).not.toContain(n);
+      const files = Object.keys(await filesOf(r.fileName!)).filter((f) => f.startsWith("bancos/"));
+      for (const f of files) {
+        expect(f).toMatch(/^bancos\/db\/[A-Za-z0-9._-]+$/);
+        expect(f.split("/").some((seg) => seg === "." || seg === "..")).toBe(false);
+      }
+      expect(r.excludedDatabases).toEqual([{ service: "db", names: [NOMES[0]] }]);
+      // o pg_dump recebe o nome como conninfo entre aspas (nunca solto em -d)
+      expect(scripts.find((s) => s.includes("pg_dump -U"))).toMatch(/pg_dump -U "\$U" -d "\$CONNDB"/);
+    });
   });
 });
