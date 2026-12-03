@@ -1449,8 +1449,8 @@ export class MailService {
   }
 
   /**
-   * O Stalwart v0.11.8 só passa a assinar com uma chave DKIM nova depois de
-   * reiniciar: GET /api/reload não a carrega (conferido em Docker real,
+   * O Stalwart (v0.11.8 e v0.15.5) só passa a assinar com uma chave DKIM nova depois
+   * de reiniciar: GET /api/reload não a carrega (conferido em Docker real,
    * packages/mailer/tests/stalwart-deliverability.integration.test.ts: sem o
    * reinício a mensagem sai SEM DKIM-Signature). Por isso cadastrar um domínio
    * ou adotar um que já tem chave criada agora reinicia o servidor (alguns
