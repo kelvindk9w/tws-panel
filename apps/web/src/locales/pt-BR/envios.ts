@@ -26,7 +26,7 @@ export default {
   "hint.unknownUser": "O endereço não existe: pare de enviar para ele.",
   // QueueSection
   "queue.title": "Fila agora",
-  "queue.desc": "Mensagens que o servidor ainda está tentando entregar. Ele tenta de novo sozinho por até 5 dias; só use os botões quando precisar.",
+  "queue.desc": "Mensagens que o servidor ainda está tentando entregar. Ele tenta de novo sozinho por até 3 dias; só use os botões quando precisar.",
   "queue.confirm.retry.question": "\"Tentar agora\" manda a mensagem de novo agora mesmo. Se o destino recusar outra vez, o servidor de e-mail continua tentando sozinho (até mais 10 vezes) antes de dar a mensagem como não entregue e avisar o remetente.",
   "queue.confirm.retry.yes": "Sim, tentar agora",
   "queue.confirm.cancel.question": "A mensagem sai da fila e não será enviada. O remetente não recebe aviso.",

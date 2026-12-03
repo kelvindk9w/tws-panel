@@ -204,6 +204,14 @@ describe("Envios — fila agora", () => {
     expect(within(item).getByText("Adiada")).toBeInTheDocument();
   });
 
+  it("explica que o servidor tenta sozinho por até 3 dias (prazo da versão atual do servidor de e-mail)", async () => {
+    mockApi(() => undefined);
+    renderPage();
+    await screen.findByTestId(`queue-${ID}`);
+    expect(screen.getByText(/tenta de novo sozinho por até 3 dias/)).toBeInTheDocument();
+    expect(screen.queryByText(/5 dias/)).not.toBeInTheDocument();
+  });
+
   it("Tentar agora pede confirmação explicando o que acontece se o destino recusar de novo, e chama a API com o id inteiro", async () => {
     const fetchMock = mockApi((url, init) =>
       init?.method === "POST" && url.endsWith("/retry") ? { status: 200, body: { ok: true, message: "Tentando entregar agora." } } : undefined,

@@ -26,7 +26,7 @@ export default {
   "hint.unknownUser": "The address doesn't exist: stop sending to it.",
   // QueueSection
   "queue.title": "Queue now",
-  "queue.desc": "Messages the server is still trying to deliver. It retries on its own for up to 5 days; only use these buttons when you need to.",
+  "queue.desc": "Messages the server is still trying to deliver. It retries on its own for up to 3 days; only use these buttons when you need to.",
   "queue.confirm.retry.question": "\"Retry now\" sends the message again right away. If the destination rejects it again, the mail server keeps trying on its own (up to 10 more times) before marking it as undelivered and notifying the sender.",
   "queue.confirm.retry.yes": "Yes, retry now",
   "queue.confirm.cancel.question": "The message is removed from the queue and won't be sent. The sender isn't notified.",

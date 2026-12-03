@@ -196,8 +196,8 @@ Duas observações de implementação, conferidas no código:
   aquecimento exige reiniciar o contêiner (uma vez por etapa é aceitável). Alternativa não
   testada: gravar essas chaves pela API de configurações e chamar `/api/reload`.
 - **Limite não descarta:** quando um limitador de saída barra, a mensagem fica com "falha
-  temporária (rate limited)" e nova tentativa marcada; só expira depois de
-  `queue.schedule.expire` (5 dias).
+  temporária (rate limited)" e nova tentativa marcada; só expira depois do prazo da fila
+  (5 dias na v0.11; 3 dias na v0.15.5, `queue.schedule.remote.expire = 3d`).
 
 ### 3.3 "Score de entregabilidade" para a página E-mail
 
