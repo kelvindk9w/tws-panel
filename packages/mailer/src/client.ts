@@ -423,11 +423,11 @@ export class StalwartClient {
   }
 
   /**
-   * "Tentar agora": PATCH /api/queue/messages/{id}. ATENÇÃO (conferido no
-   * código da v0.11.8 e num Stalwart real): além de marcar a tentativa para
-   * agora, o Stalwart encurta o prazo da mensagem para 10 s depois. Se essa
-   * tentativa falhar de novo, ele desiste e devolve o aviso de falha ao
-   * remetente. Por isso a página chama de "última tentativa".
+   * "Tentar agora": PATCH /api/queue/messages/{id}. Marca a tentativa de cada
+   * destinatário pendente para agora e, se o prazo dele ainda não venceu, troca
+   * o prazo por "mais 10 tentativas" (v0.15.5, crates/http/src/management/
+   * queue.rs → QueueExpiry::Attempts(retry + 10)). Na v0.11 era diferente: o
+   * prazo caía para 10 s e a tentativa era a última.
    * true = havia domínio pendente para tentar.
    */
   async retryQueuedMessage(id: string): Promise<boolean> {

@@ -204,14 +204,14 @@ describe("Envios — fila agora", () => {
     expect(within(item).getByText("Adiada")).toBeInTheDocument();
   });
 
-  it("Tentar agora pede confirmação explicando que é a última tentativa, e chama a API com o id inteiro", async () => {
+  it("Tentar agora pede confirmação explicando o que acontece se o destino recusar de novo, e chama a API com o id inteiro", async () => {
     const fetchMock = mockApi((url, init) =>
       init?.method === "POST" && url.endsWith("/retry") ? { status: 200, body: { ok: true, message: "Tentando entregar agora." } } : undefined,
     );
     renderPage();
     const item = await screen.findByTestId(`queue-${ID}`);
     await userEvent.click(within(item).getByRole("button", { name: "Tentar agora" }));
-    expect(within(item).getByText(/última tentativa/i)).toBeInTheDocument();
+    expect(within(item).getByText(/continua tentando sozinho \(até mais 10 vezes\)/i)).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/retry"))).toBe(false);
     await userEvent.click(within(item).getByRole("button", { name: "Sim, tentar agora" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u) === `/api/mail/envios/queue/${ID}/retry`)).toBe(true));
