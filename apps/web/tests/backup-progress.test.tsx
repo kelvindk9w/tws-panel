@@ -22,8 +22,11 @@ vi.mock("@/lib/api", async (importOriginal) => {
 import { setLocale } from "@/i18n/core";
 import { ApiRequestError } from "@/lib/api";
 import {
+  BACKUP_PROGRESS_MAX_BACKOFF_MS,
+  BACKUP_PROGRESS_MAX_FAILURES,
   BACKUP_PROGRESS_POLL_MS,
   BackupProgressBar,
+  backupProgressDelay,
   formatEta,
   formatProgressBytes,
   isRunningBackup,
@@ -139,13 +142,27 @@ describe("formatação pelo idioma", () => {
   });
 });
 
+describe("recuo da consulta", () => {
+  it("1,5 s sem falha, dobra a cada falha seguida e para em 30 s", () => {
+    expect(backupProgressDelay(0)).toBe(1_500);
+    expect(backupProgressDelay(-1)).toBe(1_500);
+    expect(backupProgressDelay(1)).toBe(3_000);
+    expect(backupProgressDelay(2)).toBe(6_000);
+    expect(backupProgressDelay(4)).toBe(24_000);
+    expect(backupProgressDelay(5)).toBe(BACKUP_PROGRESS_MAX_BACKOFF_MS);
+    expect(backupProgressDelay(50)).toBe(30_000);
+  });
+});
+
 describe("fase e registro", () => {
-  it("cada fase tem um nome; a compactação com a cópia externa sendo enviada é a cifra", () => {
-    expect(progressPhase({ remote: "none" }, { phase: "dump" })).toBe("dump");
-    expect(progressPhase({ remote: "none" }, { phase: "compress" })).toBe("compress");
-    expect(progressPhase({ remote: "uploading" }, { phase: "compress" })).toBe("encrypt");
-    expect(progressPhase({ remote: "uploading" }, { phase: "upload" })).toBe("upload");
-    expect(progressPhase({ remote: "uploaded" }, { phase: "verify" })).toBe("verify");
+  it("cada fase tem um nome; a compactação com a cópia externa CIFRADA sendo enviada é a cifra", () => {
+    expect(progressPhase({ remote: "none", remoteEncrypted: false }, { phase: "dump" })).toBe("dump");
+    expect(progressPhase({ remote: "none", remoteEncrypted: false }, { phase: "compress" })).toBe("compress");
+    expect(progressPhase({ remote: "uploading", remoteEncrypted: true }, { phase: "compress" })).toBe("encrypt");
+    // sem cifra não há segunda compactação: com o envio já marcado, continua sendo "Compactando"
+    expect(progressPhase({ remote: "uploading", remoteEncrypted: false }, { phase: "compress" })).toBe("compress");
+    expect(progressPhase({ remote: "uploading", remoteEncrypted: true }, { phase: "upload" })).toBe("upload");
+    expect(progressPhase({ remote: "uploaded", remoteEncrypted: true }, { phase: "verify" })).toBe("verify");
   });
 
   it("só backup rodando conta (não na fila, terminado, restauração nem conferência)", () => {
@@ -209,6 +226,25 @@ describe("BackupProgressBar", () => {
 
     rerender(<BackupProgressBar record={{ ...second, progress: progress({ phase: "upload", bytesDone: 0, bytesTotal: 38 * MB }) }} />);
     expect(screen.getByTestId("backup-progress-phase")).toHaveTextContent("Enviando para a cópia externa");
+  });
+
+  it("backup sem cifra com o envio já marcado (hash e listagem do destino): a compactação continua 'Compactando'", () => {
+    render(
+      <BackupProgressBar
+        record={record({
+          remote: "uploading",
+          remoteEncrypted: false,
+          steps: [
+            { label: "Compactar (.7z)", status: "done" },
+            { label: "Enviar para o armazenamento externo", status: "running" },
+          ],
+          progress: progress({ phase: "compress", bytesDone: 40 * MB, bytesTotal: 40 * MB }),
+        })}
+      />,
+    );
+    expect(screen.getByTestId("backup-progress-phase")).toHaveTextContent(/^Compactando$/);
+    expect(screen.getByTestId("backup-progress")).toHaveAttribute("data-phase", "compress");
+    expect(screen.queryByText(/cifrando/i)).toBeNull();
   });
 
   it("total conhecido: barra determinada com porcentagem, bytes, taxa e previsão", () => {
@@ -470,15 +506,64 @@ describe("aba Backups do projeto: consulta a cada 1,5 s", () => {
     expect(count("GET /api/backups/records/r1")).toBe(1);
   });
 
-  it("outra falha na consulta não recarrega nem para: tenta de novo no próximo intervalo", async () => {
-    recordReplies = [new ApiRequestError(500, "internal", "erro"), record({ progress: progress({ bytesDone: 3 * GB, bytesTotal: 4 * GB }) })];
+  it("falha que não é 404: não recarrega e recua (3 s, 6 s, 12 s); o primeiro sucesso volta a 1,5 s", async () => {
+    const fail = () => new ApiRequestError(429, "rate_limited", "Muitas requisições.");
+    recordReplies = [fail(), fail(), fail(), record({ progress: progress({ bytesDone: 3 * GB, bytesTotal: 4 * GB }) })];
+    renderProject();
+    await flush();
+    await flush(BACKUP_PROGRESS_POLL_MS); // 1ª falha
+    expect(count("GET /api/backups/records/r1")).toBe(1);
+    expect(count("GET /api/backups/projects/p1")).toBe(1);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+    for (const [n, wait] of [
+      [2, 3_000],
+      [3, 6_000],
+      [4, 12_000],
+    ] as const) {
+      await flush(wait - 1);
+      expect(count("GET /api/backups/records/r1")).toBe(n - 1);
+      await flush(1);
+      expect(count("GET /api/backups/records/r1")).toBe(n);
+    }
+    // a 4ª consulta deu certo: a barra anda e o ritmo volta a 1,5 s
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "75");
+    await flush(BACKUP_PROGRESS_POLL_MS);
+    expect(count("GET /api/backups/records/r1")).toBe(5);
+    await flush(BACKUP_PROGRESS_POLL_MS);
+    expect(count("GET /api/backups/records/r1")).toBe(6);
+    // nada disso recarregou a aba nem ligou a consulta de 3 s
+    expect(count("GET /api/backups/projects/p1")).toBe(1);
+  });
+
+  it("5 falhas seguidas: para de consultar o registro e devolve a aba à consulta de 3 s", async () => {
+    recordReplies = [new ApiRequestError(503, "unavailable", "fora")];
+    renderProject();
+    await flush();
+    // 1,5 s + 3 + 6 + 12 + 24: cinco falhas
+    for (const wait of [BACKUP_PROGRESS_POLL_MS, 3_000, 6_000, 12_000, 24_000]) await flush(wait);
+    expect(count("GET /api/backups/records/r1")).toBe(BACKUP_PROGRESS_MAX_FAILURES);
+    expect(count("GET /api/backups/projects/p1")).toBe(1);
+    // a aba volta a se atualizar sozinha, a cada 3 s, e o registro não é mais consultado
+    await flush(3_000);
+    expect(count("GET /api/backups/projects/p1")).toBe(2);
+    await flush(3_000);
+    expect(count("GET /api/backups/projects/p1")).toBe(3);
+    await flush(60_000);
+    expect(count("GET /api/backups/records/r1")).toBe(BACKUP_PROGRESS_MAX_FAILURES);
+    // a barra segue com o que a consulta da aba traz
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
+  });
+
+  it("falha sem resposta do servidor (rede) conta como falha e recua do mesmo jeito", async () => {
+    recordReplies = [new TypeError("Failed to fetch"), record({ progress: progress({ bytesDone: 2 * GB, bytesTotal: 4 * GB }) })];
     renderProject();
     await flush();
     await flush(BACKUP_PROGRESS_POLL_MS);
-    expect(count("GET /api/backups/projects/p1")).toBe(1);
-    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
     await flush(BACKUP_PROGRESS_POLL_MS);
-    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "75");
+    expect(count("GET /api/backups/records/r1")).toBe(1);
+    await flush(3_000 - BACKUP_PROGRESS_POLL_MS);
+    expect(count("GET /api/backups/records/r1")).toBe(2);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
   });
 
   it("para com a aba oculta e consulta na hora ao voltar", async () => {

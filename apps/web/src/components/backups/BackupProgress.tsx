@@ -6,9 +6,10 @@
  * O servidor atualiza o progresso no máximo a cada 500 ms; os bytes são da
  * FASE atual (voltam a zero quando a fase muda). Com a cópia externa cifrada,
  * a compactação roda duas vezes: a segunda já faz parte de "Cifrar e enviar"
- * (record.remote = "uploading") e aparece com o nome dessa etapa.
+ * (record.remote = "uploading" com record.remoteEncrypted = true) e aparece
+ * com o nome dessa etapa.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { backupProgressFraction, type BackupProgress, type BackupRecord } from "@paas/core";
 import { formatNumber, t, useI18n, type Key } from "@/i18n";
 import { apiFetch, ApiRequestError } from "@/lib/api";
@@ -65,10 +66,13 @@ const PHASE_TEXT: Record<PhaseKey, Key> = {
 
 /**
  * Nome da fase. A segunda compactação da cópia cifrada roda depois de a etapa
- * "Cifrar e enviar" começar (remote = "uploading"): é a cifra, não a cópia da VPS.
+ * "Cifrar e enviar" começar (remote = "uploading" e remoteEncrypted = true,
+ * gravados juntos): é a cifra, não a cópia da VPS. Sem cifra não há segunda
+ * compactação; uma leitura de "compress" com o envio já marcado (o servidor
+ * ainda calcula o hash e lista o destino) continua sendo "Compactando".
  */
-export function progressPhase(record: Pick<BackupRecord, "remote">, progress: Pick<BackupProgress, "phase">): PhaseKey {
-  if (progress.phase === "compress" && record.remote === "uploading") return "encrypt";
+export function progressPhase(record: Pick<BackupRecord, "remote" | "remoteEncrypted">, progress: Pick<BackupProgress, "phase">): PhaseKey {
+  if (progress.phase === "compress" && record.remote === "uploading" && record.remoteEncrypted === true) return "encrypt";
   return progress.phase;
 }
 
@@ -144,24 +148,32 @@ export function BackupProgressBar({ record, className }: { record: BackupRecord 
   );
 }
 
-const POLL_SCHEDULE: readonly RefreshPhase[] = [{ untilMs: Infinity, everyMs: BACKUP_PROGRESS_POLL_MS }];
+/** Recuo máximo entre consultas depois de falhas seguidas. */
+export const BACKUP_PROGRESS_MAX_BACKOFF_MS = 30_000;
+/** Falhas seguidas (fora o 404) até a barra desistir e devolver a tela à consulta dela. */
+export const BACKUP_PROGRESS_MAX_FAILURES = 5;
+
+/** Intervalo depois de `failures` falhas seguidas: 1,5 s sem falha, dobrando a cada uma, até 30 s. */
+export function backupProgressDelay(failures: number): number {
+  if (failures <= 0) return BACKUP_PROGRESS_POLL_MS;
+  return Math.min(BACKUP_PROGRESS_MAX_BACKOFF_MS, BACKUP_PROGRESS_POLL_MS * 2 ** failures);
+}
 
 /**
- * Consulta o backup `recordId` (rodando) a cada 1,5 s pelo mecanismo comum
- * das telas (useAutoRefresh): nada com a aba oculta (volta na hora ao
- * mostrar), uma consulta por vez e nenhum temporizador depois de desmontar.
- * Cada resposta ainda rodando vai para `onRecord`; quando o backup termina
- * (ou o registro sumiu, 404), chama `onFinished` UMA vez e para de consultar.
+ * Consulta o backup `recordId` (rodando) pelo mecanismo comum das telas
+ * (useAutoRefresh): nada com a aba oculta (volta na hora ao mostrar), uma
+ * consulta por vez e nenhum temporizador depois de desmontar.
+ * - A cada 1,5 s; falha (fora o 404: 429, 5xx, servidor fora) dobra o intervalo
+ *   até 30 s, e o primeiro sucesso volta a 1,5 s.
+ * - Cada resposta ainda rodando vai para `onRecord`.
+ * - Backup terminado (ou registro sumido, 404): chama `onFinished` UMA vez e para.
+ * - Depois de 5 falhas seguidas, para de consultar esse registro.
  * Devolve se está acompanhando: quando não está, a tela volta à consulta dela
- * (ex.: a recarga do fim ainda mostrou o backup rodando).
+ * (ex.: desistiu depois das falhas, ou a recarga do fim ainda mostrou o backup rodando).
  */
-export function useBackupProgressPoll(
-  recordId: string | null,
-  onRecord: (record: BackupRecord) => void,
-  onFinished: () => void,
-  schedule: readonly RefreshPhase[] = POLL_SCHEDULE,
-): boolean {
+export function useBackupProgressPoll(recordId: string | null, onRecord: (record: BackupRecord) => void, onFinished: () => void): boolean {
   const [finishedId, setFinishedId] = useState<string | null>(null);
+  const [gaveUpId, setGaveUpId] = useState<string | null>(null);
   const idRef = useRef(recordId);
   idRef.current = recordId;
   const onRecordRef = useRef(onRecord);
@@ -175,12 +187,28 @@ export function useBackupProgressPoll(
       mounted.current = false;
     };
   }, []);
+  // Falhas seguidas do registro acompanhado (zeram com um sucesso ou com outro registro).
+  const failures = useRef({ id: recordId, count: 0 });
+  if (failures.current.id !== recordId) failures.current = { id: recordId, count: 0 };
+  // A agenda do useAutoRefresh lê o intervalo a cada volta: o recuo entra sem recriar o efeito.
+  const schedule = useMemo<readonly RefreshPhase[]>(
+    () => [
+      {
+        untilMs: Infinity,
+        get everyMs() {
+          return backupProgressDelay(failures.current.count);
+        },
+      },
+    ],
+    [],
+  );
 
   const refresh = useCallback(async () => {
     const id = idRef.current;
     if (!id) return;
+    const current = () => mounted.current && idRef.current === id;
     const finish = () => {
-      if (!mounted.current || idRef.current !== id) return;
+      if (!current()) return;
       setFinishedId(id);
       onFinishedRef.current();
     };
@@ -189,14 +217,19 @@ export function useBackupProgressPoll(
       record = await apiFetch<BackupRecord>(`/api/backups/records/${encodeURIComponent(id)}`);
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 404) finish();
+      else if (current() && failures.current.id === id) {
+        failures.current.count += 1;
+        if (failures.current.count >= BACKUP_PROGRESS_MAX_FAILURES) setGaveUpId(id);
+      }
       throw err;
     }
-    if (!mounted.current || idRef.current !== id) return;
+    if (!current()) return;
+    if (failures.current.id === id) failures.current.count = 0;
     if (record.status === "running" || record.status === "queued") onRecordRef.current(record);
     else finish();
   }, []);
 
-  const watching = recordId !== null && recordId !== finishedId;
+  const watching = recordId !== null && recordId !== finishedId && recordId !== gaveUpId;
   useAutoRefresh(watching, refresh, schedule);
   return watching;
 }
