@@ -19,7 +19,7 @@
       "corpo": { "installed": false, "running": false, "version": null, "image": "string", "containerName": "string", "hostname": "string", "ports": "MailServerPorts", "message": "string" },
       "exemplo": {
         "installed": false, "running": false, "version": null,
-        "image": "stalwartlabs/mail-server:v0.11.8", "containerName": "paas-stalwart",
+        "image": "stalwartlabs/stalwart:v0.15.5@sha256:dcf575db2d53d9ef86d6ced8abe4ba491984659a0f8862cc6079ee7b41c3c568", "containerName": "paas-stalwart",
         "hostname": "mail.localhost",
         "ports": { "smtp": 25, "submission": 587, "submissions": 465, "imap": 143, "imaps": 993, "http": 8080 },
         "message": "Servidor de e-mail ainda não foi criado. Clique em iniciar para provisionar o container."
@@ -27,11 +27,11 @@
     },
     {
       "status": 200,
-      "quando": "adminSecret existe: consulta o Docker de fato (docker inspect + docker exec <container> stalwart-mail --version).",
+      "quando": "adminSecret existe: consulta o Docker de fato (docker inspect + docker exec <container> stalwart --version).",
       "corpo": { "installed": "boolean", "running": "boolean", "version": "string|null", "image": "string", "containerName": "string", "hostname": "string", "ports": "MailServerPorts", "message": "string|null" },
       "exemplo": {
-        "installed": true, "running": true, "version": "0.11.8",
-        "image": "stalwartlabs/mail-server:v0.11.8", "containerName": "paas-stalwart",
+        "installed": true, "running": true, "version": "0.15.5",
+        "image": "stalwartlabs/stalwart:v0.15.5@sha256:dcf575db2d53d9ef86d6ced8abe4ba491984659a0f8862cc6079ee7b41c3c568", "containerName": "paas-stalwart",
         "hostname": "mail.exemplo.com.br",
         "ports": { "smtp": 25, "submission": 587, "submissions": 465, "imap": 143, "imaps": 993, "http": 8080 },
         "message": null
@@ -44,7 +44,8 @@
   "fluxo": [
     "1. ensureLoaded(): carrega data/mail/mail.json (ou usa o estado vazio em memória se o arquivo não existir).",
     "2. Se data.adminSecret é null (nunca iniciado): retorna installed=false/running=false direto, SEM chamar o Docker.",
-    "3. Senão: instancia StalwartManager e chama status() — docker inspect -f '{{.State.Running}}|{{.Config.Image}}' <containerName>; se rodando, tenta 'docker exec <container> stalwart-mail --version' (e, como fallback, o binário 'stalwart' da linha nova) para extrair a versão via regex.",
+    "3. Senão: instancia StalwartManager e chama status() — docker inspect -f '{{.State.Running}}|{{.Config.Image}}' <containerName>; se rodando, tenta 'docker exec <container> stalwart --version' (binário da v0.15; como fallback, o 'stalwart-mail' da v0.11, enquanto a troca de versão não acontece) para extrair a versão via regex.",
+    "3b. Enquanto a troca da v0.11 para a versão fixada não terminar (mail.json → stalwartUpgrade), a message da resposta é o aviso da troca: o que aconteceu, que a versão anterior segue no ar (ou, se a nova não subiu, onde está a cópia e o roteiro de volta) e o que fazer. Ver atualizar-servidor.json.",
     "4. Monta a mensagem amigável conforme o estado: parado → orienta iniciar; nunca criado → orienta provisionar; rodando → null."
   ],
   "dependencias": [

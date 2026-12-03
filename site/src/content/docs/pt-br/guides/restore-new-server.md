@@ -332,11 +332,14 @@ começo: o IP novo ainda não tem reputação.
 
   ```bash
   # compara a senha de administração do servidor com a do painel; imprime só "iguais", "diferentes" ou "não deu para ler (rode com sudo?)", nunca a senha
-  a=$(sudo docker cp paas-stalwart:/opt/stalwart-mail/etc/config.toml - 2>/dev/null | tar -xO 2>/dev/null | sed -n 's/^secret = "\(.*\)"$/\1/p' | tr -d '\n')
+  a=$( { sudo docker cp paas-stalwart:/opt/stalwart/etc/config.toml - 2>/dev/null || sudo docker cp paas-stalwart:/opt/stalwart-mail/etc/config.toml - 2>/dev/null; } | tar -xO 2>/dev/null | sed -n 's/^secret = "\(.*\)"$/\1/p' | tr -d '\n')
   b=$(sudo docker exec tws-panel node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('/data/mail/mail.json','utf8')).adminSecret)" 2>/dev/null)
   if [ -z "$a" ] || [ -z "$b" ]; then echo "não deu para ler (rode com sudo?)"; elif [ "$a" = "$b" ]; then echo iguais; else echo diferentes; fi
   ```
 
+- **Backup do e-mail feito antes da versão 0.2.0 do painel (servidor de e-mail 0.11):** pode restaurar normalmente. A
+  configuração antiga aponta os dados para outra pasta; no fim da restauração o painel percebe, regrava a configuração
+  da versão atual e reinicia o servidor de e-mail uma vez, que converte os dados restaurados na partida.
 - **A restauração falha no meio:** o painel guarda o estado anterior em
   `/data/backups/_painel/antes-da-restauracao/` e desfaz sozinho uma troca do painel que falhou.
   Leia o erro em **Últimos backups** e repita o passo.

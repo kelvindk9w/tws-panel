@@ -333,11 +333,14 @@ first: the new IP has no reputation yet.
 
   ```bash
   # compares the mail server admin password with the panel one; prints only "iguais" (equal), "diferentes" (different) or "não deu para ler (rode com sudo?)" (could not read, run with sudo?), never the password
-  a=$(sudo docker cp paas-stalwart:/opt/stalwart-mail/etc/config.toml - 2>/dev/null | tar -xO 2>/dev/null | sed -n 's/^secret = "\(.*\)"$/\1/p' | tr -d '\n')
+  a=$( { sudo docker cp paas-stalwart:/opt/stalwart/etc/config.toml - 2>/dev/null || sudo docker cp paas-stalwart:/opt/stalwart-mail/etc/config.toml - 2>/dev/null; } | tar -xO 2>/dev/null | sed -n 's/^secret = "\(.*\)"$/\1/p' | tr -d '\n')
   b=$(sudo docker exec tws-panel node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('/data/mail/mail.json','utf8')).adminSecret)" 2>/dev/null)
   if [ -z "$a" ] || [ -z "$b" ]; then echo "não deu para ler (rode com sudo?)"; elif [ "$a" = "$b" ]; then echo iguais; else echo diferentes; fi
   ```
 
+- **Email backup made before panel version 0.2.0 (mail server 0.11):** you can restore it normally. The old
+  configuration points the data to another folder; at the end of the restore the panel notices, rewrites the current
+  configuration and restarts the mail server once, which converts the restored data on start.
 - **A restore fails halfway:** the panel keeps the previous state in
   `/data/backups/_painel/antes-da-restauracao/` and undoes a failed panel swap by itself. Read the
   error in **Latest backups** and run the step again.

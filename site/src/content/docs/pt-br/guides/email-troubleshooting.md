@@ -122,6 +122,58 @@ docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.HostConfig.Memory}}
 `true` no primeiro valor quer dizer que o último encerramento foi por falta de memória. Se isso acontecer com uso
 normal, e não num ataque, abra uma issue com o número de caixas e o volume de mensagens.
 
+## O servidor de e-mail foi atualizado (v0.11 para v0.15)
+
+Desde a versão 0.2.0 do painel, o servidor de e-mail roda o Stalwart 0.15.5, que traz as correções de segurança da
+própria Stalwart. Em quem já tinha o e-mail funcionando, o painel faz a troca sozinho, na primeira sincronização depois
+da atualização (cerca de 1 minuto depois de o painel subir) ou quando você clica em **Iniciar servidor**:
+
+1. baixa a versão nova antes de parar qualquer coisa;
+2. confere se há espaço em disco para uma cópia dos dados;
+3. para o servidor por alguns instantes, copia a pasta inteira dele (configuração e dados) para o volume
+   `paas_stalwart_data_copia_v0_11` e confere a cópia;
+4. sobe a versão nova, que converte os dados na primeira partida, e regrava os nomes de exibição das caixas.
+
+Enquanto a troca não termina, a página **E-mail** diz o motivo e o que fazer. Sem espaço em disco ou sem conseguir
+baixar a versão nova, o servidor continua na versão anterior, funcionando, e o painel tenta de novo depois. Se a cópia
+falhar, ela é descartada e o servidor antigo volta a rodar como estava. A cópia nunca é apagada pelo painel; depois de
+alguns dias com o e-mail funcionando, você pode removê-la para liberar espaço:
+
+```bash
+sudo docker volume rm paas_stalwart_data_copia_v0_11
+```
+
+### Voltar para a versão anterior
+
+Só se a versão nova não subir e não houver correção. Você perde o que o servidor recebeu **depois** da troca, porque a
+cópia é de antes. O painel volta junto, porque a versão nova do painel não opera o servidor antigo. Na VPS:
+
+```bash
+# 1. a cópia precisa ter a marca de completa (arquivos e bytes conferidos); sem ela, pare aqui
+sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/copia:ro --entrypoint sh \
+  stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f \
+  -c 'cat /copia/COPIA-COMPLETA && ls /copia/stalwart-mail/data | head'
+
+# 2. painel na versão em que estava antes da atualização (o commit anterior aparece no reflog)
+cd /opt/tws-panel && sudo git reflog | head
+sudo git checkout -B main <commit-anterior> && sudo docker compose up -d --build
+
+# 3. remove o servidor de e-mail novo (o volume de dados fica)
+sudo docker rm -f paas-stalwart
+
+# 4. guarda os dados convertidos num volume à parte e põe de volta os dados da cópia
+sudo docker volume create paas_stalwart_data_v0_15
+sudo docker run --rm --network none -v paas_stalwart_data:/dados -v paas_stalwart_data_v0_15:/migrados \
+  -v paas_stalwart_data_copia_v0_11:/copia:ro --entrypoint sh \
+  stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f \
+  -c 'test -f /copia/COPIA-COMPLETA && cp -a /dados/. /migrados/ && find /dados -mindepth 1 -delete && cp -a /copia/stalwart-mail/data/. /dados/ && echo pronto'
+```
+
+Depois, na página **E-mail**, clique em **Iniciar servidor** (o painel anterior cria o servidor na versão 0.11.8 com os
+dados de volta) e em **Sincronizar com o servidor de e-mail**. Confira que a página mostra a versão 0.11.8, que as
+caixas entram no webmail e que um e-mail de teste sai. Os volumes `paas_stalwart_data_copia_v0_11` e
+`paas_stalwart_data_v0_15` ficam até você decidir apagá-los.
+
 ## Logs do servidor
 
 Se o problema parecer do servidor de e-mail ou do proxy, veja [Logs do servidor](server-logs.md).
