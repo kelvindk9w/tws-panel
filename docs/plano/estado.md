@@ -267,6 +267,20 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
     configuração da 2222 se perdeu); o Kelvin vai liberar pelo console do provedor. A `sandbox` e a
     `main` não avançam até lá.
 
+### Backup: escolher quais bancos entram (2026-12-03)
+
+- `feat/backup-escolher-bancos` integrada na `dev` em 2026-12-03 (aprovada em `848621ce`, ciclo 1; merge `a3ea059a47ecc802d968c8c4b81f14f5ce72d68d`); **fora da `sandbox` e da `main`**. Origem: na produção, um projeto com um banco de dados públicos de 11 GB dentro do mesmo Postgres fez o backup passar de 1h40 na compactação 7-Zip (cerca de 0,5 MB/s) até ser encerrado à mão; a escolha era por servidor, não por banco.
+- **Decisão pendente com o Kelvin (o revisor discorda de manter como está):** a "cópia antes" de uma ação da aba Banco (`database-service.ts`, `backupFirst`) segue a escolha salva e pode não incluir o banco em que a ação mexe. Proposta: incluir sempre o banco alvo (escolha "só desta vez") e, se for grande demais para o prazo de 30 min, avisar na confirmação.
+- **Pendências do revisor (próxima tarefa pequena):**
+  1. `backup-service.ts:177`: a escolha "só desta vez" é ignorada em silêncio se cair num backup do mesmo escopo já rodando, e um pedido sem escolha na fila não volta à escolha salva.
+  2. `backup-service.ts:3513`: nomes de banco lidos do manifesto (que pode vir de arquivo enviado) sem `isValidDatabaseName` e sem limite de quantidade.
+  3. MySQL 8 guarda os tamanhos de `information_schema.TABLES` em cache por até 24 h: dar folga ou aviso na conta de espaço.
+  4. Documentar que restaurar os papéis do Postgres redefine senhas e atributos, o que afeta também o banco que ficou de fora.
+  5. Recuo e linhas em branco em `ProjectBackupsCard.tsx`.
+  6. Segurança, anterior a esta tarefa: `apps/server/src/services/database-sql.ts:65` passa o nome do banco solto em `psql -d "$1"`; aplicar a conninfo entre aspas.
+- **Validação na sandbox (Docker real):** listagem dos bancos com tamanho no Postgres e no MySQL 8/MariaDB (`ONLY_FULL_GROUP_BY`); `pg_dump` com nome com espaço, aspas e acento; usuário não-superusuário (imagem Bitnami); `--` no `mysqldump`/`mariadb-dump`; restauração com um banco de fora conferindo que ficou intacto nos dois motores; restauração que falha no meio; backup MySQL antigo; "Restaurar de outro servidor"; e um banco de alguns GB medindo o tempo.
+- **Próxima tarefa do backup, depois da pequena:** compactação rápida dos dumps e botão de cancelar (projeto em preparação).
+
 ### Lacunas de segurança triadas
 
 - `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho`: integrada em 2026-12-02 (aprovada em `742191d4`; merge `1fefa21c55a291082c0c5adbbfe277ee0cb6cf98`).
