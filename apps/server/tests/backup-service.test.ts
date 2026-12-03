@@ -5053,6 +5053,15 @@ describe("progresso por bytes do backup em andamento", () => {
     expect((await service.status()).targets.find((t) => t.id === "project:p1")!.lastBackup).not.toHaveProperty("progress");
   });
 
+  it("código do projeto que não vem do GitHub: sem o tamanho do .tar, o progresso não soma e o backup segue", async () => {
+    projects = [project({ ingestMode: "upload", source: "/x" })];
+    // o tar de mentira não grava nada: o tamanho do .tar não pode ser lido
+    service = build({ progress: { intervalMs: 0 }, tar: { create: async () => undefined, extract: async () => undefined } });
+    const { id, snaps } = await watched();
+    expect(phases(snaps)).toEqual(["dump", "compress"]);
+    expect((await service.record(id)).status).toBe("success");
+  });
+
   it("falha no dump: o registro fica com o erro e sem progress", async () => {
     service = build({ progress: { intervalMs: 0 } });
     docker.failDump = true;

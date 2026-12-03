@@ -2284,7 +2284,11 @@ export class BackupService {
       await mkdir(path.join(content, "codigo"), { recursive: true });
       await this.tar.create(path.dirname(src), path.basename(src), path.join(content, "codigo", "codigo.tar"));
       // O tar do código roda fora do painel (sem fluxo para contar): os bytes entram de uma vez, no fim.
-      progress.add((await stat(path.join(content, "codigo", "codigo.tar")).catch(() => null))?.size ?? 0);
+      try {
+        progress.add((await stat(path.join(content, "codigo", "codigo.tar"))).size);
+      } catch {
+        /* sem o tamanho, o código não soma no progresso; o backup segue */
+      }
       items.push({ type: "source", destination: src, file: "codigo/codigo.tar" });
     }
     const inputs = ["bancos", "volumes", "pastas", "codigo"].map((d) => path.join(content, d)).filter((p) => existsSync(p));
@@ -2478,12 +2482,19 @@ export class BackupService {
     return this.trackers.get(r) ?? NO_PROGRESS;
   }
 
-  /** Tamanho das entradas do 7-Zip (o total da compactação); 0 = não deu para medir (o medidor trata como desconhecido). */
+  /**
+   * Tamanho das entradas do 7-Zip (o total da compactação). 0 = não deu para medir (o medidor trata como
+   * desconhecido): um arquivo que some no meio da medição nunca derruba o backup.
+   */
   private async inputsSize(inputs: string[]): Promise<number> {
     let total = 0;
-    for (const p of inputs) {
-      const s = await lstat(p).catch(() => null);
-      total += s?.isDirectory() ? await dirSize(p) : (s?.size ?? 0);
+    try {
+      for (const p of inputs) {
+        const s = await lstat(p);
+        total += s.isDirectory() ? await dirSize(p) : s.size;
+      }
+    } catch {
+      return 0;
     }
     return total;
   }
@@ -2555,8 +2566,7 @@ export class BackupService {
     const progress = this.progressOf(r);
     // Compactação: o 7-Zip diz a porcentagem dos bytes de entrada; o total é o tamanho das entradas.
     const compress = async (archive: string, from: string[], password: string | null): Promise<void> => {
-      // Um arquivo que some no meio da medição não derruba o backup: o total fica desconhecido.
-      const total = await this.inputsSize(from).catch(() => 0);
+      const total = await this.inputsSize(from);
       progress.begin("compress", total, false);
       await this.opts.archiver.create(archive, from, {
         ...(password ? { password } : {}),
