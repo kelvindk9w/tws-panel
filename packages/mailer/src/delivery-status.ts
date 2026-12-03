@@ -1,16 +1,23 @@
 /**
  * delivery-status.ts — para onde foi o e-mail de teste.
  *
- * Duas fontes, as duas conferidas no código-fonte do Stalwart na tag v0.11.8:
+ * Duas fontes, as duas conferidas no código-fonte do Stalwart (tags v0.11.8 e v0.15.5):
  *
  * 1. A FILA (API de administração, GET /api/queue/messages?values=1 —
- *    crates/jmap/src/api/management/queue.rs). Cada mensagem tem `env_id`
- *    (o ENVID que o painel mandou) e `domains[]`, cada domínio com `status`,
- *    `next_retry` e `recipients[]` (cada um com `address` e `status`). O
- *    status é um enum do serde sem tag interna: "scheduled" (texto) ou
+ *    crates/http/src/management/queue.rs na v0.15.5). Cada mensagem tem
+ *    `env_id` (o ENVID que o painel mandou) e `recipients[]`, cada um com
+ *    `address`, `queue`, `status`, `retry_num`, `next_retry`, `next_notify` e
+ *    `expires` (este só quando o prazo é por tempo). A v0.13 trocou a fila
+ *    por destinatário (UPGRADING/v0_13.md); até a v0.11 era `domains[]`, cada
+ *    domínio com `status`, `retry_num`, `next_retry`, `expires` e os
+ *    `recipients[]` dele. O painel lê os dois formatos: o antigo continua
+ *    valendo enquanto a atualização do servidor estiver pendente (upgrade.ts).
+ *    O status é um enum do serde sem tag interna: "scheduled" (texto) ou
  *    {"completed": "..."}, {"temp_fail": "..."}, {"perm_fail": "..."}. A
- *    resposta do destinatário vem no formato
- *    "Code: 550, Enhanced code: 5.1.1, Message: ..." (Display do smtp-proto).
+ *    resposta do destinatário vem como
+ *    "Code: 550, Enhanced code: 5.1.1, Message: ..." (Display do smtp-proto);
+ *    na v0.15 as falhas vêm com o contexto na frente
+ *    ("Error for <host>: Unexpected response for RCPT TO: Code: 550, ...").
  *
  * 2. O AVISO DE ENTREGA (DSN). Quando nada mais está pendente — entregue OU
  *    recusada de vez — o Stalwart REMOVE a mensagem da fila
@@ -51,8 +58,17 @@ export interface QueuedRecipient {
   address: string;
   status: QueueStatus;
   orcpt?: string;
+  /** v0.15: fila virtual (ex.: "remote", "default" nas mensagens migradas). */
+  queue?: string;
+  /** v0.15: tentativas, próxima tentativa e prazo ficam no destinatário. */
+  retry_num?: number;
+  next_retry?: string | null;
+  next_notify?: string | null;
+  /** v0.15: ausente quando o prazo é por número de tentativas (não por tempo). */
+  expires?: string | null;
 }
 
+/** Domínio da fila no formato da v0.11 (antes da fila por destinatário). */
 export interface QueuedDomain {
   name: string;
   status: QueueStatus;
@@ -63,12 +79,13 @@ export interface QueuedDomain {
   expires: string;
 }
 
-/** Mensagem da fila como GET /api/queue/messages?values=1 devolve (v0.11.8). */
+/** Mensagem da fila como GET /api/queue/messages?values=1 devolve: `recipients[]` (v0.15) ou `domains[]` (v0.11). */
 export interface QueuedMessage {
   /** u64 — pode perder precisão no JSON.parse; o painel não usa o id. */
   id: number;
   return_path: string;
-  domains: QueuedDomain[];
+  recipients?: QueuedRecipient[];
+  domains?: QueuedDomain[];
   created: string;
   size: number;
   priority?: number;
@@ -82,9 +99,12 @@ export interface DeliveryInfo {
   nextRetryAt: string | null;
 }
 
-/** "Code: 550, Enhanced code: 5.1.1, Message: X" → "550 5.1.1 X". Outros textos passam como estão. */
+/**
+ * "Code: 550, Enhanced code: 5.1.1, Message: X" → "550 5.1.1 X", também com o contexto que a v0.15 põe na frente
+ * ("Error for mx.host: Unexpected response for RCPT TO: Code: 550, ..."). Outros textos passam como estão.
+ */
 export function cleanSmtpResponse(value: string): string {
-  const match = /^Code: (\d+), Enhanced code: (\d+)\.(\d+)\.(\d+), Message: ([\s\S]*)$/.exec(value.trim());
+  const match = /Code: (\d+), Enhanced code: (\d+)\.(\d+)\.(\d+), Message: ([\s\S]*)$/.exec(value.trim());
   if (!match) return value.trim();
   const [, code, a, b, c, message] = match;
   const enhanced = a === "0" && b === "0" && c === "0" ? "" : ` ${a}.${b}.${c}`;
@@ -98,28 +118,55 @@ function kindOf(status: QueueStatus): { kind: "scheduled" | "completed" | "temp_
   return { kind: "perm_fail", text: status.perm_fail };
 }
 
+/** Um destinatário da fila, com o estado e as tentativas, nos dois formatos da API. */
+export interface QueueRecipientState {
+  address: string;
+  kind: "scheduled" | "completed" | "temp_fail" | "perm_fail";
+  text: string;
+  retryNum: number;
+  nextRetry: string | null;
+  expires: string | null;
+}
+
+/**
+ * Os destinatários de uma mensagem da fila. v0.15: cada um traz o próprio estado e as tentativas. v0.11: as tentativas
+ * são do domínio, e o destinatário sem resposta própria (a conexão nem chegou ao RCPT) herda o estado do domínio.
+ */
+export function queueRecipients(message: Pick<QueuedMessage, "recipients" | "domains">): QueueRecipientState[] {
+  if (Array.isArray(message.recipients)) {
+    return message.recipients.map((rcpt) => ({
+      address: rcpt.address,
+      ...kindOf(rcpt.status),
+      retryNum: typeof rcpt.retry_num === "number" ? rcpt.retry_num : 0,
+      nextRetry: rcpt.next_retry ?? null,
+      expires: rcpt.expires ?? null,
+    }));
+  }
+  return (message.domains ?? []).flatMap((domain) =>
+    domain.recipients.map((rcpt) => {
+      const own = kindOf(rcpt.status);
+      const state = own.kind === "scheduled" ? kindOf(domain.status) : own;
+      return { address: rcpt.address, ...state, retryNum: domain.retry_num, nextRetry: domain.next_retry, expires: domain.expires };
+    }),
+  );
+}
+
 /** Estado do destinatário `to` numa mensagem que ainda está na fila. */
 export function deliveryFromQueue(message: QueuedMessage, to: string): DeliveryInfo {
   const target = to.toLowerCase();
-  for (const domain of message.domains) {
-    const rcpt = domain.recipients.find((r) => r.address.toLowerCase() === target);
-    if (!rcpt) continue;
-    let { kind, text } = kindOf(rcpt.status);
-    // Sem resposta própria (ex.: a conexão nem chegou ao RCPT): vale a do domínio.
-    if (kind === "scheduled") ({ kind, text } = kindOf(domain.status));
-    const detail = text ? cleanSmtpResponse(text) : null;
-    switch (kind) {
-      case "completed":
-        return { state: "delivered", detail, nextRetryAt: null };
-      case "perm_fail":
-        return { state: "bounced", detail, nextRetryAt: null };
-      case "temp_fail":
-        return { state: "deferred", detail, nextRetryAt: domain.next_retry };
-      default:
-        return { state: "queued", detail: null, nextRetryAt: null };
-    }
+  const rcpt = queueRecipients(message).find((r) => r.address.toLowerCase() === target);
+  if (!rcpt) return { state: "queued", detail: null, nextRetryAt: null };
+  const detail = rcpt.text ? cleanSmtpResponse(rcpt.text) : null;
+  switch (rcpt.kind) {
+    case "completed":
+      return { state: "delivered", detail, nextRetryAt: null };
+    case "perm_fail":
+      return { state: "bounced", detail, nextRetryAt: null };
+    case "temp_fail":
+      return { state: "deferred", detail, nextRetryAt: rcpt.nextRetry };
+    default:
+      return { state: "queued", detail: null, nextRetryAt: null };
   }
-  return { state: "queued", detail: null, nextRetryAt: null };
 }
 
 /** Lê o aviso de entrega do Stalwart (assunto + texto) para o destinatário `to`. */

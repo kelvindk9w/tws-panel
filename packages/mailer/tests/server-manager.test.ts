@@ -53,22 +53,29 @@ vi.mock("../src/container-files.js", async (importOriginal) => {
   };
 });
 
-const { StalwartManager } = await import("../src/server.js");
+const { StalwartManager, STALWART_IMAGE } = await import("../src/server.js");
 
 const LEGACY = JSON.stringify([
-  { Type: "volume", Destination: "/opt/stalwart-mail/data" },
-  { Type: "bind", Source: "/data/mail/stalwart", Destination: "/opt/stalwart-mail/etc" },
+  { Type: "volume", Destination: "/opt/stalwart/data" },
+  { Type: "bind", Source: "/data/mail/stalwart", Destination: "/opt/stalwart/etc" },
 ]);
 const NEW = JSON.stringify([
-  { Type: "volume", Destination: "/opt/stalwart-mail" },
-  { Type: "volume", Destination: "/opt/stalwart-mail/data" },
+  { Type: "volume", Destination: "/opt/stalwart" },
+  { Type: "volume", Destination: "/opt/stalwart/data" },
 ]);
 
-function daemon(state: { running: boolean; mounts: string } | null, extra: (a: string[]) => Result | undefined = () => undefined) {
+const isImageInspect = (a: string[]) => a[0] === "inspect" && a[2] === "{{.Config.Image}}";
+
+function daemon(
+  state: { running: boolean; mounts: string; image?: string } | null,
+  extra: (a: string[]) => Result | undefined = () => undefined,
+) {
   return (args: string[]): Result => {
     const r = extra(args);
     if (r) return r;
     if (args[0] === "network") return ok();
+    // versão do container: a fixada, salvo se o teste disser outra
+    if (isImageInspect(args)) return state ? ok(`${state.image ?? STALWART_IMAGE}\n`) : fail("Error: No such object: paas-stalwart");
     // redes do container: já nas duas, só com o alias do nome (sem mail.<domínio>)
     if (args[0] === "inspect" && (args[2] ?? "").includes("Networks")) {
       return state
@@ -107,13 +114,16 @@ describe("StalwartManager.start — criação", () => {
     expect(ordem()).toEqual(["network", "network", "network", "inspect", "create", "network", "network", "network", "<cp>", "start"]);
     const create = calls.find((a) => a[0] === "create")!;
     const volumes = create.flatMap((a, i) => (create[i - 1] === "-v" ? [a] : []));
-    expect(volumes).toEqual(["paas_stalwart_data:/opt/stalwart-mail/data"]);
+    expect(volumes).toEqual(["paas_stalwart_data:/opt/stalwart/data"]);
     expect(create.join(" ")).not.toContain(dir);
-    expect(create.join(" ")).not.toContain("/opt/stalwart-mail/etc");
+    expect(create.join(" ")).not.toContain("/opt/stalwart/etc");
+    // a imagem fixada (linha 0.15), por digest
+    expect(create[create.length - 1]).toBe(STALWART_IMAGE);
+    expect(STALWART_IMAGE).toMatch(/^stalwartlabs\/stalwart:v0\.15\.5@sha256:/);
 
     const cp = copies[0]!;
     expect(cp.container).toBe("paas-stalwart");
-    expect(cp.dest).toBe("/opt/stalwart-mail");
+    expect(cp.dest).toBe("/opt/stalwart");
     expect(cp.files.map((f) => f.name)).toEqual(["etc/", "etc/config.toml"]);
     expect(cp.files[1]!.mode).toBe(0o600);
     expect(String(cp.files[1]!.content)).toContain('server.hostname = "mail.exemplo.com"');
@@ -143,7 +153,7 @@ describe("StalwartManager.start — criação", () => {
     responder = daemon(null);
     await manager({ containerName: "x-stalwart", network: "x-net", dataVolume: "x_data" }).start();
     const create = calls.find((a) => a[0] === "create")!;
-    expect(create).toEqual(expect.arrayContaining(["x-stalwart", "x-net", "x_data:/opt/stalwart-mail/data"]));
+    expect(create).toEqual(expect.arrayContaining(["x-stalwart", "x-net", "x_data:/opt/stalwart/data"]));
     // limite do log do painel (json-file com rotação, padrão 10m x 3), antes da imagem
     expect(create.join(" ")).toContain("--log-driver json-file --log-opt max-size=10m --log-opt max-file=3 ");
     expect(copies[0]!.container).toBe("x-stalwart");
@@ -179,26 +189,26 @@ describe("StalwartManager.start — container existente", () => {
   it("parado com montagem nova: regrava a config e inicia", async () => {
     responder = daemon({ running: false, mounts: NEW });
     await manager().start();
-    expect(ordem()).toEqual(["network", "network", "network", "inspect", "<cp>", "inspect", "network", "start"]);
+    expect(ordem()).toEqual(["network", "network", "network", "inspect", "inspect", "<cp>", "inspect", "network", "start"]);
   });
 
   it("rodando com montagem nova: regrava a config e não recria", async () => {
     responder = daemon({ running: true, mounts: NEW });
     await manager().start();
-    expect(ordem()).toEqual(["network", "network", "network", "inspect", "<cp>", "inspect", "network"]);
+    expect(ordem()).toEqual(["network", "network", "network", "inspect", "inspect", "<cp>", "inspect", "network"]);
   });
 
   it("start responde 'already in use': considera no ar", async () => {
     responder = daemon({ running: false, mounts: NEW }, (a) => (a[0] === "start" ? fail("container already in use") : undefined));
     await manager().start();
-    expect(ordem()).toEqual(["network", "network", "network", "inspect", "<cp>", "inspect", "network", "start"]);
+    expect(ordem()).toEqual(["network", "network", "network", "inspect", "inspect", "<cp>", "inspect", "network", "start"]);
   });
 
   it("start falha por outro motivo: remove (com o volume anônimo) e recria", async () => {
     let starts = 0;
     responder = daemon({ running: false, mounts: NEW }, (a) => (a[0] === "start" && starts++ === 0 ? fail("imagem antiga") : undefined));
     await manager().start();
-    expect(ordem()).toEqual(["network", "network", "network", "inspect", "<cp>", "inspect", "network", "start", "rm", "create", "network", "network", "network", "<cp>", "start"]);
+    expect(ordem()).toEqual(["network", "network", "network", "inspect", "inspect", "<cp>", "inspect", "network", "start", "rm", "create", "network", "network", "network", "<cp>", "start"]);
     expect(calls.find((a) => a[0] === "rm")).toEqual(["rm", "-f", "-v", "paas-stalwart"]);
   });
 
@@ -208,7 +218,7 @@ describe("StalwartManager.start — container existente", () => {
   ])("montagem ANTIGA %s: remove e recria com a config entregue pelo daemon", async (_n, running) => {
     responder = daemon({ running, mounts: LEGACY });
     await manager().start();
-    expect(ordem()).toEqual(["network", "network", "network", "inspect", "rm", "create", "network", "network", "network", "<cp>", "start"]);
+    expect(ordem()).toEqual(["network", "network", "network", "inspect", "inspect", "rm", "create", "network", "network", "network", "<cp>", "start"]);
     expect(calls.find((a) => a[0] === "rm")).toEqual(["rm", "-f", "-v", "paas-stalwart"]);
   });
 });
@@ -247,8 +257,8 @@ describe("renderConfigToml — certificados", () => {
     expect(toml).toContain(
       [
         "[certificate.mail-exemplo-com]",
-        'cert = "%{file:/opt/stalwart-mail/etc/certs/mail-exemplo-com.crt}%"',
-        'private-key = "%{file:/opt/stalwart-mail/etc/certs/mail-exemplo-com.key}%"',
+        'cert = "%{file:/opt/stalwart/etc/certs/mail-exemplo-com.crt}%"',
+        'private-key = "%{file:/opt/stalwart/etc/certs/mail-exemplo-com.key}%"',
         "default = true",
       ].join("\n"),
     );
@@ -265,7 +275,7 @@ describe("renderConfigToml — certificados", () => {
     expect(sections).toHaveLength(2);
     expect(new Set(sections).size).toBe(2);
     expect(toml).toContain("[certificate.mail-foo--bar-com]");
-    expect(toml).toContain("/opt/stalwart-mail/etc/certs/mail-foo--bar-com.crt");
+    expect(toml).toContain("/opt/stalwart/etc/certs/mail-foo--bar-com.crt");
   });
 
   it("hostname do servidor sem certificado: o primeiro vira o padrão", async () => {
@@ -275,7 +285,7 @@ describe("renderConfigToml — certificados", () => {
   });
 });
 
-describe("renderConfigToml — entregabilidade (chaves conferidas no Stalwart v0.11.8)", () => {
+describe("renderConfigToml — entregabilidade (chaves conferidas no Stalwart v0.15.5)", () => {
   it("acrescenta Message-ID e Date que faltem também na submissão (465/587), não só na porta 25", async () => {
     const { renderConfigToml } = await import("../src/server.js");
     const toml = renderConfigToml("mail.exemplo.com", "s");
@@ -283,9 +293,42 @@ describe("renderConfigToml — entregabilidade (chaves conferidas no Stalwart v0
     expect(toml).toMatch(/^session\.data\.add-headers\.date = true$/m);
   });
 
-  it("sai só por IPv4 (o SPF só tem ip4 e não há PTR IPv6)", async () => {
+  it("sai só por IPv4 (o SPF só tem ip4 e não há PTR IPv6): rota própria do painel, a chave antiga sumiu", async () => {
     const { renderConfigToml } = await import("../src/server.js");
-    expect(renderConfigToml("mail.exemplo.com", "s")).toMatch(/^queue\.outbound\.ip-strategy = "ipv4_only"$/m);
+    const toml = renderConfigToml("mail.exemplo.com", "s");
+    // v0.13+: a escolha do IP é da rota de entrega (queue.route.<id>.ip-lookup); a chave da v0.11 não existe mais
+    expect(toml).not.toContain("queue.outbound.ip-strategy");
+    expect(toml).toMatch(/^queue\.strategy\.route = \[\{if = "is_local_domain\('\*', rcpt_domain\)", then = "'paas-local'"\}, \{else = "'paas-mx'"\}\]$/m);
+    expect(toml).toContain(['[queue.route.paas-mx]', 'type = "mx"', 'ip-lookup = "ipv4_only"', "limits.mx = 5", "limits.multihomed = 2"].join("\n"));
+    expect(toml).toContain(['[queue.route.paas-local]', 'type = "local"'].join("\n"));
+  });
+
+  it("regras do filtro de spam fixadas na v2.0.5, sem buscar a última nem atualizar sozinho", async () => {
+    const { renderConfigToml } = await import("../src/server.js");
+    const toml = renderConfigToml("mail.exemplo.com", "s");
+    expect(toml).toMatch(/^spam-filter\.resource = "https:\/\/github\.com\/stalwartlabs\/spam-filter\/releases\/download\/v2\.0\.5\/spam-filter\.toml"$/m);
+    expect(toml).toMatch(/^spam-filter\.auto-update = false$/m);
+    expect(toml).not.toContain("releases/latest");
+  });
+
+  it("caches em memória com tamanho fixo, somando bem menos que o teto de memória do container", async () => {
+    const { renderConfigToml, STALWART_CACHE_SIZES_MIB } = await import("../src/server.js");
+    const { MAIL_MEMORY_LIMIT_DEFAULT_MB } = await import("../src/memory-limit.js");
+    const toml = renderConfigToml("mail.exemplo.com", "s");
+    const section = toml.slice(toml.indexOf("[cache]"), toml.indexOf("[storage]"));
+    const sizes = [...section.matchAll(/^([a-z0-9.-]+)\.size = (\d+)$/gm)].map((m) => [m[1], Number(m[2])] as const);
+    expect(sizes.map(([name]) => name)).toEqual(Object.keys(STALWART_CACHE_SIZES_MIB));
+    expect(sizes.find(([name]) => name === "message")![1]).toBe(50 * 1024 * 1024);
+    const totalMib = sizes.reduce((s, [, bytes]) => s + bytes, 0) / (1024 * 1024);
+    expect(totalMib).toBe(125);
+    expect(totalMib).toBeLessThan(MAIL_MEMORY_LIMIT_DEFAULT_MB / 4);
+  });
+
+  it("os dados ficam no volume montado na pasta nova da imagem (/opt/stalwart/data)", async () => {
+    const { renderConfigToml } = await import("../src/server.js");
+    const toml = renderConfigToml("mail.exemplo.com", "s");
+    expect(toml).toContain('path = "/opt/stalwart/data"');
+    expect(toml).not.toContain("/opt/stalwart-mail");
   });
 
   it("report.domain = domínio de e-mail cadastrado; sem ele, a chave não aparece (vale o padrão do Stalwart)", async () => {
@@ -299,7 +342,7 @@ describe("renderConfigToml — entregabilidade (chaves conferidas no Stalwart v0
     const { renderConfigToml } = await import("../src/server.js");
     const toml = renderConfigToml("mail.exemplo.com", "s", [], { reportDomain: "exemplo.com" });
     const firstSection = toml.indexOf("\n[");
-    for (const key of ["session.data.add-headers.message-id", "queue.outbound.ip-strategy", "report.domain"]) {
+    for (const key of ["session.data.add-headers.message-id", "queue.strategy.route", "spam-filter.resource", "report.domain"]) {
       expect(toml.indexOf(key)).toBeGreaterThan(-1);
       expect(toml.indexOf(key)).toBeLessThan(firstSection);
     }
@@ -418,7 +461,7 @@ describe("StalwartManager — certificados e alias", () => {
     responder = daemon({ running: true, mounts: NEW });
     expect(await manager().applyTls({ restart: true })).toBe("restarted");
     // confere as redes (inspect) e lista as de projeto (network ls) antes de reiniciar
-    expect(ordem()).toEqual(["<cp>", "inspect", "network", "restart"]);
+    expect(ordem()).toEqual(["inspect", "<cp>", "inspect", "network", "restart"]);
 
     responder = daemon({ running: true, mounts: NEW }, (a) => (a[0] === "restart" ? fail("sem container") : undefined));
     await expect(manager().applyTls({ restart: true })).rejects.toThrow(/falha ao reiniciar paas-stalwart: sem container/);
@@ -608,7 +651,7 @@ describe("StalwartManager — redes de e-mail dos projetos", () => {
 
 /**
  * Administração HTTP só para a rede do painel: os projetos (redes paas-mail-<slug>) e o webmail (paas-mailweb)
- * alcançam o Stalwart em todas as portas, inclusive a 8080. A restrição vai no config.toml (server.http.allowed-endpoint)
+ * alcançam o Stalwart em todas as portas, inclusive a 8080. A restrição vai no config.toml (http.allowed-endpoint)
  * e entra na impressão digital, para a sincronização reiniciar o servidor uma vez em instalações existentes.
  */
 describe("StalwartManager — administração só para a rede do painel", () => {
@@ -617,11 +660,11 @@ describe("StalwartManager — administração só para a rede do painel", () => 
   it("o config.toml leva a restrição (403 para o resto) logo depois do ouvinte HTTP; sem ela, nada muda", async () => {
     const { renderConfigToml } = await import("../src/server.js");
     const toml = renderConfigToml("mail.exemplo.com", "s", [], { adminAccess: access });
-    expect(toml).toContain("[server.http]");
+    expect(toml).toContain("[http]");
     expect(toml).toContain(
       `allowed-endpoint = [{if = "remote_ip == '172.18.0.1' || starts_with(remote_ip, '10.99.')", then = 200}, {else = 403}]`,
     );
-    expect(toml.indexOf("[server.http]")).toBeGreaterThan(toml.indexOf("[server.listener.http]"));
+    expect(toml.indexOf("[http]")).toBeGreaterThan(toml.indexOf("[server.listener.http]"));
     // o ouvinte continua em todas as interfaces: SMTP/IMAP dos projetos não mudam
     expect(toml).toContain('bind = ["[::]:8080"]');
     expect(renderConfigToml("mail.exemplo.com", "s")).not.toContain("allowed-endpoint");

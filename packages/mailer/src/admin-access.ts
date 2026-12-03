@@ -8,12 +8,15 @@
  * administração, a tudo (contas, domínios, chaves DKIM). Projetos e webmail só precisam de SMTP (25/465/587) e IMAP
  * (143/993).
  *
- * Como fica restrito (conferido no código da tag v0.11.8, crates/jmap/src/api/http.rs e
- * crates/common/src/config/network.rs): a chave `server.http.allowed-endpoint` é uma expressão avaliada ANTES de
- * qualquer rota HTTP, com o IP de origem (`remote_ip`, já convertido de IPv6 mapeado para IPv4). Devolvendo 403 para
- * quem não é da rede do painel, toda rota responde 403 sem olhar a senha. Loopback (127.0.0.1 dentro do container)
- * o Stalwart sempre deixa passar (proteção dele contra se trancar para fora). `server.*` é chave local: vale o
- * config.toml que o painel grava, e a tela de administração do Stalwart não a troca.
+ * Como fica restrito (conferido no código da tag v0.15.5, crates/http/src/request.rs, crates/http-proto/src/context.rs
+ * e crates/common/src/config/network.rs): a chave `http.allowed-endpoint` é uma expressão avaliada ANTES de qualquer
+ * rota HTTP, com o IP de origem (`remote_ip`, já convertido de IPv6 mapeado para IPv4). Devolvendo 403 para quem não é
+ * da rede do painel, toda rota responde 403 sem olhar a senha. Loopback (127.0.0.1 dentro do container) o Stalwart
+ * sempre deixa passar (proteção dele contra se trancar para fora). Até a v0.11 a chave era `server.http.allowed-endpoint`
+ * (renomeada na v0.12, UPGRADING/v0_12.md). Na v0.15 `http.*` não é mais chave "local" (o padrão de chaves locais é
+ * `server.*`, `store.*`, `certificate.*`…), mas o config.toml continua valendo: na partida e em todo reload o Stalwart
+ * junta o banco só nas chaves que o arquivo NÃO tem (manager/boot.rs e manager/config.rs, `entry().or_insert`), então
+ * um valor gravado pela tela de administração não passa por cima do do painel.
  *
  * Quem passa:
  *  - a sub-rede da paas-mail-admin (só o painel e o Stalwart estão nela; a sub-rede de uma rede Docker não muda
@@ -100,13 +103,13 @@ export function adminAccessCondition(access: StalwartAdminAccess | null | undefi
     .join(" || ");
 }
 
-/** Seção `[server.http]` do config.toml; vazia quando não há restrição válida. */
+/** Seção `[http]` do config.toml; vazia quando não há restrição válida. */
 export function adminAccessSection(access: StalwartAdminAccess | null | undefined): string[] {
   const condition = adminAccessCondition(access);
   if (!condition) return [];
   return [
     "# Administração (API e console, porta 8080) só para a rede do painel: o resto recebe 403 em toda rota.",
-    "[server.http]",
+    "[http]",
     `allowed-endpoint = [{if = "${condition}", then = 200}, {else = ${ADMIN_DENIED_STATUS}}]`,
     "",
   ];

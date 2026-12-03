@@ -1,16 +1,17 @@
 /**
- * queue-view.ts — a fila do Stalwart (v0.11.8) como a página Envios mostra.
+ * queue-view.ts — a fila do Stalwart como a página Envios mostra.
  *
- * Fonte: GET /api/queue/messages?values=1 (crates/jmap/src/api/management/
- * queue.rs). Formato em delivery-status.ts. Dois cuidados:
+ * Fonte: GET /api/queue/messages?values=1 (crates/http/src/management/queue.rs
+ * na v0.15.5). Formato (por destinatário na v0.15, por domínio na v0.11) em
+ * delivery-status.ts. Dois cuidados:
  *  - o `id` é um u64 (ex.: 333028896599011329), maior que o inteiro seguro do
  *    JavaScript: o JSON.parse comum arredonda e "Tentar agora"/"Cancelar"
  *    acertariam outra mensagem (ou nenhuma). Por isso o id é lido como texto;
- *  - o motivo da falha pode estar no destinatário ou só no domínio (quando
- *    a conexão nem chegou ao RCPT TO).
+ *  - na v0.11, o motivo da falha pode estar no destinatário ou só no domínio
+ *    (quando a conexão nem chegou ao RCPT TO).
  */
 import type { MailQueueRecipient } from "@paas/core";
-import { cleanSmtpResponse, type QueuedMessage, type QueueStatus } from "./delivery-status.js";
+import { cleanSmtpResponse, queueRecipients, type QueuedMessage } from "./delivery-status.js";
 
 /** Mensagem da fila com o id preservado como texto. */
 export type QueueMessageRaw = Omit<QueuedMessage, "id"> & { id: string };
@@ -51,37 +52,18 @@ function iso(value: string | null | undefined): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-function kindOf(status: QueueStatus): { kind: "scheduled" | "completed" | "temp_fail" | "perm_fail"; text: string } {
-  if (typeof status === "string") return { kind: "scheduled", text: "" };
-  if ("completed" in status) return { kind: "completed", text: status.completed };
-  if ("temp_fail" in status) return { kind: "temp_fail", text: status.temp_fail };
-  return { kind: "perm_fail", text: status.perm_fail };
-}
-
 const STATE = { scheduled: "waiting", completed: "delivered", temp_fail: "deferred", perm_fail: "bounced" } as const;
 
 /** Uma mensagem da fila: estado de cada destinatário, tentativas e o último motivo. */
 export function queueItemFromMessage(message: QueueMessageRaw): QueueItemView {
-  const domains = message.domains ?? [];
-  const recipients: MailQueueRecipient[] = [];
-  for (const domain of domains) {
-    const domainStatus = kindOf(domain.status);
-    for (const rcpt of domain.recipients) {
-      let status = kindOf(rcpt.status);
-      // Sem resposta própria (a conexão nem chegou ao RCPT): vale a do domínio.
-      if (status.kind === "scheduled") status = domainStatus;
-      recipients.push({
-        address: rcpt.address,
-        domain: rcpt.address.slice(rcpt.address.lastIndexOf("@") + 1).toLowerCase(),
-        state: STATE[status.kind],
-        detail: status.text ? cleanSmtpResponse(status.text) : null,
-      });
-    }
-  }
-  const pending = domains.filter((d) => {
-    const k = kindOf(d.status).kind;
-    return k === "scheduled" || k === "temp_fail";
-  });
+  const states = queueRecipients(message);
+  const recipients: MailQueueRecipient[] = states.map((r) => ({
+    address: r.address,
+    domain: r.address.slice(r.address.lastIndexOf("@") + 1).toLowerCase(),
+    state: STATE[r.kind],
+    detail: r.text ? cleanSmtpResponse(r.text) : null,
+  }));
+  const pending = states.filter((r) => r.kind === "scheduled" || r.kind === "temp_fail");
   const earliest = (values: Array<string | null>) =>
     values
       .map(iso)
@@ -93,9 +75,9 @@ export function queueItemFromMessage(message: QueueMessageRaw): QueueItemView {
     createdAt: iso(message.created),
     size: message.size,
     recipients,
-    attempts: Math.max(0, ...domains.map((d) => d.retry_num)),
-    nextRetryAt: earliest(pending.map((d) => d.next_retry)),
-    expiresAt: earliest(pending.map((d) => d.expires)),
+    attempts: Math.max(0, ...states.map((r) => r.retryNum)),
+    nextRetryAt: earliest(pending.map((r) => r.nextRetry)),
+    expiresAt: earliest(pending.map((r) => r.expires)),
     lastError: recipients.find((r) => r.state === "deferred" || r.state === "bounced")?.detail ?? null,
   };
 }

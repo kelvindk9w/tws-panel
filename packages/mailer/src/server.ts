@@ -4,11 +4,13 @@
  * Mesmo padrão do Caddy central (packages/deploy/src/caddy.ts): container
  * dedicado na rede paas-net, volume persistente, labels do painel.
  *
- * NOTA DE VERSÃO: a imagem é `stalwartlabs/mail-server` (linha v0.11.x), a
- * última com API REST de gerenciamento (/api/principal, /api/dkim) e bootstrap
- * determinístico via config.toml (entregue ao container com `docker cp`). A linha nova (`stalwartlabs/stalwart`
- * v0.16+) removeu a API REST em favor de JMAP `x:` e exige um wizard de setup
- * interativo (config.json) — migração fica como roadmap (ver docs/internal/fase-3-email.md).
+ * NOTA DE VERSÃO: a imagem é `stalwartlabs/stalwart` na linha v0.15.x, a última
+ * com a API REST de gerenciamento (/api/principal, /api/dkim, /api/queue) e o
+ * bootstrap determinístico por config.toml (entregue ao container com `docker cp`).
+ * A linha 0.16+/1.x trocou a API REST e o TOML por JMAP e um config.json e só migra
+ * a partir da 0.15 (UPGRADING/v0_16.md do Stalwart): fica para depois. A troca das
+ * instalações que ainda rodam a v0.11.8 (`stalwartlabs/mail-server`) está em
+ * upgradeIfNeeded() e em upgrade.ts.
  */
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -53,6 +55,19 @@ import {
 } from "./memory-limit.js";
 import { senderPolicyKeys, senderPolicySection } from "./sender-policy.js";
 import { certificateId, type MailCertificate } from "./tls-certificates.js";
+import {
+  BACKUP_MARKER,
+  COPY_SCRIPT,
+  PREFLIGHT_SCRIPT,
+  STALWART_LEGACY_BASE_DIR,
+  backupVolumeName,
+  formatBytes,
+  isLegacyStalwartImage,
+  parseCopyResult,
+  parsePreflight,
+  spaceNeeded,
+  type StalwartUpgradeOutcome,
+} from "./upgrade.js";
 
 export const STALWART_IMAGE = STALWART_IMAGE_REF;
 
@@ -60,12 +75,30 @@ export const STALWART_IMAGE = STALWART_IMAGE_REF;
  * Raiz do Stalwart na imagem (VOLUME anônimo da imagem; `data` recebe o
  * volume nomeado). Por isso a remoção usa `rm -f -v`: descarta só o volume
  * anônimo (que guarda apenas etc/, regravado a cada start), nunca o nomeado.
+ * Na imagem antiga (linha 0.11) era `/opt/stalwart-mail` (STALWART_LEGACY_BASE_DIR).
  */
-export const STALWART_BASE_DIR = "/opt/stalwart-mail";
+export const STALWART_BASE_DIR = "/opt/stalwart";
+/** Onde o volume nomeado dos dados é montado (e o caminho do RocksDB no config.toml). */
+export const STALWART_DATA_DIR = `${STALWART_BASE_DIR}/data`;
 /** Diretório lido pelo entrypoint da imagem (`--config etc/config.toml`). */
 export const STALWART_ETC_DIR = `${STALWART_BASE_DIR}/etc`;
 /** Certificados copiados do Caddy (ver tls-certificates.ts). */
 export const STALWART_CERTS_DIR = `${STALWART_ETC_DIR}/certs`;
+
+/**
+ * O container existe numa imagem diferente da fixada e ainda não foi atualizado (o MailService chama
+ * upgradeIfNeeded antes). Nenhuma operação grava a configuração nova num container de outra versão: na imagem antiga
+ * ela apontaria os dados para a pasta errada.
+ */
+export class StalwartUpgradePendingError extends Error {
+  constructor(readonly currentImage: string) {
+    super(`o servidor de e-mail ainda roda outra versão (${currentImage}); a atualização para a versão nova está pendente`);
+    this.name = "StalwartUpgradePendingError";
+  }
+}
+
+/** Atualizações em curso, uma por container (entre todas as instâncias do gerenciador). */
+const upgradeLocks = new Map<string, Promise<unknown>>();
 
 /** Par certificado + chave entregue ao Stalwart. */
 export type StalwartCertificate = Pick<MailCertificate, "host" | "cert" | "key">;
@@ -149,6 +182,18 @@ async function withNetworkLock<T>(container: string, fn: () => Promise<T>): Prom
   }
 }
 
+async function withUpgradeLock<T>(container: string, fn: () => Promise<T>): Promise<T> {
+  const before = upgradeLocks.get(container) ?? Promise.resolve();
+  const task = before.then(fn, fn);
+  const tail = task.catch(() => undefined);
+  upgradeLocks.set(container, tail);
+  try {
+    return await task;
+  } finally {
+    if (upgradeLocks.get(container) === tail) upgradeLocks.delete(container);
+  }
+}
+
 export class StalwartManager {
   readonly image: string;
   readonly containerName: string;
@@ -225,8 +270,8 @@ export class StalwartManager {
 
     let version: string | null = null;
     if (running) {
-      // O binário é `stalwart-mail` na imagem mail-server e `stalwart` na nova.
-      for (const bin of ["stalwart-mail", "stalwart"]) {
+      // O binário é `stalwart` na imagem nova e `stalwart-mail` na antiga (enquanto a atualização estiver pendente).
+      for (const bin of ["stalwart", "stalwart-mail"]) {
         const v = await run("docker", ["exec", this.containerName, bin, "--version"], {
           timeoutMs: 15_000,
         });
@@ -290,6 +335,7 @@ export class StalwartManager {
 
     const inspect = await run("docker", ["inspect", "-f", INSPECT_RUNNING_AND_MOUNTS, this.containerName]);
     if (inspect.code === 0) {
+      await this.assertCurrentImage();
       const { running, mounts } = parseContainerInspect(inspect.stdout);
       if (hasLegacyConfigBind(mounts, STALWART_ETC_DIR)) {
         await run("docker", ["rm", "-f", "-v", this.containerName]);
@@ -304,7 +350,151 @@ export class StalwartManager {
         await run("docker", ["rm", "-f", "-v", this.containerName]);
       }
     }
+    await this.createAndStart();
+  }
 
+  /**
+   * Imagem do container que existe (null = não existe). Erro de leitura que não seja "não existe" sobe: decidir uma
+   * troca sem saber a versão poderia migrar dados sem cópia.
+   */
+  async containerImage(): Promise<string | null> {
+    const out = await run("docker", ["inspect", "-f", "{{.Config.Image}}", this.containerName]);
+    if (out.code !== 0) {
+      if (/no such (object|container)/i.test(out.stderr)) return null;
+      throw new Error(`falha ao ler a versão de ${this.containerName}: ${out.stderr.trim()}`);
+    }
+    return out.stdout.trim();
+  }
+
+  /** Recusa mexer num container de outra versão (ver StalwartUpgradePendingError). */
+  private async assertCurrentImage(): Promise<void> {
+    const image = await this.containerImage();
+    if (image !== null && image !== this.image) throw new StalwartUpgradePendingError(image);
+  }
+
+  /**
+   * O container precisa ser trocado de versão? `legacy` = roda a imagem antiga (linha 0.11): a troca migra os dados e
+   * exige a cópia antes. null = já está na imagem fixada ou não existe.
+   */
+  async upgradeNeeded(): Promise<{ image: string; legacy: boolean } | null> {
+    const image = await this.containerImage();
+    if (image === null || image === this.image) return null;
+    return { image, legacy: isLegacyStalwartImage(image) };
+  }
+
+  /**
+   * Troca o container para a imagem fixada, se ele roda outra (ver upgrade.ts). Idempotente e uma por vez:
+   *  1. baixa a imagem nova ANTES de parar qualquer coisa (sem internet, nada muda);
+   *  2. imagem antiga (0.11): mede a pasta do Stalwart e o espaço livre com ele rodando; sem espaço, para aqui; com a
+   *     cópia completa já feita (marca no volume da cópia), não copia de novo;
+   *  3. para o container, copia a pasta inteira (etc/ e data/) para o volume da cópia e confere; falhou → a cópia
+   *     parcial é apagada e o container antigo volta a rodar como estava;
+   *  4. remove o container antigo (os dados ficam no volume nomeado) e cria o novo com o mesmo nome, redes, aliases,
+   *     portas, teto de memória e etiquetas, já com a configuração nova. A migração dos dados roda na partida.
+   * Quem chama espera a API responder (waitReady), reaplica o que a migração perde e guarda o resultado.
+   */
+  async upgradeIfNeeded(): Promise<StalwartUpgradeOutcome> {
+    return withUpgradeLock(this.containerName, async () => {
+      const dataVolume = this.opts.dataVolume ?? PAAS_STALWART_VOLUME;
+      const backupVolume = backupVolumeName(dataVolume);
+      let needed: Awaited<ReturnType<StalwartManager["upgradeNeeded"]>>;
+      try {
+        const image = await this.containerImage();
+        if (image === null) return { kind: "missing" };
+        if (image === this.image) return { kind: "current" };
+        needed = { image, legacy: isLegacyStalwartImage(image) };
+      } catch (err) {
+        return { kind: "blocked", reason: "inspect_failed", detail: err instanceof Error ? err.message : String(err), backupVolume };
+      }
+
+      const pulled = await this.ensureImage();
+      if (pulled) return { kind: "blocked", reason: "pull_failed", detail: pulled, backupVolume };
+
+      const wasRunning = (await run("docker", ["inspect", "-f", "{{.State.Running}}", this.containerName])).stdout.trim() === "true";
+      let copied: { files: number; bytes: number } | null = null;
+      if (needed.legacy) {
+        const backup = await this.backupLegacy(backupVolume, needed.image, wasRunning);
+        if ("blocked" in backup) return { kind: "blocked", reason: backup.blocked, detail: backup.detail, backupVolume };
+        copied = backup.copied;
+      } else {
+        await run("docker", ["stop", this.containerName], { timeoutMs: 120_000 });
+      }
+
+      await this.ensureNetwork();
+      await this.writeConfig();
+      const rm = await run("docker", ["rm", "-f", "-v", this.containerName]);
+      if (rm.code !== 0 && !/no such container/i.test(rm.stderr)) {
+        throw new Error(`falha ao remover o container antigo ${this.containerName}: ${rm.stderr.trim()}`);
+      }
+      await this.createAndStart();
+      return { kind: "upgraded", from: needed.image, backupVolume: needed.legacy ? backupVolume : null, copied };
+    });
+  }
+
+  /** Garante a imagem fixada no daemon (baixa se faltar). Devolve o erro, ou null quando ela está lá. */
+  private async ensureImage(): Promise<string | null> {
+    const present = await run("docker", ["image", "inspect", "-f", "{{.Id}}", this.image]);
+    if (present.code === 0) return null;
+    const pull = await run("docker", ["pull", this.image], { timeoutMs: 15 * 60_000 });
+    return pull.code === 0 ? null : `não deu para baixar a imagem nova: ${pull.stderr.trim() || "sem resposta do registro"}`;
+  }
+
+  /** Helper descartável na imagem nova (já baixada), sem rede, com a pasta do Stalwart antigo só para leitura. */
+  private helperArgs(backupVolume: string): string[] {
+    return [
+      "run", "--rm", "--network", "none",
+      "--volumes-from", `${this.containerName}:ro`,
+      "-v", `${backupVolume}:/copia`,
+      "--label", `${PAAS_LABEL_MANAGED}=true`,
+      "--entrypoint", "sh",
+      this.image,
+    ];
+  }
+
+  /**
+   * Cópia da pasta do Stalwart antigo antes da troca (ver upgrade.ts). Já feita → não copia de novo. Devolve a contagem
+   * copiada, ou o motivo de não seguir (o container antigo fica como estava: rodando, se estava).
+   */
+  private async backupLegacy(
+    backupVolume: string,
+    legacyImage: string,
+    wasRunning: boolean,
+  ): Promise<{ copied: { files: number; bytes: number } | null } | { blocked: "no_space" | "copy_failed"; detail: string }> {
+    const create = await run("docker", ["volume", "create", "--label", `${PAAS_LABEL_MANAGED}=true`, "--label", "paas.role=stalwart-backup", backupVolume]);
+    if (create.code !== 0) return { blocked: "copy_failed", detail: `não deu para criar o volume da cópia: ${create.stderr.trim()}` };
+
+    const preflight = await run("docker", [...this.helperArgs(backupVolume), "-c", PREFLIGHT_SCRIPT, "sh", STALWART_LEGACY_BASE_DIR], { timeoutMs: 10 * 60_000 });
+    const measured = preflight.code === 0 ? parsePreflight(preflight.stdout) : null;
+    if (!measured) {
+      return { blocked: "copy_failed", detail: `não deu para medir os dados antes da cópia: ${preflight.stderr.trim() || "resposta inesperada"}` };
+    }
+    if (measured.marker) return { copied: null };
+    const needed = spaceNeeded(measured.bytes);
+    if (measured.available < needed) {
+      return {
+        blocked: "no_space",
+        detail: `a cópia precisa de ${formatBytes(needed)} livres (dados: ${formatBytes(measured.bytes)}) e há ${formatBytes(measured.available)}`,
+      };
+    }
+
+    const stop = await run("docker", ["stop", this.containerName], { timeoutMs: 120_000 });
+    if (stop.code !== 0) return { blocked: "copy_failed", detail: `não deu para parar o servidor antigo para copiar: ${stop.stderr.trim()}` };
+    const copy = await run("docker", [...this.helperArgs(backupVolume), "-c", COPY_SCRIPT, "sh", STALWART_LEGACY_BASE_DIR, legacyImage], {
+      timeoutMs: 60 * 60_000,
+    });
+    const copied = copy.code === 0 ? parseCopyResult(copy.stdout) : null;
+    if (copied) {
+      // a marca é a última coisa gravada pelo script: relê para não trocar com uma cópia que não terminou
+      const check = await run("docker", [...this.helperArgs(backupVolume), "-c", `test -f /copia/${BACKUP_MARKER}`]);
+      if (check.code === 0) return { copied };
+    }
+    if (wasRunning) await run("docker", ["start", this.containerName]);
+    const reason = (copy.stderr.trim() || copy.stdout.trim()).split("\n").pop() || "resposta inesperada";
+    return { blocked: "copy_failed", detail: reason };
+  }
+
+  /** Cria o container na imagem fixada (redes, aliases, portas, teto de memória), entrega a configuração e inicia. */
+  private async createAndStart(): Promise<void> {
     const { ports } = this.opts;
     const create = await run("docker", [
       "create",
@@ -331,7 +521,7 @@ export class StalwartManager {
       "-p",
       `127.0.0.1:${ports.http}:8080`,
       "-v",
-      `${this.opts.dataVolume ?? PAAS_STALWART_VOLUME}:${STALWART_BASE_DIR}/data`,
+      `${this.opts.dataVolume ?? PAAS_STALWART_VOLUME}:${STALWART_DATA_DIR}`,
       "--label",
       `${PAAS_LABEL_MANAGED}=true`,
       "--label",
@@ -603,6 +793,7 @@ export class StalwartManager {
    * container é reiniciado do mesmo jeito (o certificado novo precisa valer).
    */
   async applyTls(opts: { restart: boolean }): Promise<"reloaded" | "restarted"> {
+    await this.assertCurrentImage();
     await this.pushConfig();
     await this.ensureAliases();
     if (!opts.restart && (await this.reloadCertificates())) return "reloaded";
@@ -735,15 +926,17 @@ function sendHookSection(hook: SendHookConfig | null | undefined): string[] {
 }
 
 /**
- * Chaves de entregabilidade (todas conferidas no código da tag v0.11.8 do
+ * Chaves de entregabilidade (conferidas no código das tags v0.11.8 e v0.15.5 do
  * Stalwart, em crates/common/src/config):
  *  - `session.data.add-headers.message-id` / `.date` (smtp/session.rs): o
  *    padrão é `local_port == 25`, ou seja, só a porta 25 completava esses
  *    cabeçalhos — e os projetos enviam por 465/587. `true` faz o servidor
  *    acrescentar quando a mensagem chega sem eles (nunca troca o que veio);
- *  - `queue.outbound.ip-strategy` (smtp/queue.rs): padrão `ipv4_then_ipv6`.
- *    O SPF do checklist só tem `ip4:` e não há PTR IPv6: sair por IPv6 seria
- *    recusa certa no Gmail. `ipv4_only` é constante da expressão;
+ *  - saída só por IPv4: o SPF do checklist só tem `ip4:` e não há PTR IPv6, e
+ *    sair por IPv6 seria recusa certa no Gmail. Na v0.11 era
+ *    `queue.outbound.ip-strategy`; a v0.13 trocou a fila por estratégias
+ *    (UPGRADING/v0_13.md) e a escolha passou para a rota de entrega
+ *    (`queue.route.<id>.ip-lookup`, smtp/queue.rs). Ver outboundRoute();
  *  - `report.domain` (network.rs): texto simples; o padrão é o domínio
  *    registrável do hostname (mail.envio.exemplo.com.br → exemplo.com.br),
  *    que não tem a chave DKIM `rsa-<domínio>` nem o SPF desta VPS. Os avisos
@@ -755,8 +948,79 @@ function deliverabilityKeys(opts: RenderConfigOptions): string[] {
   return [
     "session.data.add-headers.message-id = true",
     "session.data.add-headers.date = true",
-    'queue.outbound.ip-strategy = "ipv4_only"',
+    `queue.strategy.route = [{if = "is_local_domain('*', rcpt_domain)", then = "'${LOCAL_ROUTE}'"}, {else = "'${MX_ROUTE}'"}]`,
     ...(opts.reportDomain ? [`report.domain = "${opts.reportDomain}"`] : []),
+  ];
+}
+
+/** Rotas de entrega do painel (nomes próprios: as padrão `local`/`mx` vêm do banco e a 1ª partida as regrava). */
+const LOCAL_ROUTE = "paas-local";
+const MX_ROUTE = "paas-mx";
+
+/**
+ * Rotas usadas por `queue.strategy.route` (v0.15.5, crates/common/src/config/smtp/queue.rs → parse_route): entrega
+ * local para os domínios do próprio servidor e pelo MX para o resto, só por IPv4 (`ip-lookup = "ipv4_only"`), com os
+ * mesmos limites do padrão (5 MX, 2 IPs por host). Nomes próprios de propósito: as rotas padrão `local` e `mx` ficam no
+ * banco do Stalwart e, na primeira partida de uma instalação nova, os valores padrão delas (DEFAULT_SETTINGS em
+ * manager/boot.rs, `ip-lookup = "ipv4_then_ipv6"`) passam por cima do config.toml até reiniciar.
+ */
+function outboundRoute(): string[] {
+  return [
+    `[queue.route.${LOCAL_ROUTE}]`,
+    'type = "local"',
+    "",
+    `[queue.route.${MX_ROUTE}]`,
+    'type = "mx"',
+    'ip-lookup = "ipv4_only"',
+    "limits.mx = 5",
+    "limits.multihomed = 2",
+    "",
+  ];
+}
+
+/**
+ * Regras do filtro de spam fixadas na v2.0.5 (a última da linha 2.x, a que a v0.15.5 aceita: o arquivo traz
+ * `version.server = "0.11.0"`). Sem isto, o Stalwart baixa `releases/latest` do repositório stalwartlabs/spam-filter
+ * (manager/mod.rs → DEFAULT_SPAMFILTER_URL), que hoje é a linha 3.x, feita para a 1.x e sem o arquivo spam-filter.toml:
+ * a instalação nova subiria sem regras e com erro no registro. `spam-filter.resource` é lido antes do padrão
+ * (ConfigManager.fetch_resource) e `spam-filter.auto-update = false` impede a troca sozinha na partida.
+ */
+export const SPAM_FILTER_RULES_URL = "https://github.com/stalwartlabs/spam-filter/releases/download/v2.0.5/spam-filter.toml";
+
+function spamFilterKeys(): string[] {
+  return [`spam-filter.resource = "${SPAM_FILTER_RULES_URL}"`, "spam-filter.auto-update = false"];
+}
+
+/**
+ * Tamanho máximo de cada cache em memória do Stalwart (v0.15.5, crates/common/src/config/inner.rs → Caches::parse,
+ * chave `cache.<nome>.size`, em bytes). Os valores são os padrões do código, escritos aqui para não mudarem sozinhos
+ * numa versão nova: somam 125 MiB, dentro do teto de memória do container (1 GiB, memory-limit.ts). Medido num
+ * Stalwart v0.15.5 real logo depois da migração: cerca de 160 MiB em uso.
+ */
+export const STALWART_CACHE_SIZES_MIB: Readonly<Record<string, number>> = {
+  "access-token": 10,
+  "http-auth": 1,
+  permission: 5,
+  message: 50,
+  files: 10,
+  events: 10,
+  contacts: 10,
+  scheduling: 1,
+  "dns.txt": 5,
+  "dns.mx": 5,
+  "dns.ptr": 1,
+  "dns.ipv4": 5,
+  "dns.ipv6": 5,
+  "dns.tlsa": 1,
+  "dns.mta-sts": 1,
+  "dns.rbl": 5,
+};
+
+function cacheSection(): string[] {
+  return [
+    "[cache]",
+    ...Object.entries(STALWART_CACHE_SIZES_MIB).map(([name, mib]) => `${name}.size = ${mib * 1024 * 1024}`),
+    "",
   ];
 }
 
@@ -796,6 +1060,7 @@ export function renderConfigToml(
     // O remetente da mensagem é a própria caixa (envelope e cabeçalho; ver sender-policy.ts). Sempre presente:
     // a impressão digital muda e as instalações existentes reiniciam o Stalwart uma vez para aplicar.
     ...senderPolicyKeys(),
+    ...spamFilterKeys(),
     "",
     "[server.listener.smtp]",
     'bind = ["[::]:25"]',
@@ -829,6 +1094,8 @@ export function renderConfigToml(
     'user = "admin"',
     `secret = "${adminSecret}"`,
     "",
+    ...outboundRoute(),
+    ...cacheSection(),
     "[storage]",
     'data = "rocksdb"',
     'fts = "rocksdb"',
@@ -842,7 +1109,7 @@ export function renderConfigToml(
     "",
     "[store.rocksdb]",
     'type = "rocksdb"',
-    'path = "/opt/stalwart-mail/data"',
+    `path = "${STALWART_DATA_DIR}"`,
     'compression = "lz4"',
     "",
     "[tracer.stdout]",
