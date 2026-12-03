@@ -190,7 +190,12 @@ export interface StalwartUpgradeRecord {
   backupVolume: string | null;
   /** Nomes de exibição lidos do Stalwart antigo antes da troca (a migração os perde); some quando reaplicados. */
   displayNames?: Record<string, string>;
+  /** Troca feita, mas a reconstrução do índice de busca ou o recálculo de cota falhou: a sincronização tenta de novo. */
+  maintenancePending?: UpgradeMaintenanceTask[];
 }
+
+/** Manutenção pedida ao servidor depois da troca: reconstrução do índice de busca e recálculo de cota. */
+export type UpgradeMaintenanceTask = "reindex" | "quota";
 
 const ROLLBACK_HINT =
   "Para voltar à versão anterior, siga o roteiro \"Voltar para a versão anterior\" na documentação do e-mail (comoFuncionaSistema/email/atualizar-servidor.json): ele põe de volta a cópia dos dados e a imagem antiga.";
@@ -206,6 +211,9 @@ export function upgradeStatusMessage(record: StalwartUpgradeRecord | null | unde
     case "done":
       return null;
     case "in_progress":
+      if (record.detail) {
+        return `A atualização do servidor de e-mail parou e ele está fora do ar. Motivo: ${record.detail}. O painel não cria a versão nova sem a cópia completa dos dados antigos (ela converteria os dados sem volta); os dados continuam no volume, sem conversão. Para voltar a ter e-mail, siga os passos 2 e 5 do roteiro "Voltar para a versão anterior" na documentação do e-mail (comoFuncionaSistema/email/atualizar-servidor.json): painel na versão anterior e Iniciar.`;
+      }
       return "O servidor de e-mail está sendo atualizado para a versão nova (correções de segurança da Stalwart). Enquanto isso ele fica fora do ar: alguns minutos, mais quando há muito e-mail guardado (antes de trocar, o painel copia os dados). Quem enviar mensagem nesse tempo tem o envio repetido pelo próprio servidor de quem enviou. Não é preciso fazer nada; se o painel reiniciar no meio, ele continua sozinho na próxima sincronização.";
     case "no_space":
       return `A atualização do servidor de e-mail (para corrigir falhas de segurança da Stalwart) está pendente: falta espaço em disco para guardar antes uma cópia dos dados.${why} O servidor continua na versão anterior, funcionando. Libere espaço; o painel tenta de novo sozinho na próxima sincronização (de hora em hora).`;

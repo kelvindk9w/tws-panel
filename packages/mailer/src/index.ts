@@ -27,6 +27,7 @@ export {
   type StalwartUpgradeOutcome,
   type StalwartUpgradeRecord,
   type UpgradeBlockReason,
+  type UpgradeMaintenanceTask,
 } from "./upgrade.js";
 export {
   parseMailMemoryLimit,

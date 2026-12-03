@@ -70,6 +70,7 @@ import {
   upgradeStatusMessage,
   type SendHookConfig,
   type StalwartUpgradeRecord,
+  type UpgradeMaintenanceTask,
   type StalwartAdminAccess,
   verifyDnsRecords,
   type DnsResolverLike,
@@ -767,6 +768,15 @@ export class MailService {
     await this.refreshAdminAccess();
     // Container ainda na v0.11: troca de versão antes (pedido de quem clicou, então tenta mesmo depois de uma falha).
     if ((await this.upgradeServer(true)) === "pending") {
+      // Iniciar quer o e-mail no ar: num bloqueio, o gerenciador deixou a versão anterior rodando. A resposta diz isso
+      // e o motivo de a atualização seguir pendente; só sem servidor rodando é erro.
+      const legacy = this.manager();
+      if ((await legacy.status()).running) {
+        await this.applyMemoryLimit(legacy);
+        const status = await this.status();
+        const why = status.message ?? "A atualização para a versão nova segue pendente.";
+        return { ...status, message: `O servidor de e-mail está ligado na versão anterior; a atualização para a versão nova segue pendente. ${why}` };
+      }
       throw httpError(
         409,
         "mail_upgrade_pending",
@@ -856,11 +866,11 @@ export class MailService {
     });
     // ANTES de parar qualquer coisa: se o painel cair no meio (cópia, troca do container, migração), a próxima
     // sincronização sabe que a troca estava em curso e a retoma (ou religa a versão anterior); a página avisa
-    this.data.stalwartUpgrade = record("in_progress", null, previous?.backupVolume ?? null);
+    this.data.stalwartUpgrade = record("in_progress", null, needed.legacy ? manager.backupVolume() : null);
     await this.save();
     let outcome: Awaited<ReturnType<StalwartManager["upgradeIfNeeded"]>>;
     try {
-      outcome = await manager.upgradeIfNeeded({ resume: resuming });
+      outcome = await manager.upgradeIfNeeded({ startOld: forced || resuming });
     } catch (err) {
       // só a criação do container novo lança, e o antigo já tinha sido removido: uma nova partida ou o roteiro de volta
       return this.upgradeStartFailed("a troca de versão do servidor de e-mail falhou depois de remover o container antigo", err);
@@ -900,6 +910,29 @@ export class MailService {
   private async resumeUpgrade(): Promise<"upgraded" | "pending"> {
     const certificates = await this.currentCertificates();
     const manager = this.manager(certificates);
+    const current = this.data.stalwartUpgrade!;
+    // Sem container e com dados da v0.11 (troca da imagem antiga): a versão nova os converteria sem volta. Só cria com a
+    // cópia completa guardada (o antigo só é removido depois dela; isto é a conferência de que ela está lá).
+    if (current.backupVolume) {
+      let missing: boolean;
+      try {
+        missing = (await manager.containerImage()) === null;
+      } catch (err) {
+        this.log("E-mail: não consegui conferir o servidor de e-mail para continuar a atualização; confiro de novo na próxima sincronização", {
+          error: errorText(err),
+        });
+        return "pending";
+      }
+      if (missing && !(await manager.backupComplete())) {
+        const detail = `a troca foi interrompida depois de remover o servidor antigo e a cópia dos dados no volume ${current.backupVolume} não está completa`;
+        if (current.detail !== detail) {
+          this.data.stalwartUpgrade = { ...current, detail };
+          await this.save();
+        }
+        this.log(`E-mail: não crio a versão nova do servidor de e-mail: ${detail}. Os dados continuam no volume, sem conversão.`);
+        return "pending";
+      }
+    }
     this.log("E-mail: continuando a atualização interrompida do servidor de e-mail (o painel reiniciou no meio); ligando a versão nova.");
     try {
       await manager.start();
@@ -982,36 +1015,64 @@ export class MailService {
         error: errorText(err),
       });
     }
-    // A v0.15 não traz o índice de busca da v0.11 (a busca não acharia as mensagens de antes) e conta a cota de outro
-    // jeito: reconstrói o índice (em segundo plano no servidor) e recalcula a cota de cada conta (UPGRADING/v0_15.md).
-    try {
-      await client.reindexEmailSearch();
-    } catch (err) {
-      this.log("E-mail: não consegui pedir a reconstrução do índice de busca depois da atualização", {
-        error: errorText(err),
-      });
-    }
-    try {
-      for (const account of await client.listPrincipals("individual")) {
-        await client.recalculateQuota(account.name).catch((err: unknown) =>
-          this.log(`E-mail: não consegui recalcular a cota de ${account.name} depois da atualização`, { error: errorText(err) }),
-        );
-      }
-    } catch (err) {
-      this.log("E-mail: não consegui listar as contas para recalcular a cota depois da atualização", {
-        error: errorText(err),
-      });
-    }
+    const pending = await this.upgradeMaintenance(client, ["reindex", "quota"]);
     this.data.stalwartUpgrade = {
       state: "done",
       at: new Date(this.now()).toISOString(),
       detail: null,
       backupVolume: current?.backupVolume ?? null,
+      ...(pending.length > 0 ? { maintenancePending: pending } : {}),
     };
     await this.save();
     this.log(
       `E-mail: servidor de e-mail atualizado e respondendo${current?.backupVolume ? `; a cópia dos dados da versão anterior fica no volume ${current.backupVolume}` : ""}${failed ? ` (${failed} nome(s) de exibição para conferir)` : ""}.`,
     );
+  }
+
+  /**
+   * A v0.15 não traz o índice de busca da v0.11 (a busca não acharia as mensagens de antes) e conta a cota de outro
+   * jeito: reconstrói o índice (em segundo plano no servidor) e recalcula a cota de cada conta (UPGRADING/v0_15.md).
+   * Devolve o que não deu certo (vai para o log e é tentado de novo na sincronização seguinte).
+   */
+  private async upgradeMaintenance(client: StalwartClient, tasks: UpgradeMaintenanceTask[]): Promise<UpgradeMaintenanceTask[]> {
+    const failed: UpgradeMaintenanceTask[] = [];
+    if (tasks.includes("reindex")) {
+      try {
+        await client.reindexEmailSearch();
+      } catch (err) {
+        failed.push("reindex");
+        this.log("E-mail: não consegui pedir a reconstrução do índice de busca depois da atualização; tento de novo na próxima sincronização", {
+          error: errorText(err),
+        });
+      }
+    }
+    if (tasks.includes("quota")) {
+      let quotaFailed = false;
+      try {
+        for (const account of await client.listPrincipals("individual")) {
+          await client.recalculateQuota(account.name).catch((err: unknown) => {
+            quotaFailed = true;
+            this.log(`E-mail: não consegui recalcular a cota de ${account.name} depois da atualização`, { error: errorText(err) });
+          });
+        }
+      } catch (err) {
+        quotaFailed = true;
+        this.log("E-mail: não consegui listar as contas para recalcular a cota depois da atualização", {
+          error: errorText(err),
+        });
+      }
+      if (quotaFailed) failed.push("quota");
+    }
+    return failed;
+  }
+
+  /** Sincronização depois de uma troca com índice ou cota pendente: tenta de novo o que faltou. */
+  private async retryUpgradeMaintenance(record: StalwartUpgradeRecord, tasks: UpgradeMaintenanceTask[]): Promise<void> {
+    const pending = await this.upgradeMaintenance(this.client(), tasks);
+    const { maintenancePending: _done, ...rest } = record;
+    this.data.stalwartUpgrade = pending.length > 0 ? { ...rest, maintenancePending: pending } : rest;
+    await this.save();
+    if (pending.length === 0) this.log("E-mail: índice de busca e cota das contas em dia depois da atualização do servidor de e-mail.");
   }
 
   // -------------------------------------------------------------------------
@@ -1169,6 +1230,10 @@ export class MailService {
     // troca que não tinha respondido e subiu depois (partida manual, reinício do Docker): termina o que faltou
     // Só quando a API já responde; antes disso a migração dos dados pode estar rodando, e reiniciar no meio dela só
     // atrasa: a sincronização não mexe em nada e confere de novo na próxima.
+    const leftover = this.data.stalwartUpgrade;
+    if (leftover?.state === "done" && leftover.maintenancePending?.length) {
+      await this.retryUpgradeMaintenance(leftover, leftover.maintenancePending);
+    }
     if (this.data.stalwartUpgrade?.state === "start_failed") {
       const ready = await this.manager()
         .waitReady(30_000)

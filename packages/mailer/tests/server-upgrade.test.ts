@@ -60,6 +60,8 @@ interface World {
   volumeCreate: Result;
   networkCreate: Result;
   create: Result;
+  backupVolumeExists: boolean;
+  backupMarker: boolean;
 }
 
 let world: World;
@@ -87,6 +89,8 @@ function daemon(args: string[]): Result {
   if (cmd === "image" && args[1] === "inspect") return world.imagePresent ? ok("sha256:x\n") : fail("No such image");
   if (cmd === "pull") return world.pull;
   if (cmd === "volume" && args[1] === "create") return world.volumeCreate;
+  if (cmd === "volume" && args[1] === "inspect") return world.backupVolumeExists ? ok("[]") : fail("no such volume");
+  if (cmd === "run" && script(args) === "test -f /copia/COPIA-COMPLETA" && !isHelper(args)) return world.backupMarker ? ok() : fail("");
   if (cmd === "network" && args[1] === "inspect") return fail("No such network");
   if (cmd === "network" && args[1] === "create") return world.networkCreate;
   if (isHelper(args)) {
@@ -140,6 +144,8 @@ beforeEach(async () => {
     volumeCreate: ok("paas_stalwart_data_copia_v0_11\n"),
     networkCreate: ok(),
     create: ok(),
+    backupVolumeExists: true,
+    backupMarker: true,
   };
   responder = daemon;
 });
@@ -352,18 +358,48 @@ describe("upgradeIfNeeded — bloqueios: o servidor antigo continua como estava"
     expect(calls.some((a) => a[0] === "start")).toBe(false);
   });
 
-  it("servidor parado por uma troca interrompida (resume): num bloqueio, volta a rodar", async () => {
-    world.running = false;
-    world.copy = { code: 3, stdout: "", stderr: "a cópia falhou (disco cheio ou erro de leitura)\n" };
-    expect(await manager().upgradeIfNeeded({ resume: true })).toMatchObject({ kind: "blocked", reason: "copy_failed" });
-    expect(world.running).toBe(true);
-    // também quando nem chega a parar (sem espaço)
-    calls.length = 0;
-    world.running = false;
-    world.preflight = preflightOut({ bytes: 4 * GiB, livre: 1 * GiB });
-    expect(await manager().upgradeIfNeeded({ resume: true })).toMatchObject({ kind: "blocked", reason: "no_space" });
-    expect(calls.filter((a) => a[0] === "start")).toEqual([["start", "paas-stalwart"]]);
-    expect(calls.some((a) => a[0] === "stop")).toBe(false);
+  describe("servidor parado + Iniciar (ou troca interrompida, startOld): em QUALQUER bloqueio a versão anterior fica rodando", () => {
+    const blocks: Array<[string, () => void]> = [
+      ["não deu para ler a versão", () => void (world.inspectError = "permission denied")],
+      ["sem internet para baixar a imagem nova", () => {
+        world.imagePresent = false;
+        world.pull = fail("no such host");
+      }],
+      ["medição que falhou", () => void (world.preflight = fail("find: not found"))],
+      ["sem espaço", () => void (world.preflight = preflightOut({ bytes: 4 * GiB, livre: 1 * GiB }))],
+      ["não deu para criar o volume da cópia", () => void (world.volumeCreate = fail("no space left on device"))],
+      ["não deu para parar", () => void (world.stop = fail("timeout"))],
+      ["cópia que falhou", () => void (world.copy = { code: 3, stdout: "", stderr: "a cópia falhou (disco cheio ou erro de leitura)\n" })],
+      ["marca ausente depois da cópia", () => void (world.markerAfterCopy = false)],
+      ["remoção do antigo que falhou", () => void (world.rm = fail("busy"))],
+      ["rede que não deu para criar", () => void (world.networkCreate = fail("pool overlaps"))],
+    ];
+    for (const [name, arrange] of blocks) {
+      it(name, async () => {
+        world.running = false;
+        arrange();
+        expect(await manager().upgradeIfNeeded({ startOld: true })).toMatchObject({ kind: "blocked" });
+        expect(calls.at(-1)).toEqual(["start", "paas-stalwart"]);
+        expect(world.running).toBe(true);
+        expect(calls.some((a) => isServerRm(a) && world.rm.code === 0)).toBe(false);
+        expect(calls.some((a) => a[0] === "create")).toBe(false);
+      });
+    }
+
+    it("sem startOld, o servidor parado de propósito continua parado (ex.: sem internet)", async () => {
+      world.running = false;
+      world.imagePresent = false;
+      world.pull = fail("no such host");
+      expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "blocked", reason: "pull_failed" });
+      expect(calls.some((a) => a[0] === "start")).toBe(false);
+    });
+
+    it("servidor rodando e sem internet: continua rodando (o start só confirma)", async () => {
+      world.imagePresent = false;
+      world.pull = fail("no such host");
+      await manager().upgradeIfNeeded();
+      expect(world.running).toBe(true);
+    });
   });
 
   it("auxiliar da cópia que estourou o prazo ou falhou é removido (não segue copiando junto com a próxima tentativa)", async () => {
@@ -472,5 +508,26 @@ describe("stalwartBackupPaths — pastas que o backup do e-mail lê no container
     expect(await stalwartBackupPaths("paas-stalwart")).toEqual(current);
     world.inspectError = "daemon fora";
     expect(await stalwartBackupPaths("paas-stalwart")).toEqual(current);
+  });
+});
+
+describe("backupComplete — a cópia do Stalwart antigo está completa? (retomada sem container)", () => {
+  it("volume com a marca: sim; sem a marca: não", async () => {
+    expect(await manager().backupComplete()).toBe(true);
+    const check = calls.find((a) => a[0] === "run")!;
+    expect(check).toEqual(expect.arrayContaining(["--network", "none", "paas_stalwart_data_copia_v0_11:/copia:ro", STALWART_IMAGE]));
+    world.backupMarker = false;
+    expect(await manager().backupComplete()).toBe(false);
+  });
+
+  it("volume que não existe: não, e não roda nada (o docker run criaria o volume vazio)", async () => {
+    world.backupVolumeExists = false;
+    expect(await manager().backupComplete()).toBe(false);
+    expect(calls.some((a) => a[0] === "run")).toBe(false);
+  });
+
+  it("nome do volume da cópia derivado do volume de dados", () => {
+    expect(manager().backupVolume()).toBe("paas_stalwart_data_copia_v0_11");
+    expect(new StalwartManager({ configDir, hostname: "h", adminSecret: "s", ports, dataVolume: "outro_data" }).backupVolume()).toBe("outro_data_copia_v0_11");
   });
 });

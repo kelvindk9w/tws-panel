@@ -145,6 +145,12 @@ describe("aviso na página E-mail", () => {
     expect(msg).not.toContain("Motivo");
   });
 
+  it("troca interrompida que não pode seguir (sem a cópia completa): diz que parou, por quê e como voltar a ter e-mail", () => {
+    const msg = upgradeStatusMessage(rec("in_progress", "a cópia não está completa"))!;
+    expect(msg).toMatch(/parou.*fora do ar.*Motivo: a cópia não está completa.*sem conversão.*passos 2 e 5/);
+    expect(msg).not.toContain("continua sozinho");
+  });
+
   it("partida que falhou aponta a cópia e o roteiro de volta", () => {
     const msg = upgradeStatusMessage(rec("start_failed"))!;
     expect(msg).toContain("vol_copia");

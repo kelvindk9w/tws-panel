@@ -35,7 +35,12 @@ const waits: Array<number | undefined> = [];
 const managerCerts: unknown[] = [];
 let startError: Error | null = null;
 /** O que upgradeIfNeeded recebeu e o estado gravado em mail.json no momento da chamada (antes de parar qualquer coisa). */
-const upgradeCalls: Array<{ resume?: boolean; stored: unknown }> = [];
+const upgradeCalls: Array<{ startOld?: boolean; stored: unknown }> = [];
+/** Retomada sem container: o container não existe e a cópia está (ou não) completa. */
+let containerMissing: boolean | Error = false;
+let backupOk = true;
+/** O gerenciador deixa a versão anterior rodando num bloqueio pedido (startOld); false simula o `docker start` falhando. */
+let oldStarts = true;
 
 let principals: Array<{ name: string; description?: string }> | Error = [];
 const nameCalls: Array<{ email: string; name: string }> = [];
@@ -59,13 +64,26 @@ vi.mock("@paas/mailer", async (importOriginal) => {
       if (needed instanceof Error) throw needed;
       return needed;
     }
-    async upgradeIfNeeded(opts: { resume?: boolean } = {}) {
+    async upgradeIfNeeded(opts: { startOld?: boolean } = {}) {
       order.push("upgradeIfNeeded");
       const disk = JSON.parse(readFileSync(path.join(dir, "mail", "mail.json"), "utf8")) as { stalwartUpgrade?: unknown };
       upgradeCalls.push({ ...opts, stored: disk.stalwartUpgrade });
       if (outcome instanceof Error) throw outcome;
       if (outcome.kind === "upgraded") needed = null;
+      if (outcome.kind === "blocked" && opts.startOld && oldStarts) running = true;
       return outcome;
+    }
+    backupVolume() {
+      return "paas_stalwart_data_copia_v0_11";
+    }
+    async containerImage() {
+      order.push("containerImage");
+      if (containerMissing instanceof Error) throw containerMissing;
+      return containerMissing ? null : this.image;
+    }
+    async backupComplete() {
+      order.push("backupComplete");
+      return backupOk;
     }
     async configUsesCurrentLayout() {
       return layout;
@@ -192,6 +210,9 @@ beforeEach(async () => {
   managerCerts.length = 0;
   startError = null;
   upgradeCalls.length = 0;
+  containerMissing = false;
+  backupOk = true;
+  oldStarts = true;
   principals = [
     { name: "contato@exemplo.com", description: "Nome antigo no servidor" },
     { name: "vendas@exemplo.com", description: "Vendas" },
@@ -424,12 +445,12 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     await make().syncTls();
     expect(upgradeCalls).toEqual([
       {
-        resume: false,
+        startOld: false,
         stored: {
           state: "in_progress",
           at: new Date(NOW).toISOString(),
           detail: null,
-          backupVolume: null,
+          backupVolume: "paas_stalwart_data_copia_v0_11",
           displayNames: { "contato@exemplo.com": "Nome antigo no servidor", "vendas@exemplo.com": "Vendas" },
         },
       },
@@ -447,7 +468,7 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
   it("caiu antes de parar (servidor antigo rodando): a sincronização retoma a troca e termina", async () => {
     await seed(inProgress());
     await expect(make().syncTls()).resolves.toBe("restarted");
-    expect(upgradeCalls[0]!.resume).toBe(true);
+    expect(upgradeCalls[0]!.startOld).toBe(true);
     expect(messages().some((m) => m.includes("continuando a atualização interrompida"))).toBe(true);
     // nomes guardados antes e os lidos agora
     expect(nameCalls).toContainEqual({ email: "outra@exemplo.com", name: "Outra" });
@@ -459,7 +480,7 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     running = false;
     principals = new Error("não deveria ler: servidor parado");
     await expect(make().syncTls()).resolves.toBe("restarted");
-    expect(upgradeCalls[0]!.resume).toBe(true);
+    expect(upgradeCalls[0]!.startOld).toBe(true);
     expect(nameCalls).toContainEqual({ email: "outra@exemplo.com", name: "Outra" });
     expect(messages()).not.toContain("E-mail: não consegui ler os nomes de exibição antes da atualização; uso os do cadastro do painel");
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
@@ -470,7 +491,7 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     running = false;
     outcome = { kind: "blocked", reason: "no_space", detail: "a cópia precisa de 2.0 GiB livres", backupVolume: "v" };
     await expect(make().syncTls()).resolves.toBe("none");
-    expect(upgradeCalls[0]!.resume).toBe(true);
+    expect(upgradeCalls[0]!.startOld).toBe(true);
     const disk = await stored();
     expect(disk.stalwartUpgrade).toMatchObject({ state: "no_space", displayNames: { "outra@exemplo.com": "Outra" } });
     expect((await make().status()).message).toContain("continua na versão anterior");
@@ -501,8 +522,10 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     await seed(inProgress({ backupVolume: "paas_stalwart_data_copia_v0_11" }));
     needed = null;
     running = false;
+    containerMissing = true;
     await expect(make().syncTls()).resolves.toBe("restarted");
-    expect(order).toEqual(["upgradeNeeded", "start", "waitReady"]);
+    // sem container: confere a cópia completa antes de criar a versão nova
+    expect(order).toEqual(["upgradeNeeded", "containerImage", "backupComplete", "start", "waitReady"]);
     expect(waits).toEqual([15 * 60_000]);
     expect(nameCalls).toContainEqual({ email: "outra@exemplo.com", name: "Outra" });
     expect(reindexCalls).toBe(1);
@@ -514,7 +537,8 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     await seed(inProgress({ backupVolume: "paas_stalwart_data_copia_v0_11" }));
     needed = null;
     await expect(make(true).syncTls()).resolves.toBe("restarted");
-    expect(order.slice(order.indexOf("upgradeNeeded"))).toEqual(["upgradeNeeded", "start", "connect", "waitReady"]);
+    // o container existe (na versão nova): não precisa conferir a cópia
+    expect(order.slice(order.indexOf("upgradeNeeded"))).toEqual(["upgradeNeeded", "containerImage", "start", "connect", "waitReady"]);
     expect(quotaCalls.length).toBeGreaterThan(0);
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
   });
@@ -538,11 +562,58 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "start_failed", detail: "o Stalwart não respondeu em 900 s" });
   });
 
+  it("retomada sem container e sem a cópia completa: não cria a versão nova; guarda o motivo e a página explica", async () => {
+    await seed(inProgress({ backupVolume: "paas_stalwart_data_copia_v0_11" }));
+    needed = null;
+    running = false;
+    containerMissing = true;
+    backupOk = false;
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect(order).not.toContain("start");
+    const disk = await stored();
+    expect(disk.stalwartUpgrade).toMatchObject({ state: "in_progress", detail: expect.stringContaining("não está completa") });
+    expect((await make().status()).message).toMatch(/parou.*sem conversão.*passos 2 e 5/);
+    expect(messages().some((m) => m.includes("não crio a versão nova"))).toBe(true);
+
+    // de novo na sincronização seguinte: mesmo motivo, sem regravar
+    order.length = 0;
+    await make().syncTls();
+    expect(order).toContain("backupComplete");
+    expect(order).not.toContain("start");
+  });
+
+  it("retomada sem container e com a cópia completa: cria a versão nova; sem cópia (troca sem a imagem antiga), nem confere", async () => {
+    await seed(inProgress({ backupVolume: "paas_stalwart_data_copia_v0_11" }));
+    needed = null;
+    running = false;
+    containerMissing = true;
+    await expect(make().syncTls()).resolves.toBe("restarted");
+    expect(order).toContain("backupComplete");
+    expect(order).toContain("start");
+
+    order.length = 0;
+    await seed(inProgress({ backupVolume: null }));
+    running = false;
+    await make().syncTls();
+    expect(order).not.toContain("backupComplete");
+    expect(order).toContain("start");
+  });
+
+  it("retomada: não deu para conferir o container: confere de novo depois, sem criar nada", async () => {
+    await seed(inProgress({ backupVolume: "paas_stalwart_data_copia_v0_11" }));
+    needed = null;
+    running = false;
+    containerMissing = new Error("daemon fora");
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect(order).not.toContain("start");
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "in_progress", detail: null });
+  });
+
   it("Iniciar com a troca interrompida: retoma e sobe", async () => {
     await seed(inProgress());
     running = false;
     const status = await make().startServer();
-    expect(upgradeCalls[0]!.resume).toBe(true);
+    expect(upgradeCalls[0]!.startOld).toBe(true);
     expect(status.message).toBeNull();
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
   });
@@ -577,15 +648,46 @@ describe("Iniciar o servidor", () => {
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
   });
 
-  it("troca bloqueada: 409 com o motivo, e o start não roda (nada de configuração nova no container antigo)", async () => {
-    await seed();
-    outcome = { kind: "blocked", reason: "pull_failed", detail: "sem internet", backupVolume: "v" };
-    await expect(make().startServer()).rejects.toMatchObject({ statusCode: 409, code: "mail_upgrade_pending" });
-    expect(order).not.toContain("start");
+  describe("servidor parado + Iniciar + troca bloqueada: a versão anterior fica rodando e a resposta diz isso", () => {
+    const blocks = [
+      ["pull_failed", "não deu para baixar a imagem nova: no such host"],
+      ["inspect_failed", "permission denied"],
+      ["no_space", "a cópia precisa de 4.4 GiB livres"],
+      ["copy_failed", "a cópia falhou (disco cheio ou erro de leitura)"],
+      ["swap_failed", "não deu para remover o container antigo paas-stalwart: busy"],
+    ] as const;
+    for (const [reason, detail] of blocks) {
+      it(reason, async () => {
+        await seed();
+        running = false;
+        outcome = { kind: "blocked", reason, detail, backupVolume: "v" };
+        const status = await make().startServer();
+        // pedido do Iniciar: num bloqueio, o gerenciador deixa a versão anterior rodando
+        expect(upgradeCalls[0]!.startOld).toBe(true);
+        expect(running).toBe(true);
+        expect(status.running).toBe(true);
+        expect(status.message).toMatch(/^O servidor de e-mail está ligado na versão anterior; a atualização para a versão nova segue pendente\./);
+        expect(status.message).toContain(`Motivo: ${detail}`);
+        // nada de configuração nova no container antigo; só o teto de memória
+        expect(order).not.toContain("start");
+        expect(order).toContain("memory");
+        expect((await stored()).stalwartUpgrade).toMatchObject({ state: reason });
+      });
+    }
+
+    it("a versão anterior não voltou a rodar: 409 com o motivo", async () => {
+      await seed();
+      running = false;
+      oldStarts = false;
+      outcome = { kind: "blocked", reason: "pull_failed", detail: "sem internet", backupVolume: "v" };
+      await expect(make().startServer()).rejects.toMatchObject({ statusCode: 409, code: "mail_upgrade_pending", message: expect.stringContaining("sem internet") });
+      expect(order).not.toContain("start");
+    });
   });
 
-  it("não deu para ler a versão: 409 com aviso genérico, sem subir nada", async () => {
+  it("não deu para ler a versão e o servidor está parado: 409 com aviso genérico, sem subir nada", async () => {
     await seed();
+    running = false;
     needed = new Error("daemon fora");
     await expect(make().startServer()).rejects.toMatchObject({
       statusCode: 409,
@@ -636,16 +738,44 @@ describe("falhas depois da troca não desfazem nada", () => {
     reindexError = new Error("403");
     failQuotaFor = "contato@exemplo.com";
     await make().syncTls();
-    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done", maintenancePending: ["reindex", "quota"] });
     expect(quotaCalls).toEqual(["vendas@exemplo.com", "semnome@exemplo.com"]);
     expect(logs).toContainEqual({
-      message: "E-mail: não consegui pedir a reconstrução do índice de busca depois da atualização",
+      message: "E-mail: não consegui pedir a reconstrução do índice de busca depois da atualização; tento de novo na próxima sincronização",
       meta: { error: "403" },
     });
     expect(logs).toContainEqual({
       message: "E-mail: não consegui recalcular a cota de contato@exemplo.com depois da atualização",
       meta: { error: "conta não encontrada" },
     });
+    // a página não mostra aviso (a troca está feita); a sincronização seguinte tenta de novo o que faltou
+    expect((await make().status()).message).toBeNull();
+
+    // ainda falhando: continua pendente (só o que falhou)
+    reindexError = null;
+    quotaCalls.length = 0;
+    reindexCalls = 0;
+    await make().syncTls();
+    expect(reindexCalls).toBe(1);
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done", maintenancePending: ["quota"] });
+
+    // resolvido: o pendente some
+    failQuotaFor = null;
+    reindexCalls = 0;
+    quotaCalls.length = 0;
+    await make().syncTls();
+    expect(reindexCalls).toBe(0);
+    expect(quotaCalls).toEqual(["contato@exemplo.com", "vendas@exemplo.com", "semnome@exemplo.com"]);
+    expect((await stored()).stalwartUpgrade).not.toHaveProperty("maintenancePending");
+    expect(messages()).toContain("E-mail: índice de busca e cota das contas em dia depois da atualização do servidor de e-mail.");
+  });
+
+  it("troca feita sem pendência: a sincronização não pede índice nem cota de novo", async () => {
+    await seed({ stalwartUpgrade: { state: "done", at: new Date(NOW).toISOString(), detail: null, backupVolume: "v" } });
+    needed = null;
+    await make().syncTls();
+    expect(reindexCalls).toBe(0);
+    expect(quotaCalls).toEqual([]);
   });
 
   it("não deu para listar as contas depois da troca: sem recálculo de cota, a troca fica feita", async () => {
