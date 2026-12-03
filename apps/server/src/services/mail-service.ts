@@ -805,7 +805,8 @@ export class MailService {
       this.data.tls = this.tlsState(certificates);
       await this.save();
     }
-    if (finishing) await this.finishUpgrade();
+    // o fim da troca grava o registro dela: na fila única de reinícios, relendo-o lá (ver inRestartQueue)
+    if (finishing) await this.inRestartQueue(() => this.finishStartFailed(null));
     return this.status();
   }
 
@@ -821,9 +822,19 @@ export class MailService {
    * o motivo fica em mail.json → stalwartUpgrade e na página). Nunca lança: o resultado vai para o log.
    */
   private upgradeServer(forced: boolean): Promise<"none" | "upgraded" | "pending"> {
+    return this.inRestartQueue(() => this.doUpgradeServer(forced));
+  }
+
+  /**
+   * Roda `task` na fila única de reinícios desta pasta de dados, depois do que já está nela. Tudo o que lê e grava o
+   * registro da troca (stalwartUpgrade) passa por aqui, lendo-o lá dentro: uma gravação nunca cai no meio de outra
+   * (ex.: a sincronização repetindo o índice e a cota e a restauração de um backup antigo registrando a conversão).
+   * `task` não pode pedir outro reinício nem outra tarefa da fila (esperaria por si mesma).
+   */
+  private inRestartQueue<T>(task: () => Promise<T>): Promise<T> {
     const slot = RESTARTS.get(this.mailDir) ?? { tail: Promise.resolve(), waiting: null };
     RESTARTS.set(this.mailDir, slot);
-    const run = slot.tail.catch(() => undefined).then(() => this.doUpgradeServer(forced));
+    const run = slot.tail.catch(() => undefined).then(task);
     slot.tail = run.then(noop, noop);
     return run;
   }
@@ -967,13 +978,19 @@ export class MailService {
    * do cadastro, regras de spam, índice de busca e cota (UPGRADING/v0_15.md da Stalwart pede o índice e a cota).
    * Container ainda na v0.11 (troca pendente): não registra nada; a troca normal cuida deles, com a cópia antes.
    * Não liga nem para nada: quem restaura chama, com o servidor parado, antes de pôr os dados de volta.
+   * Na fila única de reinícios (ver inRestartQueue); conversão já registrada (in_progress restored) fica como está.
    */
-  async markRestoredLegacyData(): Promise<"marked" | "legacy_container"> {
+  markRestoredLegacyData(): Promise<"marked" | "legacy_container"> {
+    return this.inRestartQueue(() => this.doMarkRestoredLegacyData());
+  }
+
+  private async doMarkRestoredLegacyData(): Promise<"marked" | "legacy_container"> {
     await this.ensureLoaded();
     const image = await this.manager()
       .containerImage()
       .catch(() => null);
     if (image !== null && isLegacyStalwartImage(image)) return "legacy_container";
+    if (this.data.stalwartUpgrade?.state === "in_progress" && this.data.stalwartUpgrade.restored) return "marked";
     this.data.stalwartUpgrade = { state: "in_progress", at: new Date(this.now()).toISOString(), detail: null, backupVolume: null, restored: true };
     await this.save();
     this.log("E-mail: dados restaurados de um backup feito na versão anterior do servidor de e-mail; a próxima partida da versão nova os converte e o painel termina a atualização.");
@@ -1031,6 +1048,26 @@ export class MailService {
       });
       return {};
     }
+  }
+
+  /**
+   * Termina uma troca cuja versão nova não tinha respondido (start_failed), relendo o registro (na fila única de
+   * reinícios: outra tarefa pode tê-lo mudado enquanto esta esperava). Com `readyTimeoutMs`, antes confere que a API
+   * responde. Devolve false só quando ela ainda não responde.
+   */
+  private async finishStartFailed(readyTimeoutMs: number | null): Promise<boolean> {
+    if (this.data.stalwartUpgrade?.state !== "start_failed") return true;
+    if (readyTimeoutMs !== null) {
+      const ready = await this.manager()
+        .waitReady(readyTimeoutMs)
+        .then(
+          () => true,
+          () => false,
+        );
+      if (!ready) return false;
+    }
+    await this.finishUpgrade();
+    return true;
   }
 
   /**
@@ -1181,7 +1218,7 @@ export class MailService {
       // 15 min) e rodando o fim da troca (nomes, regras de spam, índice de busca, cota).
       if ((await this.manager().configUsesCurrentLayout()) === false) {
         this.log("E-mail: a configuração dentro do servidor de e-mail é de outra versão (backup antigo restaurado); regravo a de agora, reinicio e converto os dados.");
-        if (!(this.data.stalwartUpgrade?.state === "in_progress" && this.data.stalwartUpgrade.restored)) await this.markRestoredLegacyData();
+        await this.markRestoredLegacyData();
         if ((await this.finishRestoredLegacyData()) === "pending") {
           throw mailAuthRepairIncompleteError(this.data.stalwartUpgrade?.detail ?? "a conversão dos dados restaurados não terminou", this.data.adminSecret ?? null);
         }
@@ -1275,23 +1312,18 @@ export class MailService {
     }
     if (upgrade === "upgraded") return { result: "restarted", certificates };
     if (!(await this.manager().status()).running) return { result: "none", certificates };
-    // troca que não tinha respondido e subiu depois (partida manual, reinício do Docker): termina o que faltou
-    // Só quando a API já responde; antes disso a migração dos dados pode estar rodando, e reiniciar no meio dela só
-    // atrasa: a sincronização não mexe em nada e confere de novo na próxima.
-    const leftover = this.data.stalwartUpgrade;
-    if (leftover?.state === "done" && leftover.maintenancePending?.length) {
-      await this.retryUpgradeMaintenance(leftover, leftover.maintenancePending);
-    }
-    if (this.data.stalwartUpgrade?.state === "start_failed") {
-      const ready = await this.manager()
-        .waitReady(30_000)
-        .then(
-          () => true,
-          () => false,
-        );
-      if (!ready) return { result: "none", certificates };
-      await this.finishUpgrade();
-    }
+    // Troca feita com índice ou cota pendente: tenta de novo. Troca que não tinha respondido e subiu depois (partida
+    // manual, reinício do Docker): termina o que faltou, só quando a API já responde; antes disso a migração dos dados
+    // pode estar rodando, e reiniciar no meio dela só atrasa: a sincronização não mexe em nada e confere na próxima.
+    // Na fila única de reinícios, lendo o registro lá dentro (ver inRestartQueue).
+    const finished = await this.inRestartQueue(async () => {
+      const leftover = this.data.stalwartUpgrade;
+      if (leftover?.state === "done" && leftover.maintenancePending?.length) {
+        await this.retryUpgradeMaintenance(leftover, leftover.maintenancePending);
+      }
+      return this.finishStartFailed(30_000);
+    });
+    if (!finished) return { result: "none", certificates };
     // instalação existente ganha o teto de memória na primeira sincronização depois da atualização (1 min após o boot)
     await this.applyMemoryLimit(this.manager());
     await this.ensureDmarcAliases();
