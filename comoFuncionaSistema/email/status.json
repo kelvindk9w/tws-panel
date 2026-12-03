@@ -45,7 +45,7 @@
     "1. ensureLoaded(): carrega data/mail/mail.json (ou usa o estado vazio em memória se o arquivo não existir).",
     "2. Se data.adminSecret é null (nunca iniciado): retorna installed=false/running=false direto, SEM chamar o Docker.",
     "3. Senão: instancia StalwartManager e chama status() — docker inspect -f '{{.State.Running}}|{{.Config.Image}}' <containerName>; se rodando, tenta 'docker exec <container> stalwart --version' (binário da v0.15; como fallback, o 'stalwart-mail' da v0.11, enquanto a troca de versão não acontece) para extrair a versão via regex.",
-    "3b. Enquanto a troca da v0.11 para a versão fixada não terminar (mail.json → stalwartUpgrade), a message da resposta é o aviso da troca: o que aconteceu, que a versão anterior segue no ar (ou, se a nova não subiu, onde está a cópia e o roteiro de volta) e o que fazer. Ver atualizar-servidor.json.",
+    "3b. Enquanto a troca da v0.11 para a versão fixada não terminar (mail.json → stalwartUpgrade), a message da resposta é o aviso da troca: em andamento (in_progress), que o servidor está sendo atualizado e fica fora do ar alguns minutos; bloqueada, o que aconteceu, que a versão anterior segue no ar e o que fazer; se a nova não subiu, onde está a cópia e o roteiro de volta. Ver atualizar-servidor.json.",
     "4. Monta a mensagem amigável conforme o estado: parado → orienta iniciar; nunca criado → orienta provisionar; rodando → null."
   ],
   "dependencias": [

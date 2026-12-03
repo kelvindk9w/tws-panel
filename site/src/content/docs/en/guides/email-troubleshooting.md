@@ -128,14 +128,23 @@ panel starts) or when you click **Start server**:
 
 1. it downloads the new version before stopping anything;
 2. it checks that there is disk space for a copy of the data;
-3. it stops the server for a moment, copies its whole folder (configuration and data) to the
-   `paas_stalwart_data_copia_v0_11` volume and checks the copy;
-4. it starts the new version, which converts the data on its first start, and writes back the mailbox display names.
+3. it stops the server, copies its whole folder (configuration and data) to the `paas_stalwart_data_copia_v0_11`
+   volume, checks the copy (files, bytes and the date of each file), flushes it to disk and only then marks the copy as
+   complete;
+4. it starts the new version, which converts the data on its first start, and then writes back the mailbox display
+   names, asks the server to rebuild the search index (without it, webmail search would not find older messages) and
+   recalculates the used quota of each mailbox.
 
-Until the switch finishes, the **Email** page shows the reason and what to do. Without disk space, or when the new
-version cannot be downloaded, the server stays on the previous version, working, and the panel tries again later. If
-the copy fails, it is discarded and the old server runs again as it was. The panel never deletes the copy; after a
-few days with mail working, you can remove it to free space:
+During the switch, mail is down: a few minutes, longer when a lot of mail is stored. Whoever sends a message in that
+time has it retried by their own server. The **Email** page says it is updating. If the panel or the VPS restarts in
+the middle, the panel resumes the switch on its own at the next sync, or starts the previous version again if it
+cannot go on.
+
+If the switch cannot be done, the page shows the reason and what to do. Without disk space, or when the new version
+cannot be downloaded, the server stays on the previous version, working, and the panel tries again later. If the copy
+or the container swap fails before the old server is removed, the partial copy is discarded and the old server runs
+again. The mail backup keeps working while the server is on the previous version. The panel never deletes the copy;
+after a few days with mail working, you can remove it to free space:
 
 ```bash
 sudo docker volume rm paas_stalwart_data_copia_v0_11
@@ -148,7 +157,7 @@ because the copy is from before. The panel goes back too, because the new panel 
 the VPS:
 
 ```bash
-# 1. the copy must have the complete marker (files and bytes checked); without it, stop here
+# 1. the copy must have the complete marker (files, bytes and signature checked); without it, stop here
 sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/copia:ro --entrypoint sh \
   stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f \
   -c 'cat /copia/COPIA-COMPLETA && ls /copia/stalwart-mail/data | head'
@@ -172,6 +181,17 @@ Then, on the **Email** page, click **Start server** (the previous panel creates 
 data back) and **Sync with the mail server**. Check that the page shows version 0.11.8, that mailboxes log in to the
 webmail and that a test email goes out. The `paas_stalwart_data_copia_v0_11` and `paas_stalwart_data_v0_15` volumes
 stay until you decide to delete them.
+
+**What if the panel is updated again later?** The switch runs again on its own. Before converting, the panel compares
+the stored copy with the current data: since the server received mail after going back, they no longer match, and the
+panel **deletes the old copy and copies again** the current data. To keep the copy from before the first switch, copy
+it to another volume before updating the panel:
+
+```bash
+sudo docker volume create paas_stalwart_data_copia_v0_11_antiga
+sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/de:ro -v paas_stalwart_data_copia_v0_11_antiga:/para \
+  --entrypoint sh stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f -c 'cp -a /de/. /para/ && echo pronto'
+```
 
 ## Server logs
 

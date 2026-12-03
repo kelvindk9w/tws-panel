@@ -130,14 +130,23 @@ da atualização (cerca de 1 minuto depois de o painel subir) ou quando você cl
 
 1. baixa a versão nova antes de parar qualquer coisa;
 2. confere se há espaço em disco para uma cópia dos dados;
-3. para o servidor por alguns instantes, copia a pasta inteira dele (configuração e dados) para o volume
-   `paas_stalwart_data_copia_v0_11` e confere a cópia;
-4. sobe a versão nova, que converte os dados na primeira partida, e regrava os nomes de exibição das caixas.
+3. para o servidor, copia a pasta inteira dele (configuração e dados) para o volume
+   `paas_stalwart_data_copia_v0_11`, confere a cópia (arquivos, bytes e a data de cada arquivo), grava no disco e só
+   então marca a cópia como completa;
+4. sobe a versão nova, que converte os dados na primeira partida, e depois regrava os nomes de exibição das caixas,
+   pede ao servidor que reconstrua o índice de busca (sem isso, a busca do webmail não acharia as mensagens antigas)
+   e recalcula a cota usada de cada caixa.
 
-Enquanto a troca não termina, a página **E-mail** diz o motivo e o que fazer. Sem espaço em disco ou sem conseguir
-baixar a versão nova, o servidor continua na versão anterior, funcionando, e o painel tenta de novo depois. Se a cópia
-falhar, ela é descartada e o servidor antigo volta a rodar como estava. A cópia nunca é apagada pelo painel; depois de
-alguns dias com o e-mail funcionando, você pode removê-la para liberar espaço:
+Durante a troca o e-mail fica fora do ar: alguns minutos, mais quando há muito e-mail guardado. Quem enviar mensagem
+nesse tempo tem o envio repetido pelo próprio servidor de quem enviou. A página **E-mail** avisa que está atualizando.
+Se o painel ou a VPS reiniciar no meio, o painel continua a troca sozinho na sincronização seguinte, ou religa a
+versão anterior se ela não puder seguir.
+
+Se a troca não puder ser feita, a página diz o motivo e o que fazer. Sem espaço em disco ou sem conseguir baixar a
+versão nova, o servidor continua na versão anterior, funcionando, e o painel tenta de novo depois. Se a cópia ou a
+troca do container falhar antes de remover o servidor antigo, a cópia parcial é descartada e o servidor antigo volta a
+rodar. O backup do e-mail continua funcionando enquanto o servidor estiver na versão anterior. A cópia nunca é apagada
+pelo painel; depois de alguns dias com o e-mail funcionando, você pode removê-la para liberar espaço:
 
 ```bash
 sudo docker volume rm paas_stalwart_data_copia_v0_11
@@ -149,7 +158,7 @@ Só se a versão nova não subir e não houver correção. Você perde o que o s
 cópia é de antes. O painel volta junto, porque a versão nova do painel não opera o servidor antigo. Na VPS:
 
 ```bash
-# 1. a cópia precisa ter a marca de completa (arquivos e bytes conferidos); sem ela, pare aqui
+# 1. a cópia precisa ter a marca de completa (arquivos, bytes e assinatura conferidos); sem ela, pare aqui
 sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/copia:ro --entrypoint sh \
   stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f \
   -c 'cat /copia/COPIA-COMPLETA && ls /copia/stalwart-mail/data | head'
@@ -173,6 +182,17 @@ Depois, na página **E-mail**, clique em **Iniciar servidor** (o painel anterior
 dados de volta) e em **Sincronizar com o servidor de e-mail**. Confira que a página mostra a versão 0.11.8, que as
 caixas entram no webmail e que um e-mail de teste sai. Os volumes `paas_stalwart_data_copia_v0_11` e
 `paas_stalwart_data_v0_15` ficam até você decidir apagá-los.
+
+**E se o painel for atualizado de novo depois?** A troca volta a rodar sozinha. Antes de converter, o painel confere
+a cópia guardada com os dados de agora: como o servidor recebeu e-mail depois da volta, ela não é mais igual, e o
+painel **apaga a cópia antiga e copia de novo** os dados de agora. Se quiser guardar a cópia de antes da primeira
+troca, copie-a para outro volume antes de atualizar o painel:
+
+```bash
+sudo docker volume create paas_stalwart_data_copia_v0_11_antiga
+sudo docker run --rm --network none -v paas_stalwart_data_copia_v0_11:/de:ro -v paas_stalwart_data_copia_v0_11_antiga:/para \
+  --entrypoint sh stalwartlabs/mail-server:v0.11.8@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f -c 'cp -a /de/. /para/ && echo pronto'
+```
 
 ## Logs do servidor
 
