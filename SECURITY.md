@@ -45,6 +45,16 @@ fixes, and no older release lines are maintained. Always run the most recent ver
 | `main` (latest) | Yes |
 | Anything older | No, please update |
 
+### Mail server (Stalwart)
+
+The panel runs its mail server on **Stalwart 0.15.5** (`stalwartlabs/stalwart`, pinned by digest). Panel 0.2.0 moved
+it up from 0.11.8 to bring in Stalwart's own security fixes; existing installations switch automatically, with a copy
+of the mail data taken first (see the
+[email troubleshooting guide](site/src/content/docs/en/guides/email-troubleshooting.md)). The 0.15 line no longer
+receives updates from Stalwart. The mail server container runs with a memory limit (1 GiB by default), which contains
+the risk of "unbounded memory" flaws: the worst case is the mail server restarted by Docker, not the VPS out of
+memory. The move to Stalwart 1.x is planned.
+
 ## Scope
 
 **In scope:**

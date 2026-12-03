@@ -47,6 +47,16 @@ de segurança, e não há linhas de versões antigas mantidas. Rode sempre a ver
 | `main` (mais recente) | Sim |
 | Qualquer versão anterior | Não, atualize |
 
+### Servidor de e-mail (Stalwart)
+
+O painel roda o servidor de e-mail no **Stalwart 0.15.5** (`stalwartlabs/stalwart`, fixado por digest). O painel 0.2.0
+subiu a versão da 0.11.8 para trazer as correções de segurança da própria Stalwart; as instalações que já existem
+trocam sozinhas, com uma cópia dos dados do e-mail feita antes (veja o
+[guia de problemas de e-mail](../../../site/src/content/docs/pt-br/guides/email-troubleshooting.md)). A linha 0.15 não
+recebe mais atualizações da Stalwart. O container do servidor de e-mail roda com limite de memória (1 GiB por
+padrão), que contém o risco de falhas do tipo "memória sem limite": o pior caso é o servidor de e-mail reiniciado pelo
+Docker, não a VPS sem memória. A migração para o Stalwart 1.x está planejada.
+
 ## Escopo
 
 **Dentro do escopo:**
