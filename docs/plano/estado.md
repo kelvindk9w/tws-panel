@@ -243,7 +243,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
     localmente; o CI roda os `*.docker-real.test.ts`.
   - **Nota da v0.2.0 (para as notas da release):** servidor de e-mail na linha 0.15 do Stalwart, que
     não recebe mais atualizações; o teto de memória contém o risco; 1.x depois do lançamento.
-  - **Pendências pequenas (sugestões do revisor, ciclo 2):** (1) `mail-service.ts:2041-2044`: o
+  - **Pendências pequenas (sugestões do revisor, ciclo 2): (1) a (4) resolvidas pela `fix/stalwart-pendencia-conversao` (abaixo); só a (5) continua.** (1) `mail-service.ts:2041-2044`: o
     Sincronizar com a v0.11 no ar embrulha o `mail_upgrade_pending` do reparo da senha em
     `mail_auth_repair_incomplete` (mensagem cortada e "pare e inicie"); repassar o código. (2)
     `mail-service.ts:971-981`: o registro da conversão da restauração fica fora da fila de reinícios e
@@ -252,6 +252,20 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
     apagar a pendência no caminho de reserva. (4) `tar-entry.ts:468`: comparar a marca POSIX exata
     (`ustar\0`) para não confundir com o formato GNU antigo. (5) Opcional: tradução de
     `errors.code.mail_upgrade_pending` em en e pt-BR.
+- **`fix/stalwart-pendencia-conversao`: integrada na `dev` em 2026-12-03** (aprovada em `9c5b1d30`,
+  ciclo 1; merge `0c8f67cafcf83f8152c7303868cf938b1bd73df7`); fora da `sandbox` e da `main`. Resolve
+  as pendências (1) a (4) acima; a (5), tradução opcional de `mail_upgrade_pending`, continua.
+  - **Pendências novas do revisor:** (a) **anterior a esta branch:** em
+    `apps/server/src/services/backup-service.ts:3675-3692` a restauração do e-mail para, devolve os
+    dados e religa fora da fila única; se começar no meio de uma troca de versão, grava os dados da
+    v0.11 por cima da v0.15 já ligada. Janela rara (logo depois de atualizar o painel). Correção
+    proposta: pôr "parar, registrar, devolver, ligar" dentro da fila, ou recusar a restauração do
+    e-mail enquanto houver troca em andamento. (b) Passar `log: (m) => app.log.warn(m)` ao serviço da
+    tela em `apps/server/src/routes/mail.ts:320` (muda o destino de todos os avisos do e-mail; tarefa
+    à parte).
+  - **VPS de testes:** reinstalada e sem SSH (a porta 22 está bloqueada pelo provedor e a
+    configuração da 2222 se perdeu); o Kelvin vai liberar pelo console do provedor. A `sandbox` e a
+    `main` não avançam até lá.
 
 ### Lacunas de segurança triadas
 
