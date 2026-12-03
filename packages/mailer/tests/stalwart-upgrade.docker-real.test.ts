@@ -57,6 +57,8 @@ const BOB = `bob@${DOMAIN}`;
 const CAROL = `carol@${DOMAIN}`;
 const ALICE_NAME = "Alice da Loja Antiga";
 const BOB_NAME = "Bob Ação";
+/** Palavra só do corpo da mensagem entregue antes da troca: a busca por ela usa o índice de texto. */
+const BODY_WORD = "jabuticabeira";
 
 function docker(...args: string[]): string {
   return execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -142,7 +144,25 @@ async function inboxHeaders(port: number, user: string): Promise<string> {
   }
 }
 
-async function send(port: number, from: string, to: string, subject: string): Promise<string> {
+/** Busca IMAP na caixa de entrada; devolve os números das mensagens achadas. */
+async function imapSearch(port: number, user: string, criteria: string): Promise<number[]> {
+  const d = dialog(port);
+  try {
+    await d.wait(/\* OK.*\r\n/);
+    d.write(`a1 LOGIN "${user}" "${PASSWORD}"`);
+    await d.wait(/a1 OK.*\r\n/);
+    d.write("a2 SELECT INBOX");
+    await d.wait(/a2 (OK|NO|BAD).*\r\n/);
+    d.write(`a3 SEARCH ${criteria}`);
+    const out = await d.wait(/a3 (OK|NO|BAD).*\r\n/);
+    const line = /^\* SEARCH([ 0-9]*)\r?$/m.exec(out);
+    return line ? line[1]!.trim().split(/\s+/).filter(Boolean).map(Number) : [];
+  } finally {
+    d.socket.destroy();
+  }
+}
+
+async function send(port: number, from: string, to: string, subject: string, text = "Mensagem de teste da troca de versão."): Promise<string> {
   const result = await sendSmtpMail({
     host: "127.0.0.1",
     port,
@@ -152,7 +172,7 @@ async function send(port: number, from: string, to: string, subject: string): Pr
     from,
     to,
     subject,
-    text: "Mensagem de teste da troca de versão.",
+    text,
     dsn: false,
     envId: `up-${randomBytes(4).toString("hex")}`,
     messageId: `<up-${randomBytes(4).toString("hex")}@${DOMAIN}>`,
@@ -181,6 +201,7 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
   let namesBefore: Record<string, string> = {};
   let outcome: Awaited<ReturnType<StalwartManager["upgradeIfNeeded"]>>;
   let principalsAfterMigration: Array<{ name: string; description?: string }> = [];
+  let searchBeforeReindex: number[] = [];
   let queueAfterMigration: Awaited<ReturnType<StalwartClient["listQueue"]>>["items"] = [];
 
   beforeAll(async () => {
@@ -252,7 +273,7 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
     await client.createMailbox(ALICE, PASSWORD, [], ALICE_NAME);
     await client.createMailbox(BOB, PASSWORD, [], BOB_NAME);
     await client.createMailbox(CAROL, PASSWORD);
-    await until("caixa pronta para enviar", async () => send(submissionsPort, ALICE, BOB, "Antes da troca").then(() => true));
+    await until("caixa pronta para enviar", async () => send(submissionsPort, ALICE, BOB, "Antes da troca", `Corpo com ${BODY_WORD} para a busca.`).then(() => true));
     await send(submissionsPort, ALICE, STUCK, "Presa na fila");
     await until("mensagem entregue na caixa do bob", async () => /Subject: Antes da troca/.test(await inboxHeaders(imapPort, BOB)));
     await until("mensagem adiada na fila", async () => {
@@ -289,8 +310,11 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
     // a fila logo depois da migração (antes da próxima tentativa, que na versão nova vai pelo MX e falharia de vez)
     queueAfterMigration = (await client.listQueue()).items;
     principalsAfterMigration = await client.listPrincipals("individual");
-    // o que o MailService faz depois (finishUpgrade): reaplica os nomes
+    searchBeforeReindex = await imapSearch(imapPort, BOB, `BODY "${BODY_WORD}"`);
+    // o que o MailService faz depois (finishUpgrade): reaplica os nomes e reconstrói o índice de busca
     for (const [email, name] of Object.entries(namesBefore)) await client.setMailboxDisplayName(email, name);
+    await client.reindexEmailSearch();
+    for (const email of Object.keys(namesBefore)) await client.recalculateQuota(email);
   }, 15 * 60_000);
 
   afterAll(() => {
@@ -364,6 +388,19 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
     const after = headers.slice(headers.indexOf("Subject: Depois da troca") - 4000);
     expect(after).toMatch(new RegExp(`DKIM-Signature: [\\s\\S]*?\\bd=${DOMAIN.replace(".", "\\.")}\\b`));
   }, 120_000);
+
+  it("a busca IMAP acha a mensagem de antes da troca depois de reconstruir o índice (o painel pede ao terminar)", async () => {
+    // controle: mensagem nova, indexada pela versão nova
+    await until("mensagem nova achada pela busca", async () => (await imapSearch(imapPort, BOB, 'SUBJECT "Depois da troca"')).length === 1);
+    // a migração não leva o índice de busca: a mensagem de antes não aparece (UPGRADING/v0_15.md, "Rebuild search indexes")
+    expect(searchBeforeReindex).toEqual([]);
+    const bySubject = await until("mensagem de antes achada depois da reindexação", async () => {
+      const found = await imapSearch(imapPort, BOB, 'SUBJECT "Antes da troca"');
+      return found.length === 1 ? found : null;
+    }, 90_000);
+    expect(await imapSearch(imapPort, BOB, `BODY "${BODY_WORD}"`)).toEqual(bySubject);
+    expect(await imapSearch(imapPort, BOB, `TEXT "${BODY_WORD}"`)).toEqual(bySubject);
+  }, 150_000);
 
   it("a política de remetente do painel vale na versão nova", async () => {
     expect(await submitWithFrom(submissionsPort, ALICE, ALICE, ALICE, BOB)).toMatch(/^250 /);

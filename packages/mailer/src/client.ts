@@ -398,6 +398,28 @@ export class StalwartClient {
   }
 
   // -------------------------------------------------------------------------
+  // Manutenção depois da troca de versão
+  // -------------------------------------------------------------------------
+
+  /**
+   * Reconstrói o índice de busca dos e-mails de todas as contas. A migração da v0.15 não leva o índice antigo: sem
+   * isso, a busca (IMAP SEARCH, webmail) não acha as mensagens de antes da troca (conferido em Docker real,
+   * stalwart-upgrade.docker-real.test.ts; UPGRADING/v0_15.md, "Rebuild search indexes"). Rota da v0.15.5:
+   * GET /api/store/reindex/email (crates/http/src/management/stores.rs); o trabalho roda em segundo plano no servidor.
+   */
+  async reindexEmailSearch(): Promise<void> {
+    await this.request("GET", "/store/reindex/email");
+  }
+
+  /**
+   * Recalcula a cota usada por uma conta (DELETE /api/store/quota/<conta>, crates/http/src/management/stores.rs da
+   * v0.15.5). Recomendado depois da migração: a v0.15 conta metadados que a v0.11 não contava (UPGRADING/v0_15.md).
+   */
+  async recalculateQuota(account: string): Promise<void> {
+    await this.request("DELETE", `/store/quota/${encodeURIComponent(account)}`);
+  }
+
+  // -------------------------------------------------------------------------
   // Fila de saída
   // -------------------------------------------------------------------------
 

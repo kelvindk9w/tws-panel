@@ -38,6 +38,10 @@ const nameCalls: Array<{ email: string; name: string }> = [];
 let failNameFor: string | null = null;
 let spamError: Error | null = null;
 let spamCalls = 0;
+let reindexCalls = 0;
+let reindexError: Error | null = null;
+const quotaCalls: string[] = [];
+let failQuotaFor: string | null = null;
 
 vi.mock("@paas/mailer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@paas/mailer")>();
@@ -105,6 +109,14 @@ vi.mock("@paas/mailer", async (importOriginal) => {
     }
     async listQueue() {
       return { items: [], total: 0 };
+    }
+    async reindexEmailSearch() {
+      reindexCalls += 1;
+      if (reindexError) throw reindexError;
+    }
+    async recalculateQuota(account: string) {
+      if (account === failQuotaFor) throw new Error("conta não encontrada");
+      quotaCalls.push(account);
     }
   }
   return { ...actual, StalwartManager: FakeStalwartManager, StalwartClient: FakeStalwartClient };
@@ -180,6 +192,10 @@ beforeEach(async () => {
   failNameFor = null;
   spamError = null;
   spamCalls = 0;
+  reindexCalls = 0;
+  reindexError = null;
+  quotaCalls.length = 0;
+  failQuotaFor = null;
   clock = NOW;
   logs = [];
 });
@@ -201,6 +217,9 @@ describe("sincronização depois da atualização do painel", () => {
       { email: "vendas@exemplo.com", name: "Vendas" },
     ]);
     expect(spamCalls).toBe(1);
+    // índice de busca reconstruído (a migração não o leva) e cota recalculada de cada conta do servidor
+    expect(reindexCalls).toBe(1);
+    expect(quotaCalls).toEqual(["contato@exemplo.com", "vendas@exemplo.com", "semnome@exemplo.com"]);
     const disk = await stored();
     expect(disk.stalwartUpgrade).toEqual({ state: "done", at: new Date(NOW).toISOString(), detail: null, backupVolume: "paas_stalwart_data_copia_v0_11" });
     // o servidor novo já carregou todas as chaves DKIM e a configuração de agora
@@ -436,6 +455,37 @@ describe("falhas depois da troca não desfazem nada", () => {
       meta: { error: "Failed to update spam filter rules" },
     });
     expect(messages().some((m) => m.includes("(1 nome(s) de exibição para conferir)"))).toBe(true);
+  });
+
+  it("reindexação recusada e cota de uma conta que não recalculou: vão para o log, as outras contas seguem", async () => {
+    await seed();
+    reindexError = new Error("403");
+    failQuotaFor = "contato@exemplo.com";
+    await make().syncTls();
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+    expect(quotaCalls).toEqual(["vendas@exemplo.com", "semnome@exemplo.com"]);
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui pedir a reconstrução do índice de busca depois da atualização",
+      meta: { error: "403" },
+    });
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui recalcular a cota de contato@exemplo.com depois da atualização",
+      meta: { error: "conta não encontrada" },
+    });
+  });
+
+  it("não deu para listar as contas depois da troca: sem recálculo de cota, a troca fica feita", async () => {
+    await seed();
+    needed = { image: "stalwartlabs/stalwart:v0.15.4", legacy: false };
+    outcome = { kind: "upgraded", from: "stalwartlabs/stalwart:v0.15.4", backupVolume: null, copied: null };
+    principals = new Error("502");
+    await make().syncTls();
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+    expect(quotaCalls).toEqual([]);
+    expect(logs).toContainEqual({
+      message: "E-mail: não consegui listar as contas para recalcular a cota depois da atualização",
+      meta: { error: "502" },
+    });
   });
 });
 

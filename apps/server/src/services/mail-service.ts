@@ -902,8 +902,8 @@ export class MailService {
   /**
    * Depois que a versão nova respondeu: reaplica os nomes de exibição (a migração os perde; vale o do cadastro do
    * painel e, para caixa que ele não conhece, o lido do servidor antigo), põe as regras do filtro de spam na versão
-   * fixada (o config.toml aponta para ela; o servidor só troca as que já tinha quando pedido) e marca a troca como
-   * feita. Falha de um item vai para o log e não desfaz nada.
+   * fixada (o config.toml aponta para ela; o servidor só troca as que já tinha quando pedido), reconstrói o índice de
+   * busca, recalcula a cota das contas e marca a troca como feita. Falha de um item vai para o log e não desfaz nada.
    */
   private async finishUpgrade(): Promise<void> {
     const current = this.data.stalwartUpgrade;
@@ -925,6 +925,26 @@ export class MailService {
       await client.updateSpamRules();
     } catch (err) {
       this.log("E-mail: não consegui atualizar as regras do filtro de spam depois da atualização", {
+        error: errorText(err),
+      });
+    }
+    // A v0.15 não traz o índice de busca da v0.11 (a busca não acharia as mensagens de antes) e conta a cota de outro
+    // jeito: reconstrói o índice (em segundo plano no servidor) e recalcula a cota de cada conta (UPGRADING/v0_15.md).
+    try {
+      await client.reindexEmailSearch();
+    } catch (err) {
+      this.log("E-mail: não consegui pedir a reconstrução do índice de busca depois da atualização", {
+        error: errorText(err),
+      });
+    }
+    try {
+      for (const account of await client.listPrincipals("individual")) {
+        await client.recalculateQuota(account.name).catch((err: unknown) =>
+          this.log(`E-mail: não consegui recalcular a cota de ${account.name} depois da atualização`, { error: errorText(err) }),
+        );
+      }
+    } catch (err) {
+      this.log("E-mail: não consegui listar as contas para recalcular a cota depois da atualização", {
         error: errorText(err),
       });
     }
