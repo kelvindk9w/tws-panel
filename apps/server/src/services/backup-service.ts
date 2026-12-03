@@ -2199,9 +2199,9 @@ export class BackupService {
       (withSource ? (detection.sourceFolder!.sizeBytes ?? 0) : 0);
     await this.ensureSpace(estimate, this.remoteFactor());
     // Dump e cópias: o total é a estimativa da detecção (tamanho dos volumes dos bancos e dos marcados); o dump
-    // de um banco tem outro tamanho que o volume dele, então pode passar (totalEstimated). Sem tamanho: desconhecido.
+    // de um banco tem outro tamanho que o volume dele, então pode passar (totalEstimated). Zero = desconhecido.
     const progress = this.progressOf(r);
-    progress.begin("dump", estimate > 0 ? estimate : null, true);
+    progress.begin("dump", estimate, true);
     const counted = { onBytes: (n: number) => progress.add(n) };
 
     const items: ManifestItem[] = [];
@@ -2478,18 +2478,14 @@ export class BackupService {
     return this.trackers.get(r) ?? NO_PROGRESS;
   }
 
-  /** Tamanho das entradas do 7-Zip (o total da compactação); null se não deu para medir. */
-  private async inputsSize(inputs: string[]): Promise<number | null> {
-    try {
-      let total = 0;
-      for (const p of inputs) {
-        const s = await lstat(p).catch(() => null);
-        if (s) total += s.isDirectory() ? await dirSize(p) : s.isFile() ? s.size : 0;
-      }
-      return total > 0 ? total : null;
-    } catch {
-      return null;
+  /** Tamanho das entradas do 7-Zip (o total da compactação); 0 = não deu para medir (o medidor trata como desconhecido). */
+  private async inputsSize(inputs: string[]): Promise<number> {
+    let total = 0;
+    for (const p of inputs) {
+      const s = await lstat(p).catch(() => null);
+      total += s?.isDirectory() ? await dirSize(p) : (s?.size ?? 0);
     }
+    return total;
   }
 
   /**
@@ -2559,11 +2555,12 @@ export class BackupService {
     const progress = this.progressOf(r);
     // Compactação: o 7-Zip diz a porcentagem dos bytes de entrada; o total é o tamanho das entradas.
     const compress = async (archive: string, from: string[], password: string | null): Promise<void> => {
-      const total = await this.inputsSize(from);
+      // Um arquivo que some no meio da medição não derruba o backup: o total fica desconhecido.
+      const total = await this.inputsSize(from).catch(() => 0);
       progress.begin("compress", total, false);
       await this.opts.archiver.create(archive, from, {
         ...(password ? { password } : {}),
-        onProgress: (percent) => progress.set(total === null ? 0 : Math.round((total * percent) / 100)),
+        onProgress: (percent) => progress.set(Math.round((total * percent) / 100)),
       });
     };
     await compress(plain, inputs, null);

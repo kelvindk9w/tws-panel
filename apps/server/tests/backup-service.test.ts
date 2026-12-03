@@ -5000,6 +5000,12 @@ describe("progresso por bytes do backup em andamento", () => {
     const email = await watched("email");
     expect(phases(email.snaps)).toEqual(["dump", "compress"]);
     expect(email.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: 1000, totalEstimated: true });
+    // sem o tamanho do volume: total desconhecido, só os bytes
+    docker.sizes = async () => ({ sizes: {}, files: new Set<string>() });
+    now += 60_000;
+    const unknown = await watched("email");
+    expect(unknown.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: null, totalEstimated: false });
+    expect(unknown.snaps[0]!.progress!.bytesDone).toBeGreaterThan(0);
     const panel = await watched("panel");
     expect(phases(panel.snaps)).toEqual(["compress"]); // a cópia dos arquivos do painel não passa pelos dublês
     expect((await service.record(panel.id)).status).toBe("success");
