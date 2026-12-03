@@ -314,8 +314,8 @@ describe("revisão: privacidade e atribuição", () => {
 
   it("fila mista (local + fora): só os destinatários de fora entram", async () => {
     const base = raw("304", "app@example.com", "postmaster@example.com");
-    const extra = raw("304", "app@example.com", "fora@exemplo.net").domains[0]!;
-    queue = [{ ...base, domains: [...base.domains, extra] } as QueueMessageRaw];
+    const extra = raw("304", "app@example.com", "fora@exemplo.net").domains![0]!;
+    queue = [{ ...base, domains: [...base.domains!, extra] } as QueueMessageRaw];
     expect((await svc.reconcile()).created).toBe(1);
     expect((await svc.list({})).items[0]!.recipients.map((r) => r.address)).toEqual(["fora@exemplo.net"]);
   });

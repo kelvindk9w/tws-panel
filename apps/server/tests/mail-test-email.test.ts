@@ -27,6 +27,13 @@ let running = true;
 vi.mock("@paas/mailer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@paas/mailer")>();
   class FakeStalwartManager {
+    // já na versão fixada (a troca da v0.11 tem testes próprios: mail-upgrade.test.ts)
+    async upgradeNeeded() {
+      return null;
+    }
+    async configUsesCurrentLayout() {
+      return true;
+    }
     async status() {
       return { installed: true, running, ports: MAIL_DEFAULT_PORTS };
     }
@@ -106,7 +113,9 @@ function service(inContainer = true) {
   });
 }
 
-function inQueue(envId: string, rcptStatus: QueuedMessage["domains"][number]["status"], domainStatus: QueuedMessage["domains"][number]["status"] = "scheduled"): QueuedMessage {
+type QueuedStatus = NonNullable<QueuedMessage["domains"]>[number]["status"];
+
+function inQueue(envId: string, rcptStatus: QueuedStatus, domainStatus: QueuedStatus = "scheduled"): QueuedMessage {
   return {
     id: 1,
     return_path: `postmaster@${DOMAIN}`,

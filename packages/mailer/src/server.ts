@@ -373,6 +373,24 @@ export class StalwartManager {
   }
 
   /**
+   * O config.toml DENTRO do container é o desta versão (dados em STALWART_DATA_DIR)? false = é de outra (pasta etc/
+   * restaurada de um backup feito na v0.11: aponta os dados para /opt/stalwart-mail/data, e o servidor sobe vazio).
+   * null = não dá para saber agora (container ausente, de outra imagem ou parado).
+   */
+  async configUsesCurrentLayout(): Promise<boolean | null> {
+    let image: string | null;
+    try {
+      image = await this.containerImage();
+    } catch {
+      return null;
+    }
+    if (image !== this.image) return null;
+    const out = await run("docker", ["exec", this.containerName, "cat", `${STALWART_ETC_DIR}/config.toml`]);
+    if (out.code !== 0) return null;
+    return out.stdout.includes(`path = "${STALWART_DATA_DIR}"`);
+  }
+
+  /**
    * O container precisa ser trocado de versão? `legacy` = roda a imagem antiga (linha 0.11): a troca migra os dados e
    * exige a cópia antes. null = já está na imagem fixada ou não existe.
    */

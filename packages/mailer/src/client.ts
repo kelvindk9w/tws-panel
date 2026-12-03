@@ -383,6 +383,21 @@ export class StalwartClient {
   }
 
   // -------------------------------------------------------------------------
+  // Regras do filtro de spam
+  // -------------------------------------------------------------------------
+
+  /**
+   * Pede ao servidor que baixe as regras do filtro de spam do endereço do config.toml (spam-filter.resource, fixado
+   * numa versão em server.ts) e as instale se forem mais novas que as dele. Sem `force`: regra que o administrador
+   * desligou continua desligada (v0.15.5, crates/http/src/management/reload.rs → handle_manage_update e
+   * crates/common/src/manager/config.rs → update_spam_rules). Devolve a versão instalada, ou null se nada mudou.
+   */
+  async updateSpamRules(): Promise<string | null> {
+    const data = await this.request("GET", "/update/spam-filter");
+    return typeof data === "string" ? data : null;
+  }
+
+  // -------------------------------------------------------------------------
   // Fila de saída
   // -------------------------------------------------------------------------
 
