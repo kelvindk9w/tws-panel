@@ -89,7 +89,9 @@ vi.mock("@paas/mailer", async (importOriginal) => {
       return layout;
     }
     async status() {
-      return { installed: true, running, version: "0.15.5", image: this.image, containerName: "paas-stalwart", hostname: "h", ports: MAIL_DEFAULT_PORTS, message: null };
+      // imagem do container que existe: a antiga enquanto a troca não acontece
+      const image = needed !== null && !(needed instanceof Error) ? needed.image : this.image;
+      return { installed: true, running, version: "0.15.5", image, containerName: "paas-stalwart", hostname: "h", ports: MAIL_DEFAULT_PORTS, message: null };
     }
     async connectContainer() {
       order.push("connect");
@@ -674,6 +676,23 @@ describe("Iniciar o servidor", () => {
         expect((await stored()).stalwartUpgrade).toMatchObject({ state: reason });
       });
     }
+
+    it("troca feita e versão nova rodando que não respondeu no prazo: não diz 'versão anterior'; é o aviso de start_failed", async () => {
+      await seed();
+      outcome = upgraded;
+      // a versão nova está no ar (migrando), mas a API não responde no prazo
+      running = true;
+      readyError = new Error("o Stalwart não respondeu em 900 s");
+      const err = await make().startServer().then(
+        () => null,
+        (e: unknown) => e as { statusCode: number; code: string; message: string },
+      );
+      expect(err).toMatchObject({ statusCode: 409, code: "mail_upgrade_pending" });
+      expect(err!.message).not.toMatch(/ligado na versão anterior/);
+      expect(err!.message).toContain("não subiu");
+      expect(err!.message).toContain("o Stalwart não respondeu em 900 s");
+      expect((await stored()).stalwartUpgrade).toMatchObject({ state: "start_failed" });
+    });
 
     it("a versão anterior não voltou a rodar: 409 com o motivo", async () => {
       await seed();

@@ -66,6 +66,7 @@ import {
   StalwartManager,
   stalwartConfigFingerprint,
   sameAdminAccess,
+  isLegacyStalwartImage,
   shouldAttemptUpgrade,
   upgradeStatusMessage,
   type SendHookConfig,
@@ -769,9 +770,11 @@ export class MailService {
     // Container ainda na v0.11: troca de versão antes (pedido de quem clicou, então tenta mesmo depois de uma falha).
     if ((await this.upgradeServer(true)) === "pending") {
       // Iniciar quer o e-mail no ar: num bloqueio, o gerenciador deixou a versão anterior rodando. A resposta diz isso
-      // e o motivo de a atualização seguir pendente; só sem servidor rodando é erro.
+      // e o motivo de a atualização seguir pendente. Só vale com a imagem ANTIGA no ar: com a versão nova rodando (troca
+      // feita, migração passando do prazo → start_failed), é o aviso da troca, como erro.
       const legacy = this.manager();
-      if ((await legacy.status()).running) {
+      const running = await legacy.status();
+      if (running.running && running.image !== null && isLegacyStalwartImage(running.image)) {
         await this.applyMemoryLimit(legacy);
         const status = await this.status();
         const why = status.message ?? "A atualização para a versão nova segue pendente.";

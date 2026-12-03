@@ -21,6 +21,7 @@ export {
 } from "./server.js";
 export {
   backupVolumeName,
+  isLegacyStalwartImage,
   shouldAttemptUpgrade,
   upgradeStatusMessage,
   STALWART_LEGACY_BASE_DIR,
