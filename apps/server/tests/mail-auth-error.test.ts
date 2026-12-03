@@ -4,9 +4,9 @@
  * mensagem amigável (409 mail_auth_failed): E-mail (caixas, domínios, DKIM,
  * projetos), Envios (fila, tentar de novo, cancelar) e Webmail.
  */
-import { StalwartApiError } from "@paas/mailer";
+import { StalwartApiError, StalwartUpgradePendingError } from "@paas/mailer";
 import { describe, expect, it } from "vitest";
-import { MAIL_AUTH_FAILED_MESSAGE, mailAuthError, mailAuthRepairFailedError, mailAuthRepairIncompleteError } from "../src/services/mail-auth-error.js";
+import { MAIL_AUTH_FAILED_MESSAGE, MAIL_UPGRADE_PENDING_MESSAGE, mailAuthError, mailAuthRepairFailedError, mailAuthRepairIncompleteError } from "../src/services/mail-auth-error.js";
 
 describe("mailAuthError", () => {
   it("401 e 403 do Stalwart viram 409 mail_auth_failed com a mensagem única", () => {
@@ -16,6 +16,12 @@ describe("mailAuthError", () => {
     }
     expect(MAIL_AUTH_FAILED_MESSAGE).toMatch(/não conseguiu autenticar no servidor de e-mail/);
     expect(MAIL_AUTH_FAILED_MESSAGE).not.toMatch(/You have to authenticate/);
+  });
+
+  it("ação recusada porque o servidor ainda roda a v0.11: 409 mail_upgrade_pending que diz o que está pendente", () => {
+    const e = mailAuthError(new StalwartUpgradePendingError("stalwartlabs/mail-server:v0.11.8"));
+    expect(e).toMatchObject({ statusCode: 409, code: "mail_upgrade_pending", message: MAIL_UPGRADE_PENDING_MESSAGE });
+    expect(MAIL_UPGRADE_PENDING_MESSAGE).toMatch(/versão anterior.*atualização.*pendente.*continua funcionando.*página E-mail/);
   });
 
   it("qualquer outro erro não é tocado", () => {
@@ -50,6 +56,10 @@ describe("mailAuthRepairIncompleteError", () => {
     expect(e.message).not.toContain("SEGREDO");
     expect(e.message.length).toBeLessThan(900);
     expect(e.message).toMatch(/Próximo passo/);
+  });
+  it("reparo recusado porque o servidor ainda roda a v0.11: a mensagem da atualização pendente, não 'pare e inicie'", () => {
+    const e = mailAuthRepairIncompleteError(new StalwartUpgradePendingError("stalwartlabs/mail-server:v0.11.8"), "s");
+    expect(e).toMatchObject({ statusCode: 409, code: "mail_upgrade_pending", message: MAIL_UPGRADE_PENDING_MESSAGE });
   });
   it("erro que não é Error, ou sem segredo guardado", () => {
     expect(mailAuthRepairIncompleteError("texto", null).message).toMatch(/\(texto\)/);
