@@ -105,7 +105,7 @@ import uploadRestoreRoutes from "./routes/upload-restore.js";
 import { UploadRestoreService, uploadRestoreMaxBytes } from "./services/upload-restore.js";
 import restoreReconciliationRoutes from "./routes/restore-reconciliation.js";
 import { MailService } from "./services/mail-service.js";
-import { RestoreReconciliation } from "./services/restore-reconciliation.js";
+import { RestoreReconciliation, type MailAuthRepair } from "./services/restore-reconciliation.js";
 import { BackupService, projectTargetId } from "./services/backup-service.js";
 import { DockerCli } from "./services/backup-docker.js";
 import { SevenZip } from "./services/backup-archive.js";
@@ -153,6 +153,12 @@ declare module "fastify" {
      * (o root não enxerga o MailService), então ele se registra aqui ao subir.
      */
     mailSecrets: { read: (() => Promise<string[]>) | null };
+    /**
+     * Reparo da senha do e-mail pelo serviço da TELA (o plugin de e-mail o registra ao subir): o reparo pode gravar o
+     * registro da troca de versão (backup antigo restaurado), e uma instância à parte deixaria a da tela com o registro
+     * velho em memória, que a próxima gravação dela poria de volta no mail.json.
+     */
+    mailAuthRepair: { run: (() => Promise<MailAuthRepair>) | null };
     /** Monitoramento de recursos: coletor de 60 s, séries, semáforo e alertas (metrics-service.ts). */
     metrics: MetricsService;
     /** Reparo do arquivo AOF do redis/valkey corrompido, com um clique (aof-repair.ts). */
@@ -301,16 +307,18 @@ export async function buildApp(options?: BuildAppOptions): Promise<FastifyInstan
   // Backups no escopo RAIZ: as rotas de backup, as de projetos (escolha na
   // criação, projeto apagado) e o gancho do deploy usam o mesmo objeto.
   const backupDocker = new DockerCli({ socketPath: config.dockerSocketPath, helperImage: config.hostHelperImage });
-  // O reparo da senha do e-mail reinicia o Stalwart regravando os certificados: precisa enxergar o certificado
-  // MANUAL (página Certificados), como o serviço da tela. Sem isso o reinício instalava só o do Caddy, e o envio
-  // do painel (que confere o certificado instalado) passava a recusar o servidor. O depósito nasce mais abaixo;
-  // a função só roda numa restauração ou na conferência da tela, com tudo no ar.
-  const repairMailAuth = () =>
-    new MailService(config, {
-      log: (m) => app.log.warn(m),
-      manualCertificate: (host) =>
-        app.hasDecorator("certificateStore") ? app.certificateStore.forHost(host) : Promise.resolve(null),
-    }).repairAdminAuth();
+  // O reparo da senha do e-mail é o do SERVIÇO DA TELA, que o plugin de e-mail registra ao subir (app.mailAuthRepair).
+  // Ele pode gravar o registro da troca de versão (backup da v0.11 restaurado); numa instância à parte, a da tela
+  // ficava com o registro velho em memória e a próxima gravação dela apagava a conversão pendente. O serviço da tela
+  // também enxerga o certificado MANUAL (página Certificados), que o reinício do reparo precisa regravar (só com o do
+  // Caddy, o envio do painel, que confere o certificado instalado, recusava o servidor). O plugin sobe com o painel; a
+  // função só roda numa restauração ou na conferência da tela, com tudo no ar.
+  app.decorate("mailAuthRepair", { run: null });
+  const repairMailAuth = (): Promise<MailAuthRepair> => {
+    const run = app.mailAuthRepair.run;
+    if (!run) return Promise.reject(new Error("o serviço de e-mail do painel ainda não subiu"));
+    return run();
+  };
   // "O painel antigo tinha X ativo": compara o backup restaurado com o que roda de fato (Docker) e guarda as pendências.
   const restoreReconciliation = new RestoreReconciliation({
     dataDir: config.dataDir,

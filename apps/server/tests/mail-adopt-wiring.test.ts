@@ -5,12 +5,15 @@
  * chamava `app.mailService` no escopo raiz, onde ele não existe: a adoção
  * nunca rodava em produção e os testes (adotador falso) não viam.
  */
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAIL_DEFAULT_PORTS, SETUP_TOKEN_HEADER } from "@paas/core";
 import { removeDir } from "./helpers/tmp.js";
+
+/** config.toml dentro do container na pasta de agora (false: etc/ de um backup da v0.11) e erro da espera pela API. */
+const fake = vi.hoisted(() => ({ layout: true, readyError: null as Error | null }));
 
 vi.mock("@paas/mailer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@paas/mailer")>();
@@ -20,7 +23,16 @@ vi.mock("@paas/mailer", async (importOriginal) => {
       return null;
     }
     async configUsesCurrentLayout() {
-      return true;
+      return fake.layout;
+    }
+    async start() {}
+    async applyTls() {
+      // reiniciou com a configuração de agora
+      fake.layout = true;
+      return "restarted";
+    }
+    async waitReady() {
+      if (fake.readyError) throw fake.readyError;
     }
     async containerImage() {
       return "stalwartlabs/stalwart:v0.15.5";
@@ -47,6 +59,8 @@ const principals = [
 ];
 
 beforeEach(async () => {
+  fake.layout = true;
+  fake.readyError = null;
   dir = await mkdtemp(path.join(tmpdir(), "paas-wiring-"));
   await mkdir(path.join(dir, "mail"), { recursive: true });
   await writeFile(
@@ -129,6 +143,39 @@ describe("restauração do e-mail → serviço da tela (app real)", () => {
 
       const after = await app.inject({ method: "GET", url: "/api/mail/status", headers });
       expect(after.json().message).toMatch(/backup feito na versão anterior/);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("reparo da senha (fim da restauração) que acha o etc/ da v0.11: o registro da conversão fica no serviço da tela", async () => {
+    const { buildApp } = await import("../src/app.js");
+    const app = await buildApp();
+    try {
+      await app.ready();
+      const headers = { [SETUP_TOKEN_HEADER]: TOKEN };
+      // a tela carregou o mail.json antes da restauração
+      const before = await app.inject({ method: "GET", url: "/api/mail/status", headers });
+      expect(before.json().message).toBeNull();
+
+      // a migração dos dados passa do prazo: a conversão termina em "partida falhou", com os dados restaurados
+      fake.layout = false;
+      fake.readyError = new Error("o Stalwart não respondeu em 900 s");
+      const opts = (app.backupService as unknown as { opts: { mailAuth: { repair(): Promise<string> } } }).opts;
+      await expect(opts.mailAuth.repair()).rejects.toMatchObject({ code: "mail_auth_repair_incomplete" });
+
+      // a tela enxerga o mesmo registro (antes, ficava com o de antes em memória e a próxima gravação apagava a pendência)
+      const after = await app.inject({ method: "GET", url: "/api/mail/status", headers });
+      expect(after.json().message).toMatch(/convertia os dados restaurados.*900 s/);
+      const disk = JSON.parse(await readFile(path.join(dir, "mail", "mail.json"), "utf8")) as { stalwartUpgrade?: unknown };
+      expect(disk.stalwartUpgrade).toMatchObject({ state: "start_failed", restored: true });
+
+      // a próxima gravação da tela (aqui, o cadastro do que o servidor tem) não apaga a pendência
+      const adopt = (app.backupService as unknown as { mailAdopt: { adopt(): Promise<{ domains: string[] }> } }).mailAdopt;
+      await expect(adopt.adopt()).resolves.toMatchObject({ domains: ["brisa.example.com"] });
+      const later = JSON.parse(await readFile(path.join(dir, "mail", "mail.json"), "utf8")) as { stalwartUpgrade?: unknown; domains: Record<string, unknown> };
+      expect(Object.keys(later.domains)).toEqual(["brisa.example.com"]);
+      expect(later.stalwartUpgrade).toMatchObject({ state: "start_failed", restored: true });
     } finally {
       await app.close();
     }
