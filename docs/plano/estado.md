@@ -148,8 +148,8 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 ### Tarefas despachadas e integradas em 2026-12-02 (continuação)
 
 - **A3 concluída:** `feat/backup-so-banco-tela` integrada na `dev` em 2026-12-02 (aprovada em `a09487f6`, ciclo 2; merge `4c31262c7e84128bde29e52c85bb6694ef5f5c4e`); fora da `sandbox` e da `main`. A **A4** (docs do site) está coberta pela própria A3, que atualizou o guia de funcionalidades e o "Restaurar de outro servidor", em pt-br e en. **Parte B:** B1 + B2 concluídas (ver abaixo); a B3 (tela da barra de progresso) foi despachada.
-- `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público): **em revisão (hash `0c579acc`)** desde 2026-12-03; o executor terminou e a branch já contém a `dev` atual.
-- **PRs do Dependabot (2026-12-03):** o **#48** (react-router 7.18.5, aberto contra a `main`) está **superado**, porque a `dev` já está na 7.18.6; fica para o Kelvin fechar. O **#49** (npm-minor-patch, contra a `dev`, CI verde) aguarda revisão e integração.
+- `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público): **integrada na `dev` em 2026-12-03** (aprovada em `a671a696`, ciclo 2; reprovada no ciclo 1 em `0c579acc`; merge `dc394970d6a615039294a24367297bf0ca9c075d`); **fora da `sandbox` e da `main`**, porque a VPS de testes ainda não foi confirmada pelo Kelvin. Pendências e validação na seção "Tarefas pequenas pendentes".
+- **PRs do Dependabot (2026-12-03):** o **#48** (react-router 7.18.5, aberto contra a `main`) está **superado**, porque a `dev` já está na 7.18.6; fica para o Kelvin fechar. O **#49** (npm-minor-patch, contra a `dev`, CI verde) é o **próximo a integrar**, depois de revisão.
 - `test/troca-sem-queda-docker-real`: integrada na `dev` (aprovada em `21e58192`, ciclo 3; merge
   `1abf905f7a1a39653aec4c4b49ee7963486dc514`); fora da `sandbox` e da `main`. Medição: com a troca ligada, 0 falhas e no máximo cerca de
   60 a 140 ms sem resposta; sem a troca, de 6 a 14 s de "Atualizando".
@@ -221,17 +221,32 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   rótulo do teste `mcp-argumentos-id.test.ts:20`.
 
 - **Troca de versão do Stalwart (não está na `fix/stalwart-0-13`):** T2 `fix/stalwart-0-15`
-  (0.11.8 para 0.15.5, aguardando decisão do Kelvin) e T3 (para 1.x, depois do lançamento). Aviso: na
-  versão nova os caches padrão somam cerca de 2,4 GiB, e o teto de 1 GiB terá de ser revisto.
+  (0.11.8 para 0.15.5, já na `dev`, veja abaixo) e T3 (para 1.x, depois do lançamento). Correção de
+  uma afirmação antiga: os caches padrão da versão nova **não** somam 2,4 GiB. O revisor conferiu no
+  código da v0.15.5 (`crates/common/src/config/inner.rs`) que somam cerca de **125 MiB**; o teto de
+  1 GiB fica. **Risco não medido:** buffers de escrita do RocksDB (cerca de 28 famílias de colunas
+  × 64 MiB) sob carga; medir numa instalação grande.
 
 - **Sugestões do revisor (remetente do e-mail):** a recusa do script aparecer em "Tentativas
   recusadas" (hoje aparece como "Sem confirmação" em Envios); o painel avisar quando o script
   `paas-sender-check` não compilar, porque a regra falha aberta; fixar a `node:22-alpine` por digest
   no CI e no teste.
-- **T2 `fix/stalwart-0-15`: em revisão (hash `0c579acc`, 2026-12-03); foi liberada para começar** (a `fix/email-cabecalho-remetente` já está na
-  `dev`). Na T2: confirmar no CI que o `sender-policy.docker-real.test.ts` passa com a imagem nova, e
-  tratar as renomeações de chave da 0.12 (`server.http.*` para `http.*`, que inclui o
-  `allowed-endpoint`, e as `jmap.*`/`storage.encryption.*`).
+- **T2 `fix/stalwart-0-15`: integrada na `dev` em 2026-12-03** (aprovada em `a671a696`, ciclo 2; merge
+  `dc394970d6a615039294a24367297bf0ca9c075d`); fora da `sandbox` e da `main`.
+  - **Validação na sandbox ainda pendente:** conversão real de um Stalwart v0.11.8 com dados para a
+    v0.15.5 e restauração de um backup do e-mail feito na v0.11. Nada disso rodou com Docker real
+    localmente; o CI roda os `*.docker-real.test.ts`.
+  - **Nota da v0.2.0 (para as notas da release):** servidor de e-mail na linha 0.15 do Stalwart, que
+    não recebe mais atualizações; o teto de memória contém o risco; 1.x depois do lançamento.
+  - **Pendências pequenas (sugestões do revisor, ciclo 2):** (1) `mail-service.ts:2041-2044`: o
+    Sincronizar com a v0.11 no ar embrulha o `mail_upgrade_pending` do reparo da senha em
+    `mail_auth_repair_incomplete` (mensagem cortada e "pare e inicie"); repassar o código. (2)
+    `mail-service.ts:971-981`: o registro da conversão da restauração fica fora da fila de reinícios e
+    pode ser sobrescrito por uma sincronização concorrente, fazendo a restauração pular o fim da
+    troca; pôr na mesma fila. (3) `app.ts:308-313`: o reparo da senha numa instância à parte pode
+    apagar a pendência no caminho de reserva. (4) `tar-entry.ts:468`: comparar a marca POSIX exata
+    (`ustar\0`) para não confundir com o formato GNU antigo. (5) Opcional: tradução de
+    `errors.code.mail_upgrade_pending` em en e pt-BR.
 
 ### Lacunas de segurança triadas
 
