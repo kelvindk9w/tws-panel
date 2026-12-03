@@ -609,6 +609,19 @@ describe("depois do backup", () => {
     expect(hist.restoreCheck).toMatchObject({ status: "ok", reasonCode: null });
   });
 
+  it("backup com um banco desmarcado: o teste restaura e confere só o que o backup tem (e não é 'incompleto')", async () => {
+    await service.updateTarget(SRC_ID, { excludedDatabases: { "db:db": ["postgres"] } }, "admin");
+    const b = await backup();
+    expect(b.excludedDatabases).toEqual([{ service: "db", names: ["postgres"] }]);
+    expect(docker.restores).toHaveLength(1);
+    const v = await view();
+    expect(v.last).toMatchObject({
+      status: "ok",
+      backupFileName: b.fileName,
+      databases: [{ service: "db", engine: "postgres", name: "fazenda", status: "ok", tables: 1, rows: 2 }],
+    });
+  });
+
   it("nunca toca no projeto: nem containers, nem volumes, nem redes; só o manifesto e os dumps saem no disco", async () => {
     await backup();
     const touched = docker.calls.filter((c) => /^(copyIn|restorePath|restoreVolume|mergeVolume|stop|start)/.test(c));

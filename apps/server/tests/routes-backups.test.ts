@@ -358,6 +358,46 @@ describe("rotas de backups", () => {
       expect(conflito.json().error).toBe("not_deployed");
     });
 
+    it("bancos escolhidos só para esta execução chegam ao serviço; corpo inválido é 400 sem chamar o serviço", async () => {
+      const ok = await call("POST", RUN, { scope: "database", excludedDatabases: { "db:db": ["dados_publicos"] } });
+      expect(ok.statusCode).toBe(200);
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "database", { excludedDatabases: { "db:db": ["dados_publicos"] } });
+      await call("POST", RUN, { excludedDatabases: {} });
+      expect(service.runNow).toHaveBeenLastCalledWith("project:p1", "admin", "full", { excludedDatabases: {} });
+      // no limite: 128 caracteres
+      expect((await call("POST", RUN, { excludedDatabases: { "db:db": ["x".repeat(128)] } })).statusCode).toBe(200);
+      service.runNow.mockClear();
+      const ruins: unknown[] = [
+        { excludedDatabases: [] },
+        { excludedDatabases: null },
+        { excludedDatabases: { db: ["x"] } },
+        { excludedDatabases: { "db:a/b": ["x"] } },
+        { excludedDatabases: { "db:db": "x" } },
+        { excludedDatabases: { "db:db": [""] } },
+        { excludedDatabases: { "db:db": [1] } },
+        { excludedDatabases: { "db:db": ["x".repeat(129)] } },
+        { excludedDatabases: { "db:db": ["a\u0000b"] } },
+        { excludedDatabases: { "db:db": Array.from({ length: 501 }, (_, i) => `b${i}`) } },
+        { excludedDatabases: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`db:s${i}`, []])) },
+      ];
+      for (const body of ruins) {
+        const res = await app.inject({ method: "POST", url: RUN, headers: { cookie, "content-type": "application/json" }, payload: JSON.stringify(body) });
+        expect(res.statusCode, JSON.stringify(body).slice(0, 80)).toBe(400);
+      }
+      expect(service.runNow).not.toHaveBeenCalled();
+    });
+
+    it("a configuração aceita os bancos desmarcados e recusa os inválidos", async () => {
+      const PUT = "/api/backups/targets/project:p1";
+      expect((await call("PUT", PUT, { excludedDatabases: { "db:db": ["dados_publicos"] } })).statusCode).toBe(204);
+      expect(service.updateTarget).toHaveBeenLastCalledWith("project:p1", { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      service.updateTarget.mockClear();
+      for (const body of [{ excludedDatabases: { "db:db": [""] } }, { excludedDatabases: { x: [] } }, { excludedDatabases: { "db:db": [true] } }]) {
+        expect((await call("PUT", PUT, body)).statusCode, JSON.stringify(body)).toBe(400);
+      }
+      expect(service.updateTarget).not.toHaveBeenCalled();
+    });
+
     it("sem sessão: 401, mesmo com o escopo", async () => {
       const res = await app.inject({ method: "POST", url: RUN, payload: { scope: "database" } });
       expect(res.statusCode).toBe(401);
