@@ -3,8 +3,10 @@
  * (StalwartManager.upgradeIfNeeded): um Stalwart v0.11.8 montado como o painel antigo montava (mesmo config.toml,
  * volume de dados nomeado) e com dados (domínio com DKIM, caixas com nome de exibição, mensagem entregue e mensagem
  * presa na fila) é trocado; depois, na versão nova, confere contas, domínio, chave DKIM e assinatura, nome de
- * exibição (reaplicado como o MailService faz), política de remetente, entrega, a fila no formato novo, o registro
- * lido pelo painel e a cópia dos dados antigos com a marca de completa. Rodar de novo não troca nem copia outra vez.
+ * exibição (reaplicado como o MailService faz), a busca IMAP numa mensagem de antes da troca (vazia logo depois da
+ * migração; achada depois da reconstrução do índice que o MailService pede, junto com o recálculo de cota), política de
+ * remetente, entrega, a fila no formato novo, o registro lido pelo painel e a cópia dos dados antigos com a marca de
+ * completa (com a assinatura) e sem o auxiliar da cópia sobrando. Rodar de novo não troca nem copia outra vez.
  *
  * Só roda com PAAS_TEST_REAL_DOCKER=1 (`pnpm test:docker-real`). Precisa das duas imagens do Stalwart (a antiga,
  * STALWART_LEGACY_IMAGE_REF, e a fixada, STALWART_IMAGE_REF, ambas de packages/core/src/images.ts) e da node:22-alpine.
@@ -330,6 +332,7 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
       ["rm", "-f", "-v", PROXY],
       ["rm", "-f", "-v", DEFER],
       ["rm", "-f", "-v", CONTAINER],
+      ["rm", "-f", "-v", `${CONTAINER}-copia`],
       ["network", "rm", NET_ADMIN],
       ["network", "rm", NET_MAIL],
       ["network", "rm", NET_WEB],
@@ -348,9 +351,12 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
 
   it("trocou, com a cópia dos dados antigos feita antes, e o contêiner novo está na imagem fixada", async () => {
     expect(outcome).toMatchObject({ kind: "upgraded", from: STALWART_LEGACY_IMAGE_REF, backupVolume: BACKUP });
-    const copied = (outcome as { copied: { files: number; bytes: number } | null }).copied!;
+    const copied = (outcome as { copied: { files: number; bytes: number; reused: boolean } | null }).copied!;
     expect(copied.files).toBeGreaterThan(3);
     expect(copied.bytes).toBeGreaterThan(0);
+    expect(copied.reused).toBe(false);
+    // o auxiliar da cópia (nome fixo) não sobra
+    expect(docker("ps", "-a", "--filter", `name=^${CONTAINER}-copia$`, "--format", "{{.Names}}")).toBe("");
     expect(docker("inspect", "-f", "{{.Config.Image}}", CONTAINER)).toBe(STALWART_IMAGE);
     // mesmo volume de dados, agora na pasta nova; teto de memória no contêiner novo
     expect(docker("inspect", "-f", "{{range .Mounts}}{{if .Name}}{{.Name}}={{.Destination}} {{end}}{{end}}", CONTAINER)).toContain(`${VOLUME}=/opt/stalwart/data`);
@@ -363,6 +369,7 @@ suite("troca do Stalwart v0.11.8 → versão fixada (Docker real, rede interna)"
     expect(backup.root.split("\n")).toEqual(expect.arrayContaining([BACKUP_MARKER, BACKUP_DIR]));
     expect(backup.marker).toContain(`imagem=${STALWART_LEGACY_IMAGE_REF}`);
     expect(backup.marker).toMatch(/arquivos_bytes=\d+ \d+/);
+    expect(backup.marker).toMatch(/assinatura=[0-9a-f]{64}\n/);
     expect(backup.etc).toContain("config.toml");
     // o volume da cópia é do painel (a limpeza do Docker não o apaga)
     expect(docker("volume", "inspect", "-f", "{{index .Labels \"paas.role\"}}", BACKUP)).toBe("stalwart-backup");
