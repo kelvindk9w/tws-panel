@@ -1,0 +1,91 @@
+# Fixture de teste: o config.toml que o painel gerava para o Stalwart v0.11.8 (antes da troca para a v0.15).
+# Usado só por stalwart-upgrade.docker-real.test.ts para montar um servidor antigo de verdade.
+# Gerado pelo painel PaaS — não editar manualmente.
+server.hostname = "__HOSTNAME__"
+session.data.add-headers.message-id = true
+session.data.add-headers.date = true
+queue.outbound.ip-strategy = "ipv4_only"
+report.domain = "__REPORT_DOMAIN__"
+session.auth.must-match-sender = true
+session.data.script = [{if = "!is_empty(authenticated_as)", then = "'paas-sender-check'"}, {else = false}]
+
+[server.listener.smtp]
+bind = ["[::]:25"]
+protocol = "smtp"
+
+[server.listener.submission]
+bind = ["[::]:587"]
+protocol = "smtp"
+
+[server.listener.submissions]
+bind = ["[::]:465"]
+protocol = "smtp"
+tls.implicit = true
+
+[server.listener.imap]
+bind = ["[::]:143"]
+protocol = "imap"
+
+[server.listener.imaptls]
+bind = ["[::]:993"]
+protocol = "imap"
+tls.implicit = true
+
+[server.listener.http]
+bind = ["[::]:8080"]
+protocol = "http"
+
+# Sem certificado emitido ainda: o Stalwart gera um autoassinado. O painel
+# instala o certificado de mail.<domínio> assim que o Caddy o emitir.
+
+[authentication.fallback-admin]
+user = "admin"
+secret = "__SECRET__"
+
+[storage]
+data = "rocksdb"
+fts = "rocksdb"
+blob = "rocksdb"
+lookup = "rocksdb"
+directory = "internal"
+
+[directory.internal]
+type = "internal"
+store = "rocksdb"
+
+[store.rocksdb]
+type = "rocksdb"
+path = "/opt/stalwart-mail/data"
+compression = "lz4"
+
+[tracer.stdout]
+type = "stdout"
+level = "info"
+ansi = false
+enable = true
+
+[sieve.trusted.scripts.paas-sender-check]
+contents = '''
+require ["variables", "envelope", "reject", "relational", "comparator-i;ascii-numeric"];
+
+# Sessao autenticada: o From (e o Sender, se houver) e o mesmo endereco do MAIL FROM.
+if not exists "from" {
+    reject "550 5.7.1 The message has no From header with an address; it must be the sending mailbox (MAIL FROM).";
+    stop;
+}
+if address :count "lt" :comparator "i;ascii-numeric" "from" "1" {
+    reject "550 5.7.1 The message has no From header with an address; it must be the sending mailbox (MAIL FROM).";
+    stop;
+}
+if address :all :value "ne" :comparator "i;ascii-casemap" "from" "${envelope.from}" {
+    reject "550 5.7.1 The From header must be the sending mailbox (the same address as MAIL FROM).";
+    stop;
+}
+if exists "sender" {
+    if anyof (address :count "lt" :comparator "i;ascii-numeric" "sender" "1",
+              address :all :value "ne" :comparator "i;ascii-casemap" "sender" "${envelope.from}") {
+        reject "550 5.7.1 The Sender header must be the sending mailbox (the same address as MAIL FROM).";
+        stop;
+    }
+}
+'''
