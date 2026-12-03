@@ -6,8 +6,11 @@
  * exibição (reaplicado como o MailService faz), política de remetente, entrega, a fila no formato novo, o registro
  * lido pelo painel e a cópia dos dados antigos com a marca de completa. Rodar de novo não troca nem copia outra vez.
  *
- * Só roda com PAAS_TEST_REAL_DOCKER=1 (`pnpm test:docker-real`; no CI, num passo que baixa antes as imagens). Precisa
- * das duas imagens do Stalwart (a antiga, STALWART_LEGACY_IMAGE_REF, e a fixada) e da node:22-alpine.
+ * Só roda com PAAS_TEST_REAL_DOCKER=1 (`pnpm test:docker-real`). Precisa das duas imagens do Stalwart (a antiga,
+ * STALWART_LEGACY_IMAGE_REF, e a fixada, STALWART_IMAGE_REF, ambas de packages/core/src/images.ts) e da node:22-alpine.
+ * O passo "Integração com Docker real" do CI (.github/workflows/ci.yml) baixa as três antes, lendo as duas do
+ * images.ts: se faltar uma, o `docker create`/`docker run` daqui baixa sozinho e o download come o prazo do beforeAll.
+ * Na máquina de quem desenvolve, baixe antes com `docker pull` das duas referências.
  *
  * Isolamento: as redes do Stalwart são `--internal` (sem internet); um proxy de TCP (node:22-alpine) é a única ponte,
  * com portas só em 127.0.0.1. Tudo o que o teste cria tem o prefixo `tws-up-<id>` (contêineres, redes, o volume de
