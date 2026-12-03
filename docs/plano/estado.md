@@ -149,7 +149,9 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 
 - **A3 concluída:** `feat/backup-so-banco-tela` integrada na `dev` em 2026-12-02 (aprovada em `a09487f6`, ciclo 2; merge `4c31262c7e84128bde29e52c85bb6694ef5f5c4e`); fora da `sandbox` e da `main`. A **A4** (docs do site) está coberta pela própria A3, que atualizou o guia de funcionalidades e o "Restaurar de outro servidor", em pt-br e en. **Parte B:** B1 + B2 concluídas (ver abaixo); a B3 (tela da barra de progresso) foi despachada.
 - `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público): **integrada na `dev` em 2026-12-03** (aprovada em `a671a696`, ciclo 2; reprovada no ciclo 1 em `0c579acc`; merge `dc394970d6a615039294a24367297bf0ca9c075d`); **fora da `sandbox` e da `main`**, porque a VPS de testes ainda não foi confirmada pelo Kelvin. Pendências e validação na seção "Tarefas pequenas pendentes".
-- **PRs do Dependabot (2026-12-03):** o **#48** (react-router 7.18.5, aberto contra a `main`) está **superado**, porque a `dev` já está na 7.18.6; fica para o Kelvin fechar. O **#49** (npm-minor-patch, contra a `dev`, CI verde) é o **próximo a integrar**, depois de revisão.
+- **PRs do Dependabot (2026-12-03):** o **#48** (react-router 7.18.5, aberto contra a `main`) está **superado**, porque a `dev` já está na 7.18.6; fica para o Kelvin fechar. O **#49** (npm-minor-patch: react-router 7.18.7, lucide-react 1.80.0, @types/node 22.20.7) foi **integrado na `dev` em 2026-12-03** (aprovado em `a424fa42`, ciclo 1; merge `0da70ce032910ac18ed3d36962ef4b4e0be5171c`); fora da `sandbox` e da `main`.
+- **Alertas do Dependabot no GitHub (2026-12-03):** os 4 alertas moderados (react-router <7.18.3 e <7.18.4, glob <14.0.6, minimatch <11.0.1) só existem na `main`; a `dev` já tem as versões corrigidas. Fecham no próximo lançamento.
+- **CI da `dev` com o Stalwart 0.15 (testes com Docker real):** a execução do commit `55c57302` (estado do plano após a integração da Stalwart 0.15) terminou com sucesso. A execução do merge do #49 estava em andamento ao registrar.
 - `test/troca-sem-queda-docker-real`: integrada na `dev` (aprovada em `21e58192`, ciclo 3; merge
   `1abf905f7a1a39653aec4c4b49ee7963486dc514`); fora da `sandbox` e da `main`. Medição: com a troca ligada, 0 falhas e no máximo cerca de
   60 a 140 ms sem resposta; sem a troca, de 6 a 14 s de "Atualizando".
@@ -161,6 +163,9 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   `sandbox` e da `main`.
 
 ### Tarefas pequenas pendentes
+
+- **Pendência de processo (sugestão do revisor, 2026-12-03):** o `forma-de-trabalhar.md` manda o revisor simular a mescla num worktree, mas a trava do revisor recusa `git worktree add`, `merge` e `rm`. Caminho usado: `git merge-tree --write-tree` + `git archive` numa pasta temporária; e a suíte do core falha (`public-suffixes`) se essa pasta ficar dentro de `.claude/worktrees/` (o `.gitignore` do repositório principal a ignora). Ajustar o processo ou a trava.
+- **Pendência de processo (guardião, 2026-12-03):** no worktree do guardião o `pnpm`/`node` não estão no `PATH` padrão (o Node fica no nvm; o pnpm vem pelo corepack) e o pre-push falha sem isso. Documentar o `PATH` no processo.
 
 - **B3, pendências pequenas:** (1) levar para `apps/web/tests/backup-progress.test.tsx` o caso "backup
   novo começa com o contador de falhas zerado"; (2) no servidor, zerar o medidor ao entrar em "Cifrar
