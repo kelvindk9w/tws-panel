@@ -105,6 +105,8 @@ vi.mock("@paas/mailer", async (importOriginal) => {
     async start() {
       order.push("start");
       if (startError) throw startError;
+      // sem container, o start() o cria
+      if (containerMissing === true) containerMissing = false;
       running = true;
     }
     async waitReady(timeoutMs?: number) {
@@ -845,21 +847,44 @@ describe("falhas depois da troca não desfazem nada", () => {
 });
 
 describe("reparo da senha: configuração restaurada de um backup da versão anterior", () => {
-  it("config.toml com a pasta antiga dentro do container: regrava e reinicia uma vez", async () => {
+  it("config.toml com a pasta antiga dentro do container: regrava, reinicia uma vez, espera a migração dos dados e termina a troca", async () => {
     await seed();
     needed = null;
     layout = false;
-    await make().repairAdminAuth();
+    await expect(make().repairAdminAuth()).resolves.toBe("ok");
     expect(order.filter((o) => o === "applyTls")).toHaveLength(1);
     expect(messages().some((m) => m.includes("é de outra versão (backup antigo restaurado)"))).toBe(true);
+    // os dados que voltaram com esse etc/ são da v0.11: a partida migra e o painel espera o prazo longo
+    // (a primeira espera, de 30 s, é a do reparo antes de conferir a configuração)
+    expect(waits).toEqual([30_000, 15 * 60_000]);
+    expect(nameCalls).toEqual([{ email: "contato@exemplo.com", name: "Contato da Loja" }]);
+    expect(spamCalls).toBe(1);
+    expect(reindexCalls).toBe(1);
+    expect(quotaCalls).toEqual(["contato@exemplo.com", "vendas@exemplo.com", "semnome@exemplo.com"]);
+    expect((await stored()).stalwartUpgrade).toEqual({ state: "done", at: new Date(NOW).toISOString(), detail: null, backupVolume: null });
   });
 
-  it("o reinício pedido falhou: erro limpo de reparo incompleto (sem o stderr do Docker)", async () => {
-    await seed();
+  it("o reinício pedido falhou: erro limpo de reparo incompleto (sem o stderr do Docker) e a conversão segue pendente", async () => {
+    await seed({ adminSecret: "segredo-de-admin-1" });
     needed = null;
     layout = false;
-    applyError = new Error("docker: secret = \"s\" ...");
-    await expect(make().repairAdminAuth()).rejects.toMatchObject({ code: "mail_auth_repair_incomplete" });
+    applyError = new Error('docker: secret = "segredo-de-admin-1" ...');
+    const err = await make().repairAdminAuth().then(
+      () => null,
+      (e: unknown) => e as { code: string; message: string },
+    );
+    expect(err).toMatchObject({ code: "mail_auth_repair_incomplete" });
+    expect(err!.message).not.toContain("segredo-de-admin-1");
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "start_failed", restored: true, backupVolume: null });
+  });
+
+  it("migração que passa do prazo: reparo incompleto; o registro já estava marcado e não é refeito", async () => {
+    await seed({ adminSecret: "segredo-de-admin-2", stalwartUpgrade: { state: "in_progress", at: "2026-12-01T00:00:00.000Z", detail: null, backupVolume: null, restored: true } });
+    needed = null;
+    layout = false;
+    readyError = new Error("o Stalwart não respondeu em 900 s");
+    await expect(make().repairAdminAuth()).rejects.toMatchObject({ code: "mail_auth_repair_incomplete", message: expect.stringContaining("900 s") });
+    expect(messages().filter((m) => m.includes("dados restaurados de um backup feito na versão anterior"))).toEqual([]);
   });
 
   it("config da versão atual ou sem como saber: não reinicia por isso", async () => {
@@ -871,5 +896,123 @@ describe("reparo da senha: configuração restaurada de um backup da versão ant
       await make().repairAdminAuth();
       expect(order).not.toContain("applyTls");
     }
+  });
+});
+
+describe("dados da v0.11 restaurados de um backup (servidor já na versão nova ou sem container)", () => {
+  const restoredRecord = { state: "in_progress", at: new Date(NOW).toISOString(), detail: null, backupVolume: null, restored: true };
+
+  it("sem container: registra a conversão; a sincronização não cria o servidor; o Iniciar cria, espera a migração e termina", async () => {
+    await seed();
+    needed = null;
+    containerMissing = true;
+    running = false;
+    const svc = make();
+    await expect(svc.markRestoredLegacyData()).resolves.toBe("marked");
+    expect((await stored()).stalwartUpgrade).toEqual(restoredRecord);
+    expect((await svc.status()).message).toMatch(/backup feito na versão anterior.*clique em Iniciar/);
+
+    // a sincronização (1 min depois da subida, de hora em hora) não liga nada: o guia manda iniciar no passo certo
+    await expect(make().syncTls()).resolves.toBe("none");
+    expect(order).not.toContain("start");
+    expect((await stored()).stalwartUpgrade).toEqual(restoredRecord);
+
+    // Iniciar: cria a versão nova, espera a migração com o prazo longo e roda o fim da troca
+    order.length = 0;
+    const status = await make().startServer();
+    expect(order.slice(0, 4)).toEqual(["upgradeNeeded", "containerImage", "start", "waitReady"]);
+    expect(waits[0]).toBe(15 * 60_000);
+    // nomes do cadastro do painel (não houve servidor antigo para ler)
+    expect(nameCalls).toEqual([{ email: "contato@exemplo.com", name: "Contato da Loja" }]);
+    expect(spamCalls).toBe(1);
+    expect(reindexCalls).toBe(1);
+    expect(quotaCalls).toEqual(["contato@exemplo.com", "vendas@exemplo.com", "semnome@exemplo.com"]);
+    expect((await stored()).stalwartUpgrade).toEqual({ state: "done", at: new Date(NOW).toISOString(), detail: null, backupVolume: null });
+    expect(status.message).toBeNull();
+    expect(messages()).toContain("E-mail: convertendo para a versão nova os dados restaurados de um backup da versão anterior do servidor de e-mail.");
+    expect(messages().some((m) => m.includes("(dados restaurados de um backup da versão anterior convertidos)"))).toBe(true);
+  });
+
+  it("painel caiu durante a migração (servidor novo rodando): a sincronização espera o prazo longo e termina", async () => {
+    await seed({ stalwartUpgrade: restoredRecord });
+    needed = null;
+    running = true;
+    await expect(make().syncTls()).resolves.toBe("restarted");
+    expect(order).not.toContain("applyTls");
+    expect(waits).toEqual([15 * 60_000]);
+    expect(reindexCalls).toBe(1);
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+  });
+
+  it("com o container da versão nova: registra com ele parado (a sincronização não o liga) e termina depois que a restauração o religa", async () => {
+    await seed();
+    needed = null;
+    running = false;
+    const svc = make();
+    await expect(svc.markRestoredLegacyData()).resolves.toBe("marked");
+    // durante a restauração o servidor está parado: a sincronização não mexe
+    await make().syncTls();
+    expect(order).not.toContain("start");
+    expect(order).not.toContain("waitReady");
+
+    // a restauração religou o servidor (com a configuração de agora: o etc/ da v0.11 não foi posto de volta)
+    running = true;
+    order.length = 0;
+    await expect(svc.finishRestoredLegacyData()).resolves.toBe("upgraded");
+    expect(order).not.toContain("applyTls");
+    expect(waits).toEqual([15 * 60_000]);
+    expect(reindexCalls).toBe(1);
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+    // nada mais a fazer
+    await expect(svc.finishRestoredLegacyData()).resolves.toBe("none");
+  });
+
+  it("servidor parado depois da restauração e Iniciar: liga, espera a migração e termina", async () => {
+    await seed({ stalwartUpgrade: restoredRecord });
+    needed = null;
+    running = false;
+    await make().startServer();
+    expect(waits[0]).toBe(15 * 60_000);
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+  });
+
+  it("a versão nova não respondeu no prazo: start_failed sem roteiro de volta; o Iniciar seguinte termina", async () => {
+    await seed({ stalwartUpgrade: restoredRecord });
+    needed = null;
+    running = true;
+    readyError = new Error("o Stalwart não respondeu em 900 s");
+    await expect(make().finishRestoredLegacyData()).resolves.toBe("pending");
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "start_failed", restored: true, backupVolume: null, detail: "o Stalwart não respondeu em 900 s" });
+    const message = (await make().status()).message!;
+    expect(message).toMatch(/convertia os dados restaurados.*900 s.*iniciar de novo/);
+    expect(message).not.toContain("roteiro");
+
+    readyError = null;
+    waits.length = 0;
+    await make().startServer();
+    expect(waits).toContain(15 * 60_000);
+    expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+  });
+
+  it("não deu para conferir o container: confere de novo depois, sem ligar nada", async () => {
+    await seed({ stalwartUpgrade: restoredRecord });
+    needed = null;
+    containerMissing = new Error("daemon fora");
+    await expect(make().finishRestoredLegacyData()).resolves.toBe("pending");
+    expect(order).not.toContain("start");
+    expect((await stored()).stalwartUpgrade).toEqual(restoredRecord);
+  });
+
+  it("container ainda na v0.11 (troca pendente): não registra nada; a troca normal, com a cópia antes, cuida dos dados", async () => {
+    await seed();
+    await expect(make().markRestoredLegacyData()).resolves.toBe("legacy_container");
+    expect((await stored()).stalwartUpgrade).toBeUndefined();
+  });
+
+  it("sem dar para ler a imagem do container: registra (o servidor que subir será o da versão nova)", async () => {
+    await seed();
+    needed = new Error("daemon fora");
+    await expect(make().markRestoredLegacyData()).resolves.toBe("marked");
+    expect((await stored()).stalwartUpgrade).toEqual(restoredRecord);
   });
 });

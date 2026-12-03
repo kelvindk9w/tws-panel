@@ -26,6 +26,8 @@ import type { NotificationEvent } from "../src/services/notification-service.js"
 import { RestoreReconciliation } from "../src/services/restore-reconciliation.js";
 import { removeDir } from "./helpers/tmp.js";
 import type { Readable } from "node:stream";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 /** Entrada do `docker exec -i`: arquivo ou fluxo (o dump filtrado do Postgres vai direto, sem cópia em disco). */
 async function readInput(inFile: string | Readable): Promise<string> {
@@ -3630,6 +3632,165 @@ describe("restauração do e-mail: senha de administração do servidor de e-mai
     await service.restore("email", { fileName: b.fileName!, source: "local", confirm: "E-MAIL" }, "admin");
     await service.idle();
     expect(repairs).toBe(0);
+  });
+});
+
+describe("restauração do e-mail: backup feito com o servidor ainda na v0.11", () => {
+  type Outcome = "none" | "upgraded" | "pending";
+  let repairs: number;
+  let adopts: number;
+  /** etc/ do backup como o docker cp o gera: um .tar com etc/config.toml. */
+  async function etcTar(configToml: string): Promise<Buffer> {
+    const src = await mkdtemp(path.join(tmpdir(), "paas-etc-"));
+    try {
+      await mkdir(path.join(src, "etc", "certs"), { recursive: true });
+      await writeFile(path.join(src, "etc", "config.toml"), configToml);
+      await writeFile(path.join(src, "etc", "certs", "mail.example.com.crt"), "certificado");
+      await promisify(execFile)("tar", ["--format=ustar", "-cf", path.join(src, "etc.tar"), "-C", src, "etc"]);
+      return await readFile(path.join(src, "etc.tar"));
+    } finally {
+      await removeDir(src);
+    }
+  }
+  const V011 = '[store."rocksdb"]\ntype = "rocksdb"\npath = "/opt/stalwart-mail/data"\n';
+  const V015 = '[store."rocksdb"]\ntype = "rocksdb"\npath = "/opt/stalwart/data"\n';
+  /** Backup do e-mail cujo etc/ é o .tar de verdade com este config.toml. */
+  async function emailBackup(configToml: string) {
+    const tarball = await etcTar(configToml);
+    const original = docker.copyOut.bind(docker);
+    docker.copyOut = async (container, p, outFile, opts) => {
+      if (container === "paas-stalwart" && p.endsWith("/etc")) {
+        docker.calls.push(`copyOut ${container} ${p}`);
+        await writeFile(outFile, tarball);
+        return;
+      }
+      return original(container, p, outFile, opts);
+    };
+    const b = await backup("email");
+    docker.copyOut = original;
+    return b;
+  }
+  const withHooks = (hooks: { mark?: () => Promise<"marked" | "legacy_container">; finish?: () => Promise<Outcome> } = {}): BackupService =>
+    build({
+      mailAuth: {
+        repair: async () => {
+          repairs++;
+          return "ok";
+        },
+      },
+      mailAdopt: {
+        adopt: async () => {
+          adopts++;
+          return { domains: [], mailboxes: [], skipped: [] };
+        },
+      },
+      mailLegacyRestore: {
+        mark: async () => {
+          docker.calls.push("mark");
+          return (await hooks.mark?.()) ?? "marked";
+        },
+        finish: async () => {
+          docker.calls.push("finish");
+          return (await hooks.finish?.()) ?? "upgraded";
+        },
+      },
+    });
+  async function restore(b: { fileName?: string | null }) {
+    docker.calls = [];
+    const r = await service.restore("email", { fileName: b.fileName!, source: "local", confirm: "E-MAIL" }, "admin");
+    await service.idle();
+    return service.record(r.id);
+  }
+  beforeEach(() => {
+    repairs = 0;
+    adopts = 0;
+  });
+
+  it("com o servidor da versão nova: registra com ele parado, não põe de volta o etc/ antigo, religa, espera a conversão e termina", async () => {
+    service = withHooks();
+    const rec = await restore(await emailBackup(V011));
+    expect(rec.status).toBe("warning");
+    const calls = docker.calls.filter((c) => c.includes("paas-stalwart") || c === "mark" || c === "finish" || c.startsWith("restoreVolume paas_stalwart"));
+    expect(calls).toEqual(["stop paas-stalwart", "mark", "restoreVolume paas_stalwart_data", "start paas-stalwart", "finish"]);
+    expect(docker.calls.some((c) => c.startsWith("copyIn paas-stalwart"))).toBe(false);
+    expect(rec.steps.map((s) => s.label)).toContain("Converter os dados do e-mail para a versão nova do servidor (pode levar alguns minutos)");
+    expect(rec.warnings.join(" ")).toMatch(/versão anterior.*converteu os dados.*índice de busca e cota/);
+    // depois da conversão, a senha é conferida e o que veio do backup é cadastrado, como sempre
+    expect(repairs).toBe(1);
+    expect(adopts).toBe(1);
+  });
+
+  it("a sincronização terminou a conversão antes (finish sem nada a fazer): mesmo resultado", async () => {
+    service = withHooks({ finish: async () => "none" });
+    const rec = await restore(await emailBackup(V011));
+    expect(rec.warnings.join(" ")).toMatch(/converteu os dados/);
+    expect(adopts).toBe(1);
+  });
+
+  it("conversão que não terminou (ou que lançou): aviso com o que fazer; senha e cadastro ficam para depois", async () => {
+    for (const finish of [async (): Promise<Outcome> => "pending", async (): Promise<Outcome> => Promise.reject(new Error("docker fora"))]) {
+      repairs = 0;
+      adopts = 0;
+      service = withHooks({ finish });
+      const rec = await restore(await emailBackup(V011));
+      expect(rec.status).toBe("warning");
+      expect(rec.warnings.join(" ")).toMatch(/ainda não terminou.*Nenhum dado foi apagado.*clique em Iniciar.*Sincronizar/);
+      expect(repairs).toBe(0);
+      expect(adopts).toBe(0);
+    }
+    expect(logs.some((m) => m.includes("a conversão dos dados restaurados não terminou (docker fora)"))).toBe(true);
+  });
+
+  it("sem o servidor de e-mail nesta VPS: registra a conversão e o aviso diz que o Iniciar converte", async () => {
+    service = withHooks();
+    const b = await emailBackup(V011);
+    docker.states = {};
+    const rec = await restore(b);
+    expect(docker.calls).toContain("mark");
+    expect(docker.calls).not.toContain("finish");
+    expect(rec.warnings.join(" ")).toMatch(/clique em Iniciar.*versão anterior.*ao iniciar, a versão nova converte os dados.*índice de busca e cota/);
+  });
+
+  it("container ainda na v0.11 (troca pendente): nada registrado; o etc/ volta para a pasta dele e a troca normal cuida", async () => {
+    service = withHooks({ mark: async () => "legacy_container" });
+    const rec = await restore(await emailBackup(V011));
+    expect(docker.calls).toContain("copyIn paas-stalwart /opt/stalwart-mail");
+    expect(docker.calls).not.toContain("finish");
+    expect(rec.warnings.join(" ")).not.toMatch(/converte/);
+    expect(repairs).toBe(1);
+  });
+
+  it("não deu para registrar: segue como antes (o etc/ volta e o reparo da senha reconhece a configuração antiga)", async () => {
+    service = withHooks({ mark: async () => Promise.reject(new Error("disco cheio")) });
+    const rec = await restore(await emailBackup(V011));
+    expect(rec.status).not.toBe("error");
+    expect(docker.calls).toContain("copyIn paas-stalwart /opt/stalwart-mail");
+    expect(docker.calls).not.toContain("finish");
+    expect(repairs).toBe(1);
+    expect(logs.some((m) => m.includes("não deu para registrar a conversão dos dados restaurados (disco cheio)"))).toBe(true);
+  });
+
+  it("backup feito na versão nova, ou etc/ que não é um .tar legível: nada a converter", async () => {
+    service = withHooks();
+    await restore(await emailBackup(V015));
+    expect(docker.calls).not.toContain("mark");
+    expect(docker.calls).toContain("copyIn paas-stalwart /opt/stalwart-mail");
+    // o etc/ do FakeDocker é texto solto
+    await restore(await backup("email"));
+    expect(docker.calls).not.toContain("mark");
+  });
+
+  it("etc/ que não dá para ler (no lugar do arquivo veio uma pasta): registra no log e não converte", async () => {
+    service = withHooks();
+    const b = await emailBackup(V011);
+    const archive = path.join(dir, "backups", "_email", b.fileName!);
+    const raw = JSON.parse(await readFile(archive, "utf8")) as { password: string | null; files: Record<string, string> };
+    delete raw.files["email/stalwart-etc.tar"];
+    raw.files["email/stalwart-etc.tar/dentro"] = Buffer.from("x").toString("base64");
+    await writeFile(archive, JSON.stringify(raw));
+    await restore(b);
+    expect(docker.calls).not.toContain("mark");
+    expect(logs.some((m) => m.startsWith("E-mail: não deu para ler a configuração do servidor de e-mail no backup ("))).toBe(true);
   });
 });
 

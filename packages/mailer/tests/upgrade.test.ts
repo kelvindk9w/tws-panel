@@ -19,6 +19,7 @@ import {
   PREFLIGHT_SCRIPT,
   backupVolumeName,
   formatBytes,
+  isLegacyStalwartConfig,
   isLegacyStalwartImage,
   parseCopyResult,
   parsePreflight,
@@ -43,6 +44,16 @@ describe("nomes e imagens", () => {
     expect(isLegacyStalwartImage("stalwartlabs/stalwart:v0.15.5@sha256:abc")).toBe(false);
     expect(isLegacyStalwartImage("registry.local:5000/stalwartlabs/mail-server:v0.11.8")).toBe(false);
     expect(isLegacyStalwartImage("")).toBe(false);
+  });
+
+  it("reconhece o config.toml da v0.11 (dados em /opt/stalwart-mail/data); o da v0.15 e outros não", async () => {
+    const fixture = await readFile(path.join(import.meta.dirname, "fixtures", "stalwart-v0.11-config.toml"), "utf8");
+    expect(isLegacyStalwartConfig(fixture)).toBe(true);
+    expect(isLegacyStalwartConfig('[store."rocksdb"]\n  path = "/opt/stalwart-mail/data/"\n')).toBe(true);
+    expect(isLegacyStalwartConfig('[store."rocksdb"]\npath = "/opt/stalwart/data"\n')).toBe(false);
+    // só a linha da pasta dos dados conta: citação em comentário ou em outra chave, não
+    expect(isLegacyStalwartConfig('# path = "/opt/stalwart-mail/data"\nlog = "/opt/stalwart-mail/logs"\n')).toBe(false);
+    expect(isLegacyStalwartConfig("")).toBe(false);
   });
 
   it("folga: 10% dos dados, no mínimo 256 MiB", () => {
@@ -149,6 +160,15 @@ describe("aviso na página E-mail", () => {
     const msg = upgradeStatusMessage(rec("in_progress", "a cópia não está completa"))!;
     expect(msg).toMatch(/parou.*fora do ar.*Motivo: a cópia não está completa.*sem conversão.*passos 2 e 5/);
     expect(msg).not.toContain("continua sozinho");
+  });
+
+  it("dados restaurados de um backup da versão anterior: pede o Iniciar (ou diz que está convertendo), sem roteiro de volta", () => {
+    const msg = upgradeStatusMessage({ ...rec("in_progress", null), restored: true })!;
+    expect(msg).toMatch(/backup feito na versão anterior.*clique em Iniciar.*converte os dados.*índice de busca e cota.*termina sozinho/);
+    expect(msg).not.toContain("roteiro");
+    const failed = upgradeStatusMessage({ ...rec("start_failed", "o Stalwart não respondeu em 900 s"), restored: true })!;
+    expect(failed).toMatch(/não respondeu.*backup da versão anterior.*Motivo: o Stalwart não respondeu em 900 s.*iniciar de novo.*restaure-o de novo/);
+    expect(failed).not.toContain("vol_copia");
   });
 
   it("partida que falhou aponta a cópia e o roteiro de volta", () => {

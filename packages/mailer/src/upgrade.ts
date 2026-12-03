@@ -47,6 +47,14 @@ export function isLegacyStalwartImage(image: string): boolean {
   return repo === "stalwartlabs/mail-server";
 }
 
+/**
+ * O config.toml é o da linha 0.11 (dados em /opt/stalwart-mail/data)? Um backup do e-mail feito com o container ainda na
+ * v0.11 traz esse arquivo junto com os dados no formato dela: restaurados, a v0.15 os migra na primeira partida.
+ */
+export function isLegacyStalwartConfig(configToml: string): boolean {
+  return /^\s*path\s*=\s*"\/opt\/stalwart-mail\/data\/?"/m.test(configToml);
+}
+
 /** Folga mínima além do tamanho da cópia: 10% dele, e no mínimo 256 MiB (o resto da VPS continua gravando). */
 export function spaceNeeded(bytes: number): number {
   return bytes + Math.max(Math.ceil(bytes * 0.1), 256 * 1024 * 1024);
@@ -192,6 +200,12 @@ export interface StalwartUpgradeRecord {
   displayNames?: Record<string, string>;
   /** Troca feita, mas a reconstrução do índice de busca ou o recálculo de cota falhou: a sincronização tenta de novo. */
   maintenancePending?: UpgradeMaintenanceTask[];
+  /**
+   * Os dados da v0.11 vieram de uma restauração de backup (feito com o container ainda na v0.11), não de uma troca do
+   * painel: não há cópia (backupVolume null; o backup restaurado é ela) e a migração roda na próxima partida da versão
+   * nova. Sem container, a sincronização não o cria: espera o Iniciar.
+   */
+  restored?: true;
 }
 
 /** Manutenção pedida ao servidor depois da troca: reconstrução do índice de busca e recálculo de cota. */
@@ -211,6 +225,9 @@ export function upgradeStatusMessage(record: StalwartUpgradeRecord | null | unde
     case "done":
       return null;
     case "in_progress":
+      if (record.restored) {
+        return "Os dados do e-mail restaurados vieram de um backup feito na versão anterior do servidor e precisam ser convertidos para a versão nova. Se o servidor estiver parado, clique em Iniciar: ele sobe, converte os dados (alguns minutos, mais quando há muito e-mail guardado) e o painel termina a atualização (nomes de exibição, regras de spam, índice de busca e cota). Se o servidor já estiver ligado, a conversão está em andamento e o painel termina sozinho, mesmo que reinicie no meio.";
+      }
       if (record.detail) {
         return `A atualização do servidor de e-mail parou e ele está fora do ar. Motivo: ${record.detail}. O painel não cria a versão nova sem a cópia completa dos dados antigos (ela converteria os dados sem volta); os dados continuam no volume, sem conversão. Para voltar a ter e-mail, siga os passos 2 e 5 do roteiro "Voltar para a versão anterior" na documentação do e-mail (comoFuncionaSistema/email/atualizar-servidor.json): painel na versão anterior e Iniciar.`;
       }
@@ -225,6 +242,9 @@ export function upgradeStatusMessage(record: StalwartUpgradeRecord | null | unde
     case "swap_failed":
       return `A atualização do servidor de e-mail (para corrigir falhas de segurança da Stalwart) não foi feita: a cópia dos dados ficou pronta, mas a troca do container falhou antes de remover o antigo.${why} O servidor voltou a rodar na versão anterior, com os dados intactos. O painel tenta de novo em algumas horas; para tentar agora, pare e inicie o servidor nesta página.`;
     case "start_failed":
+      if (record.restored) {
+        return `O servidor de e-mail na versão nova não respondeu enquanto convertia os dados restaurados de um backup da versão anterior.${why} Tente iniciar de novo nesta página (a conversão continua de onde parou). O arquivo do backup continua guardado: se for preciso, restaure-o de novo.`;
+      }
       return `O servidor de e-mail foi trocado para a versão nova, mas não subiu.${why} A cópia dos dados antigos está guardada no volume ${record.backupVolume ?? "da cópia"}. Tente iniciar de novo (a migração dos dados continua de onde parou). ${ROLLBACK_HINT}`;
   }
 }

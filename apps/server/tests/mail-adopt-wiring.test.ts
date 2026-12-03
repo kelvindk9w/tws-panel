@@ -22,6 +22,9 @@ vi.mock("@paas/mailer", async (importOriginal) => {
     async configUsesCurrentLayout() {
       return true;
     }
+    async containerImage() {
+      return "stalwartlabs/stalwart:v0.15.5";
+    }
     async joinMailNetworks() {}
     async leaveProjectNetwork() {}
     async connectContainer() {}
@@ -105,6 +108,27 @@ describe("restauração do e-mail → serviço da tela (app real)", () => {
       expect(after.json().domains.map((d: { name: string }) => d.name)).toEqual(["brisa.example.com"]);
       const boxes = await app.inject({ method: "GET", url: "/api/mail/domains/brisa.example.com/mailboxes", headers });
       expect(boxes.json().mailboxes.map((b: { id: string }) => b.id)).toEqual(["contato@brisa.example.com"]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("dados da v0.11 restaurados: o backup registra a conversão no mesmo serviço que a tela mostra", async () => {
+    const { buildApp } = await import("../src/app.js");
+    const app = await buildApp();
+    try {
+      await app.ready();
+      const headers = { [SETUP_TOKEN_HEADER]: TOKEN };
+      // a tela carregou o mail.json antes da restauração
+      const before = await app.inject({ method: "GET", url: "/api/mail/status", headers });
+      expect(before.json().message).toBeNull();
+
+      const opts = app.backupService as unknown as { mailLegacyRestore?: { mark(): Promise<string>; finish(): Promise<string> } };
+      expect(typeof opts.mailLegacyRestore?.finish).toBe("function");
+      await expect(opts.mailLegacyRestore!.mark()).resolves.toBe("marked");
+
+      const after = await app.inject({ method: "GET", url: "/api/mail/status", headers });
+      expect(after.json().message).toMatch(/backup feito na versão anterior/);
     } finally {
       await app.close();
     }

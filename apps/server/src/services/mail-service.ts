@@ -843,7 +843,7 @@ export class MailService {
     // troca que o painel começou e não terminou (caiu no meio): continua, mesmo com o servidor parado por ela
     const resuming = recorded?.state === "in_progress";
     // container já na versão nova (ou removido entre a remoção do antigo e a criação do novo): só falta ligar e terminar
-    if (!needed) return resuming ? this.resumeUpgrade() : "none";
+    if (!needed) return resuming ? this.resumeUpgrade(forced) : "none";
     // container de outra versão com uma troca já feita (done) ou com o novo já criado (start_failed): alguém seguiu o
     // roteiro de volta para a versão anterior. Aquele registro é de outra troca e não segura esta
     const previous = recorded?.state === "done" || recorded?.state === "start_failed" ? undefined : recorded;
@@ -910,40 +910,82 @@ export class MailService {
    * Troca interrompida depois de remover o container antigo (o painel caiu entre a remoção e a criação do novo, ou
    * durante a migração): liga a versão nova (cria o container, se ele não existe; a cópia dos dados já estava pronta,
    * porque o antigo só é removido depois dela) e termina o que faltou.
+   *
+   * Dados da v0.11 vindos de uma restauração de backup (`restored`, ver markRestoredLegacyData): só o Iniciar
+   * (`forced`) liga um servidor parado ou cria o que não existe; a sincronização e o fim da restauração seguem só com
+   * ele rodando. Com a configuração da v0.11 dentro do container (etc/ antigo restaurado), reinicia com a de agora.
    */
-  private async resumeUpgrade(): Promise<"upgraded" | "pending"> {
+  private async resumeUpgrade(forced: boolean): Promise<"upgraded" | "pending"> {
     const certificates = await this.currentCertificates();
     const manager = this.manager(certificates);
     const current = this.data.stalwartUpgrade!;
-    // Sem container e com dados da v0.11 (troca da imagem antiga): a versão nova os converteria sem volta. Só cria com a
-    // cópia completa guardada (o antigo só é removido depois dela; isto é a conferência de que ela está lá).
-    if (current.backupVolume) {
-      let missing: boolean;
+    let image: string | null = null;
+    if (current.backupVolume || current.restored) {
       try {
-        missing = (await manager.containerImage()) === null;
+        image = await manager.containerImage();
       } catch (err) {
         this.log("E-mail: não consegui conferir o servidor de e-mail para continuar a atualização; confiro de novo na próxima sincronização", {
           error: errorText(err),
         });
         return "pending";
       }
-      if (missing && !(await manager.backupComplete())) {
-        const detail = `a troca foi interrompida depois de remover o servidor antigo e a cópia dos dados no volume ${current.backupVolume} não está completa`;
-        if (current.detail !== detail) {
-          this.data.stalwartUpgrade = { ...current, detail };
-          await this.save();
-        }
-        this.log(`E-mail: não crio a versão nova do servidor de e-mail: ${detail}. Os dados continuam no volume, sem conversão.`);
-        return "pending";
-      }
     }
-    this.log("E-mail: continuando a atualização interrompida do servidor de e-mail (o painel reiniciou no meio); ligando a versão nova.");
+    // servidor parado ou sem container depois de restaurar dados da versão anterior: espera o Iniciar
+    if (current.restored && !forced && (image === null || !(await manager.status()).running)) return "pending";
+    // Sem container e com dados da v0.11 (troca da imagem antiga): a versão nova os converteria sem volta. Só cria com a
+    // cópia completa guardada (o antigo só é removido depois dela; isto é a conferência de que ela está lá).
+    if (current.backupVolume && image === null && !(await manager.backupComplete())) {
+      const detail = `a troca foi interrompida depois de remover o servidor antigo e a cópia dos dados no volume ${current.backupVolume} não está completa`;
+      if (current.detail !== detail) {
+        this.data.stalwartUpgrade = { ...current, detail };
+        await this.save();
+      }
+      this.log(`E-mail: não crio a versão nova do servidor de e-mail: ${detail}. Os dados continuam no volume, sem conversão.`);
+      return "pending";
+    }
+    // o etc/ restaurado de um backup da v0.11 aponta os dados para a pasta antiga: o servidor no ar não vê os dados
+    const staleConfig = current.restored === true && image !== null && (await manager.configUsesCurrentLayout()) === false;
+    this.log(
+      current.restored
+        ? "E-mail: convertendo para a versão nova os dados restaurados de um backup da versão anterior do servidor de e-mail."
+        : "E-mail: continuando a atualização interrompida do servidor de e-mail (o painel reiniciou no meio); ligando a versão nova.",
+    );
     try {
       await manager.start();
+      if (staleConfig) await manager.applyTls({ restart: true });
     } catch (err) {
       return this.upgradeStartFailed("a versão nova do servidor de e-mail não subiu ao continuar a atualização", err);
     }
     return this.awaitUpgradedServer(manager, certificates);
+  }
+
+  /**
+   * Restauração de um backup do e-mail feito com o container ainda na v0.11 (o config.toml dele aponta para
+   * /opt/stalwart-mail/data): os dados restaurados estão no formato da v0.11, e a v0.15 os migra na primeira partida
+   * (crates/migration da tag v0.15.5). Registra a troca como pendente (stalwartUpgrade in_progress, `restored`) para
+   * que essa partida espere a migração com o prazo longo (até 15 min) e o painel rode o fim da troca: nomes de exibição
+   * do cadastro, regras de spam, índice de busca e cota (UPGRADING/v0_15.md da Stalwart pede o índice e a cota).
+   * Container ainda na v0.11 (troca pendente): não registra nada; a troca normal cuida deles, com a cópia antes.
+   * Não liga nem para nada: quem restaura chama, com o servidor parado, antes de pôr os dados de volta.
+   */
+  async markRestoredLegacyData(): Promise<"marked" | "legacy_container"> {
+    await this.ensureLoaded();
+    const image = await this.manager()
+      .containerImage()
+      .catch(() => null);
+    if (image !== null && isLegacyStalwartImage(image)) return "legacy_container";
+    this.data.stalwartUpgrade = { state: "in_progress", at: new Date(this.now()).toISOString(), detail: null, backupVolume: null, restored: true };
+    await this.save();
+    this.log("E-mail: dados restaurados de um backup feito na versão anterior do servidor de e-mail; a próxima partida da versão nova os converte e o painel termina a atualização.");
+    return "marked";
+  }
+
+  /**
+   * Fim da restauração de dados da v0.11 (depois de markRestoredLegacyData), com o servidor já religado: espera a
+   * migração e roda o fim da troca, na fila única de reinícios. Servidor parado ou sem container: fica para o Iniciar.
+   */
+  async finishRestoredLegacyData(): Promise<"none" | "upgraded" | "pending"> {
+    return this.upgradeServer(false);
   }
 
   /** Espera a versão nova responder (a migração dos dados roda antes de abrir as portas) e termina a troca. */
@@ -971,6 +1013,7 @@ export class MailService {
       detail,
       backupVolume: previous?.backupVolume ?? null,
       ...(previous?.displayNames ? { displayNames: previous.displayNames } : {}),
+      ...(previous?.restored ? { restored: true as const } : {}),
     };
     await this.save();
     this.log(`E-mail: ${message}`, { error: detail });
@@ -1029,7 +1072,7 @@ export class MailService {
     };
     await this.save();
     this.log(
-      `E-mail: servidor de e-mail atualizado e respondendo${current?.backupVolume ? `; a cópia dos dados da versão anterior fica no volume ${current.backupVolume}` : ""}${failed ? ` (${failed} nome(s) de exibição para conferir)` : ""}.`,
+      `E-mail: servidor de e-mail atualizado e respondendo${current?.restored ? " (dados restaurados de um backup da versão anterior convertidos)" : ""}${current?.backupVolume ? `; a cópia dos dados da versão anterior fica no volume ${current.backupVolume}` : ""}${failed ? ` (${failed} nome(s) de exibição para conferir)` : ""}.`,
     );
   }
 
@@ -1133,13 +1176,14 @@ export class MailService {
       await this.refreshAdminAccess();
       await this.manager().waitReady(30_000).catch(() => undefined);
       // etc/ restaurado de um backup feito na versão anterior: o config.toml aponta os dados para a pasta antiga
-      // (/opt/stalwart-mail/data) e o servidor sobe vazio, mesmo com a senha certa. Regrava e reinicia uma vez.
+      // (/opt/stalwart-mail/data) e o servidor sobe vazio, mesmo com a senha certa. Os dados que voltaram com ele são
+      // da v0.11: registra a conversão pendente e reinicia com a configuração de agora, esperando a migração (até
+      // 15 min) e rodando o fim da troca (nomes, regras de spam, índice de busca, cota).
       if ((await this.manager().configUsesCurrentLayout()) === false) {
-        this.log("E-mail: a configuração dentro do servidor de e-mail é de outra versão (backup antigo restaurado); regravo a de agora e reinicio uma vez.");
-        try {
-          await this.requestRestart();
-        } catch (err) {
-          throw mailAuthRepairIncompleteError(err, this.data.adminSecret ?? null);
+        this.log("E-mail: a configuração dentro do servidor de e-mail é de outra versão (backup antigo restaurado); regravo a de agora, reinicio e converto os dados.");
+        if (!(this.data.stalwartUpgrade?.state === "in_progress" && this.data.stalwartUpgrade.restored)) await this.markRestoredLegacyData();
+        if ((await this.finishRestoredLegacyData()) === "pending") {
+          throw mailAuthRepairIncompleteError(this.data.stalwartUpgrade?.detail ?? "a conversão dos dados restaurados não terminou", this.data.adminSecret ?? null);
         }
       }
     }
