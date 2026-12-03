@@ -33,6 +33,8 @@ interface Entry {
   badChecksum?: boolean;
   badSize?: boolean;
   magic?: string;
+  /** Versão do ustar (263-264); padrão "00" (POSIX). */
+  version?: string;
 }
 
 function header(e: Entry, size: number): Buffer {
@@ -53,7 +55,7 @@ function header(e: Entry, size: number): Buffer {
   h.write("00000000000\0", 136);
   h.write(e.type ?? "0", 156);
   h.write(e.magic ?? "ustar\0", 257);
-  h.write("00", 263);
+  h.write(e.version ?? "00", 263);
   if (e.prefix) h.write(e.prefix, 345, 155, "utf8");
   h.fill(0x20, 148, 156);
   let sum = 0;
@@ -98,6 +100,16 @@ describe("readTarEntry", () => {
     expect(await read(tar([{ name: "config.toml", prefix: "etc", data: "c" }]))).toBe("c");
     // sem a marca ustar o prefixo não vale (é outro campo nos formatos antigos)
     expect(await read(tar([{ name: "config.toml", prefix: "etc", data: "d", magic: "xxxxx\0" }]))).toBeNull();
+  });
+
+  it("GNU antigo (marca 'ustar  \\0'): os bytes do prefixo são as datas do tar incremental, não parte do nome", async () => {
+    // atime e ctime em octal onde o POSIX guarda o prefixo; com eles no nome, a entrada não seria achada
+    const gnu = { magic: "ustar ", version: " \0", prefix: "14650253517\0" + "14650253517\0" };
+    expect(await read(tar([{ name: "etc/config.toml", data: "gnu antigo", ...gnu }]))).toBe("gnu antigo");
+    // no GNU antigo esse campo nunca é parte do nome, nem quando parece um
+    expect(await read(tar([{ name: "config.toml", data: "x", ...gnu, prefix: "etc" }]))).toBeNull();
+    // marca ustar POSIX com outra versão: também não vale
+    expect(await read(tar([{ name: "config.toml", prefix: "etc", data: "v", version: "01" }]))).toBeNull();
   });
 
   it("nome longo GNU ('L') e pax ('x' com path=) valem só para a entrada seguinte", async () => {
