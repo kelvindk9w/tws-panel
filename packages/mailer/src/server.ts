@@ -66,6 +66,7 @@ import {
   parseCopyResult,
   parsePreflight,
   spaceNeeded,
+  type CopyResult,
   type StalwartUpgradeOutcome,
 } from "./upgrade.js";
 
@@ -84,6 +85,18 @@ export const STALWART_DATA_DIR = `${STALWART_BASE_DIR}/data`;
 export const STALWART_ETC_DIR = `${STALWART_BASE_DIR}/etc`;
 /** Certificados copiados do Caddy (ver tls-certificates.ts). */
 export const STALWART_CERTS_DIR = `${STALWART_ETC_DIR}/certs`;
+
+/**
+ * Pastas de dados e de configuração DENTRO do container que existe agora, para o backup do e-mail: com a troca de
+ * versão pendente (bloqueada por espaço, sem internet, cópia que falhou), o container ainda é o da v0.11 e guarda
+ * tudo em /opt/stalwart-mail; nesse estado o backup é a única proteção dos dados e não pode falhar por procurar a
+ * pasta nova. Sem dar para ler a imagem (container ausente, Docker com erro): as pastas desta versão.
+ */
+export async function stalwartBackupPaths(container: string): Promise<{ dataPath: string; etcPath: string }> {
+  const out = await run("docker", ["inspect", "-f", "{{.Config.Image}}", container]);
+  const base = out.code === 0 && isLegacyStalwartImage(out.stdout.trim()) ? STALWART_LEGACY_BASE_DIR : STALWART_BASE_DIR;
+  return { dataPath: `${base}/data`, etcPath: `${base}/etc` };
+}
 
 /**
  * O container existe numa imagem diferente da fixada e ainda não foi atualizado (o MailService chama
@@ -403,15 +416,18 @@ export class StalwartManager {
   /**
    * Troca o container para a imagem fixada, se ele roda outra (ver upgrade.ts). Idempotente e uma por vez:
    *  1. baixa a imagem nova ANTES de parar qualquer coisa (sem internet, nada muda);
-   *  2. imagem antiga (0.11): mede a pasta do Stalwart e o espaço livre com ele rodando; sem espaço, para aqui; com a
-   *     cópia completa já feita (marca no volume da cópia), não copia de novo;
-   *  3. para o container, copia a pasta inteira (etc/ e data/) para o volume da cópia e confere; falhou → a cópia
-   *     parcial é apagada e o container antigo volta a rodar como estava;
+   *  2. imagem antiga (0.11): mede a pasta do Stalwart e o espaço livre com ele rodando; sem espaço, para aqui;
+   *  3. para o container (SEMPRE, antes de copiar ou de remover), copia a pasta inteira (etc/ e data/) para o volume da
+   *     cópia e confere; a cópia guardada antes só é aproveitada se for igual aos dados de agora; falhou → a cópia
+   *     parcial é apagada e o container antigo volta a rodar;
    *  4. remove o container antigo (os dados ficam no volume nomeado) e cria o novo com o mesmo nome, redes, aliases,
-   *     portas, teto de memória e etiquetas, já com a configuração nova. A migração dos dados roda na partida.
+   *     portas, teto de memória e etiquetas, já com a configuração nova. Falha antes de remover → o antigo volta a
+   *     rodar (`swap_failed`). A migração dos dados roda na partida do novo.
+   * `resume`: continua uma troca que o painel começou e não terminou (o servidor antigo pode ter ficado parado por
+   * ela); num bloqueio, o antigo volta a rodar mesmo que agora esteja parado.
    * Quem chama espera a API responder (waitReady), reaplica o que a migração perde e guarda o resultado.
    */
-  async upgradeIfNeeded(): Promise<StalwartUpgradeOutcome> {
+  async upgradeIfNeeded(opts: { resume?: boolean } = {}): Promise<StalwartUpgradeOutcome> {
     return withUpgradeLock(this.containerName, async () => {
       const dataVolume = this.opts.dataVolume ?? PAAS_STALWART_VOLUME;
       const backupVolume = backupVolumeName(dataVolume);
@@ -429,20 +445,28 @@ export class StalwartManager {
       if (pulled) return { kind: "blocked", reason: "pull_failed", detail: pulled, backupVolume };
 
       const wasRunning = (await run("docker", ["inspect", "-f", "{{.State.Running}}", this.containerName])).stdout.trim() === "true";
-      let copied: { files: number; bytes: number } | null = null;
+      // em qualquer bloqueio depois de parar: o antigo volta a rodar se estava rodando (ou se a troca interrompida o parou)
+      const restoreOld = wasRunning || opts.resume === true;
+      let copied: CopyResult | null = null;
       if (needed.legacy) {
-        const backup = await this.backupLegacy(backupVolume, needed.image, wasRunning);
+        const backup = await this.backupLegacy(backupVolume, needed.image, restoreOld);
         if ("blocked" in backup) return { kind: "blocked", reason: backup.blocked, detail: backup.detail, backupVolume };
         copied = backup.copied;
       } else {
         await run("docker", ["stop", this.containerName], { timeoutMs: 120_000 });
       }
 
-      await this.ensureNetwork();
-      await this.writeConfig();
-      const rm = await run("docker", ["rm", "-f", "-v", this.containerName]);
-      if (rm.code !== 0 && !/no such container/i.test(rm.stderr)) {
-        throw new Error(`falha ao remover o container antigo ${this.containerName}: ${rm.stderr.trim()}`);
+      // o antigo está parado e a cópia pronta: qualquer falha ANTES de removê-lo o religa (nada se perdeu)
+      try {
+        await this.ensureNetwork();
+        await this.writeConfig();
+        const rm = await run("docker", ["rm", "-f", "-v", this.containerName]);
+        if (rm.code !== 0 && !/no such container/i.test(rm.stderr)) {
+          throw new Error(`não deu para remover o container antigo ${this.containerName}: ${rm.stderr.trim()}`);
+        }
+      } catch (err) {
+        if (restoreOld) await run("docker", ["start", this.containerName]);
+        return { kind: "blocked", reason: "swap_failed", detail: err instanceof Error ? err.message : String(err), backupVolume };
       }
       await this.createAndStart();
       return { kind: "upgraded", from: needed.image, backupVolume: needed.legacy ? backupVolume : null, copied };
@@ -457,58 +481,79 @@ export class StalwartManager {
     return pull.code === 0 ? null : `não deu para baixar a imagem nova: ${pull.stderr.trim() || "sem resposta do registro"}`;
   }
 
-  /** Helper descartável na imagem nova (já baixada), sem rede, com a pasta do Stalwart antigo só para leitura. */
-  private helperArgs(backupVolume: string): string[] {
-    return [
-      "run", "--rm", "--network", "none",
-      "--volumes-from", `${this.containerName}:ro`,
-      "-v", `${backupVolume}:/copia`,
-      "--label", `${PAAS_LABEL_MANAGED}=true`,
-      "--entrypoint", "sh",
-      this.image,
-    ];
+  /** Nome fixo do container auxiliar da cópia (um só por vez; o que sobrar de uma tentativa interrompida é removido). */
+  private helperName(): string {
+    return `${this.containerName}-copia`;
   }
 
   /**
-   * Cópia da pasta do Stalwart antigo antes da troca (ver upgrade.ts). Já feita → não copia de novo. Devolve a contagem
-   * copiada, ou o motivo de não seguir (o container antigo fica como estava: rodando, se estava).
+   * Roda um script no container auxiliar: imagem nova (já baixada), sem rede, com a pasta do Stalwart antigo só para
+   * leitura e o volume da cópia em /copia. Antes, remove um auxiliar que tenha sobrado (painel que caiu no meio: o
+   * `docker run` morre com ele, o container não); depois de um prazo estourado, remove este (não fica copiando junto
+   * com a tentativa seguinte).
+   */
+  private async runHelper(backupVolume: string, scriptArgs: string[], timeoutMs?: number) {
+    await run("docker", ["rm", "-f", this.helperName()]);
+    const out = await run(
+      "docker",
+      [
+        "run", "--rm", "--name", this.helperName(), "--network", "none",
+        "--volumes-from", `${this.containerName}:ro`,
+        "-v", `${backupVolume}:/copia`,
+        "--label", `${PAAS_LABEL_MANAGED}=true`,
+        "--entrypoint", "sh",
+        this.image,
+        "-c",
+        ...scriptArgs,
+      ],
+      timeoutMs === undefined ? undefined : { timeoutMs },
+    );
+    if (out.code !== 0) await run("docker", ["rm", "-f", this.helperName()]);
+    return out;
+  }
+
+  /**
+   * Cópia da pasta do Stalwart antigo antes da troca (ver upgrade.ts). Sempre para o servidor antigo antes; a cópia
+   * guardada antes só é aproveitada se for igual aos dados de agora (o script confere). Devolve a contagem copiada, ou
+   * o motivo de não seguir (o container antigo volta a rodar se `restoreOld`).
    */
   private async backupLegacy(
     backupVolume: string,
     legacyImage: string,
-    wasRunning: boolean,
-  ): Promise<{ copied: { files: number; bytes: number } | null } | { blocked: "no_space" | "copy_failed"; detail: string }> {
+    restoreOld: boolean,
+  ): Promise<{ copied: CopyResult } | { blocked: "no_space" | "copy_failed"; detail: string }> {
     const create = await run("docker", ["volume", "create", "--label", `${PAAS_LABEL_MANAGED}=true`, "--label", "paas.role=stalwart-backup", backupVolume]);
     if (create.code !== 0) return { blocked: "copy_failed", detail: `não deu para criar o volume da cópia: ${create.stderr.trim()}` };
 
-    const preflight = await run("docker", [...this.helperArgs(backupVolume), "-c", PREFLIGHT_SCRIPT, "sh", STALWART_LEGACY_BASE_DIR], { timeoutMs: 10 * 60_000 });
+    const blocked = async (reason: "no_space" | "copy_failed", detail: string) => {
+      if (restoreOld) await run("docker", ["start", this.containerName]);
+      return { blocked: reason, detail };
+    };
+    const preflight = await this.runHelper(backupVolume, [PREFLIGHT_SCRIPT, "sh", STALWART_LEGACY_BASE_DIR], 10 * 60_000);
     const measured = preflight.code === 0 ? parsePreflight(preflight.stdout) : null;
     if (!measured) {
-      return { blocked: "copy_failed", detail: `não deu para medir os dados antes da cópia: ${preflight.stderr.trim() || "resposta inesperada"}` };
+      return blocked("copy_failed", `não deu para medir os dados antes da cópia: ${preflight.stderr.trim() || "resposta inesperada"}`);
     }
-    if (measured.marker) return { copied: null };
+    // a cópia guardada antes é apagada antes de copiar de novo: o espaço dela conta como disponível
     const needed = spaceNeeded(measured.bytes);
-    if (measured.available < needed) {
-      return {
-        blocked: "no_space",
-        detail: `a cópia precisa de ${formatBytes(needed)} livres (dados: ${formatBytes(measured.bytes)}) e há ${formatBytes(measured.available)}`,
-      };
+    if (measured.available + measured.existing < needed) {
+      return blocked(
+        "no_space",
+        `a cópia precisa de ${formatBytes(needed)} livres (dados: ${formatBytes(measured.bytes)}) e há ${formatBytes(measured.available + measured.existing)}`,
+      );
     }
 
     const stop = await run("docker", ["stop", this.containerName], { timeoutMs: 120_000 });
-    if (stop.code !== 0) return { blocked: "copy_failed", detail: `não deu para parar o servidor antigo para copiar: ${stop.stderr.trim()}` };
-    const copy = await run("docker", [...this.helperArgs(backupVolume), "-c", COPY_SCRIPT, "sh", STALWART_LEGACY_BASE_DIR, legacyImage], {
-      timeoutMs: 60 * 60_000,
-    });
+    if (stop.code !== 0) return blocked("copy_failed", `não deu para parar o servidor antigo para copiar: ${stop.stderr.trim()}`);
+    const copy = await this.runHelper(backupVolume, [COPY_SCRIPT, "sh", STALWART_LEGACY_BASE_DIR, legacyImage], 60 * 60_000);
     const copied = copy.code === 0 ? parseCopyResult(copy.stdout) : null;
     if (copied) {
       // a marca é a última coisa gravada pelo script: relê para não trocar com uma cópia que não terminou
-      const check = await run("docker", [...this.helperArgs(backupVolume), "-c", `test -f /copia/${BACKUP_MARKER}`]);
+      const check = await this.runHelper(backupVolume, [`test -f /copia/${BACKUP_MARKER}`]);
       if (check.code === 0) return { copied };
     }
-    if (wasRunning) await run("docker", ["start", this.containerName]);
     const reason = (copy.stderr.trim() || copy.stdout.trim()).split("\n").pop() || "resposta inesperada";
-    return { blocked: "copy_failed", detail: reason };
+    return blocked("copy_failed", reason);
   }
 
   /** Cria o container na imagem fixada (redes, aliases, portas, teto de memória), entrega a configuração e inicia. */

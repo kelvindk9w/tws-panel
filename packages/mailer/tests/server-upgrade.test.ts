@@ -4,7 +4,7 @@
  * (nada é parado antes de a imagem nova estar no disco e o espaço medido; nada é removido sem a cópia conferida).
  * Com Docker real: stalwart-upgrade.docker-real.test.ts.
  */
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,7 +41,7 @@ vi.mock("../src/container-files.js", async (importOriginal) => {
   };
 });
 
-const { StalwartManager, STALWART_IMAGE, StalwartUpgradePendingError } = await import("../src/server.js");
+const { StalwartManager, STALWART_IMAGE, StalwartUpgradePendingError, stalwartBackupPaths } = await import("../src/server.js");
 const { STALWART_LEGACY_IMAGE_REF } = await import("@paas/core");
 
 const GiB = 1024 * 1024 * 1024;
@@ -58,14 +58,20 @@ interface World {
   stop: Result;
   rm: Result;
   volumeCreate: Result;
+  networkCreate: Result;
+  create: Result;
 }
 
 let world: World;
 
-const preflightOut = (o: { marca?: 0 | 1; bytes?: number; livre?: number } = {}) =>
-  ok(`marca=${o.marca ?? 0}\narquivos=42\nbytes=${o.bytes ?? 100 * 1024 * 1024}\nlivre=${o.livre ?? 50 * GiB}\n`);
+const preflightOut = (o: { existente?: number; bytes?: number; livre?: number } = {}) =>
+  ok(`existente=${o.existente ?? 0}\narquivos=42\nbytes=${o.bytes ?? 100 * 1024 * 1024}\nlivre=${o.livre ?? 50 * GiB}\n`);
 
+const HELPER = "paas-stalwart-copia";
 const isHelper = (a: string[]) => a[0] === "run" && a.includes("--volumes-from");
+/** Remoção do container do servidor (não a do auxiliar da cópia). */
+const isServerRm = (a: string[]) => a[0] === "rm" && a[a.length - 1] === "paas-stalwart";
+const isHelperRm = (a: string[]) => a[0] === "rm" && a[a.length - 1] === HELPER;
 const script = (a: string[]) => a[a.indexOf("-c") + 1] ?? "";
 
 function daemon(args: string[]): Result {
@@ -81,6 +87,8 @@ function daemon(args: string[]): Result {
   if (cmd === "image" && args[1] === "inspect") return world.imagePresent ? ok("sha256:x\n") : fail("No such image");
   if (cmd === "pull") return world.pull;
   if (cmd === "volume" && args[1] === "create") return world.volumeCreate;
+  if (cmd === "network" && args[1] === "inspect") return fail("No such network");
+  if (cmd === "network" && args[1] === "create") return world.networkCreate;
   if (isHelper(args)) {
     const s = script(args);
     if (s.includes("arquivos=$(find")) return world.preflight;
@@ -95,26 +103,29 @@ function daemon(args: string[]): Result {
     world.running = true;
     return ok();
   }
+  if (isHelperRm(args)) return fail(`Error response from daemon: No such container: ${HELPER}`);
   if (cmd === "rm") {
     if (world.rm.code === 0) world.image = null;
     return world.rm;
   }
   if (cmd === "create") {
-    world.image = args[args.length - 1]!;
-    return ok();
+    if (world.create.code === 0) world.image = args[args.length - 1]!;
+    return world.create;
   }
   return ok();
 }
 
 let dir: string;
+let configDir: string;
 const ports = { smtp: 25, submission: 587, submissions: 465, imap: 143, imaps: 993, http: 8080 };
-const manager = () => new StalwartManager({ configDir: path.join(dir, "stalwart"), hostname: "mail.exemplo.com", adminSecret: "s3gredo", ports });
+const manager = () => new StalwartManager({ configDir, hostname: "mail.exemplo.com", adminSecret: "s3gredo", ports });
 
 const helperCalls = () => calls.filter(isHelper);
 const idx = (pred: (a: string[]) => boolean) => calls.findIndex(pred);
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "paas-stalwart-upgrade-mgr-"));
+  configDir = path.join(dir, "stalwart");
   calls.length = 0;
   world = {
     image: STALWART_LEGACY_IMAGE_REF,
@@ -127,6 +138,8 @@ beforeEach(async () => {
     stop: ok(),
     rm: ok(),
     volumeCreate: ok("paas_stalwart_data_copia_v0_11\n"),
+    networkCreate: ok(),
+    create: ok(),
   };
   responder = daemon;
 });
@@ -166,14 +179,14 @@ describe("upgradeIfNeeded — caminho feliz", () => {
       kind: "upgraded",
       from: STALWART_LEGACY_IMAGE_REF,
       backupVolume: "paas_stalwart_data_copia_v0_11",
-      copied: { files: 42, bytes: 104857600 },
+      copied: { files: 42, bytes: 104857600, reused: false },
     });
     const pull = idx((a) => a[0] === "pull");
     const preflight = idx((a) => isHelper(a) && script(a).includes("arquivos=$(find"));
     const stop = idx((a) => a[0] === "stop");
     const copy = idx((a) => isHelper(a) && script(a).startsWith("set -u"));
     const check = idx((a) => isHelper(a) && script(a).startsWith("test -f"));
-    const remove = idx((a) => a[0] === "rm");
+    const remove = idx(isServerRm);
     const create = idx((a) => a[0] === "create");
     expect(pull).toBeGreaterThan(-1);
     expect([pull, preflight, stop, copy, check, remove, create]).toEqual([...[pull, preflight, stop, copy, check, remove, create]].sort((x, y) => x - y));
@@ -182,6 +195,9 @@ describe("upgradeIfNeeded — caminho feliz", () => {
     // helper: imagem nova, sem rede, pasta antiga só para leitura, origem /opt/stalwart-mail
     for (const h of helperCalls()) {
       expect(h).toContain("--rm");
+      // nome fixo: um auxiliar por vez; o que sobrou de uma tentativa interrompida é removido antes
+      expect(h.slice(h.indexOf("--name"), h.indexOf("--name") + 2)).toEqual(["--name", HELPER]);
+      expect(calls[calls.indexOf(h) - 1]).toEqual(["rm", "-f", HELPER]);
       expect(h.slice(h.indexOf("--network"), h.indexOf("--network") + 2)).toEqual(["--network", "none"]);
       expect(h).toContain("paas-stalwart:ro");
       expect(h).toContain("paas_stalwart_data_copia_v0_11:/copia");
@@ -203,11 +219,29 @@ describe("upgradeIfNeeded — caminho feliz", () => {
     expect(calls.some((a) => a[0] === "pull")).toBe(false);
   });
 
-  it("rodar de novo com a cópia completa já feita não copia outra vez (nem para o servidor para copiar)", async () => {
-    world.preflight = preflightOut({ marca: 1, livre: 0 });
+  it("rodar de novo com uma cópia guardada antes: PARA o servidor e deixa o script conferir; igual aos dados de agora, aproveita", async () => {
+    world.preflight = preflightOut({ existente: 100 * 1024 * 1024, livre: 512 * 1024 * 1024 });
+    world.copy = ok("reaproveitada=1\norigem=42 104857600\ncopia=42 104857600\n");
     const out = await manager().upgradeIfNeeded();
-    expect(out).toMatchObject({ kind: "upgraded", copied: null, backupVolume: "paas_stalwart_data_copia_v0_11" });
-    expect(helperCalls().some((a) => script(a).startsWith("set -u"))).toBe(false);
+    expect(out).toMatchObject({ kind: "upgraded", copied: { files: 42, reused: true }, backupVolume: "paas_stalwart_data_copia_v0_11" });
+    // o servidor antigo nunca é removido rodando, nem com a cópia aproveitada
+    const stop = idx((a) => a[0] === "stop");
+    const copy = idx((a) => isHelper(a) && script(a).startsWith("set -u"));
+    expect(stop).toBeGreaterThan(-1);
+    expect(stop).toBeLessThan(copy);
+    expect(copy).toBeLessThan(idx(isServerRm));
+  });
+
+  it("cópia guardada de outro momento: o script copia de novo (o painel não pula a cópia por causa da marca)", async () => {
+    world.preflight = preflightOut({ existente: 90 * 1024 * 1024 });
+    world.copy = ok("origem=42 104857600\ncopia=42 104857600\n");
+    expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "upgraded", copied: { reused: false } });
+    expect(helperCalls().some((a) => script(a).startsWith("set -u"))).toBe(true);
+  });
+
+  it("o espaço da cópia guardada antes conta como disponível (a recópia a apaga antes)", async () => {
+    world.preflight = preflightOut({ bytes: 4 * GiB, livre: 1 * GiB, existente: 4 * GiB });
+    expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "upgraded" });
   });
 
   it("depois de trocado, uma segunda chamada não faz nada", async () => {
@@ -233,13 +267,13 @@ describe("upgradeIfNeeded — caminho feliz", () => {
     world.image = "stalwartlabs/stalwart:v0.15.4";
     expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "upgraded", backupVolume: null, copied: null });
     expect(helperCalls()).toEqual([]);
-    expect(calls.some((a) => a[0] === "stop")).toBe(true);
+    expect(idx((a) => a[0] === "stop")).toBeLessThan(idx(isServerRm));
   });
 });
 
 describe("upgradeIfNeeded — bloqueios: o servidor antigo continua como estava", () => {
   const untouched = () => {
-    expect(calls.some((a) => a[0] === "rm" || a[0] === "create")).toBe(false);
+    expect(calls.some((a) => isServerRm(a) || a[0] === "create")).toBe(false);
     expect(world.image).toBe(STALWART_LEGACY_IMAGE_REF);
   };
 
@@ -318,9 +352,70 @@ describe("upgradeIfNeeded — bloqueios: o servidor antigo continua como estava"
     expect(calls.some((a) => a[0] === "start")).toBe(false);
   });
 
-  it("falha ao remover o container antigo sobe como erro (quem chama registra a partida como falha)", async () => {
+  it("servidor parado por uma troca interrompida (resume): num bloqueio, volta a rodar", async () => {
+    world.running = false;
+    world.copy = { code: 3, stdout: "", stderr: "a cópia falhou (disco cheio ou erro de leitura)\n" };
+    expect(await manager().upgradeIfNeeded({ resume: true })).toMatchObject({ kind: "blocked", reason: "copy_failed" });
+    expect(world.running).toBe(true);
+    // também quando nem chega a parar (sem espaço)
+    calls.length = 0;
+    world.running = false;
+    world.preflight = preflightOut({ bytes: 4 * GiB, livre: 1 * GiB });
+    expect(await manager().upgradeIfNeeded({ resume: true })).toMatchObject({ kind: "blocked", reason: "no_space" });
+    expect(calls.filter((a) => a[0] === "start")).toEqual([["start", "paas-stalwart"]]);
+    expect(calls.some((a) => a[0] === "stop")).toBe(false);
+  });
+
+  it("auxiliar da cópia que estourou o prazo ou falhou é removido (não segue copiando junto com a próxima tentativa)", async () => {
+    world.copy = { code: 143, stdout: "", stderr: "" };
+    await manager().upgradeIfNeeded();
+    const copy = idx((a) => isHelper(a) && script(a).startsWith("set -u"));
+    expect(calls[copy + 1]).toEqual(["rm", "-f", HELPER]);
+  });
+});
+
+describe("upgradeIfNeeded — falha na troca do container", () => {
+  it("não deu para remover o container antigo: swap_failed, o antigo volta a rodar e nada é criado", async () => {
     world.rm = fail("device or resource busy");
-    await expect(manager().upgradeIfNeeded()).rejects.toThrow(/falha ao remover o container antigo/);
+    const out = await manager().upgradeIfNeeded();
+    expect(out).toMatchObject({ kind: "blocked", reason: "swap_failed", detail: expect.stringContaining("device or resource busy"), backupVolume: "paas_stalwart_data_copia_v0_11" });
+    expect(world.running).toBe(true);
+    expect(idx(isServerRm)).toBeLessThan(idx((a) => a[0] === "start"));
+    expect(calls.some((a) => a[0] === "create")).toBe(false);
+  });
+
+  it("não deu para criar a rede ou gravar a configuração: swap_failed antes de remover o antigo, que volta a rodar", async () => {
+    world.networkCreate = fail("pool overlaps");
+    expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "blocked", reason: "swap_failed", detail: expect.stringContaining("pool overlaps") });
+    expect(calls.some(isServerRm)).toBe(false);
+    expect(world.running).toBe(true);
+
+    calls.length = 0;
+    world.networkCreate = ok();
+    configDir = path.join(dir, "arquivo-no-lugar-da-pasta");
+    await writeFile(configDir, "x");
+    expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "blocked", reason: "swap_failed" });
+    expect(calls.some(isServerRm)).toBe(false);
+    expect(world.image).toBe(STALWART_LEGACY_IMAGE_REF);
+  });
+
+  it("servidor que estava parado (e sem troca interrompida) continua parado depois de uma troca que falhou", async () => {
+    world.running = false;
+    world.rm = fail("busy");
+    expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "blocked", reason: "swap_failed" });
+    expect(calls.some((a) => a[0] === "start")).toBe(false);
+  });
+
+  it("depois de remover o antigo, a criação do novo falhou: sobe como erro (quem chama registra a partida como falha)", async () => {
+    world.create = fail("port is already allocated");
+    await expect(manager().upgradeIfNeeded()).rejects.toThrow(/falha ao criar paas-stalwart/);
+  });
+
+  it("de outra imagem que não a antiga, a troca que falha também religa a anterior", async () => {
+    world.image = "stalwartlabs/stalwart:v0.15.4";
+    world.rm = fail("busy");
+    expect(await manager().upgradeIfNeeded()).toMatchObject({ kind: "blocked", reason: "swap_failed" });
+    expect(world.running).toBe(true);
   });
 });
 
@@ -360,5 +455,22 @@ describe("configUsesCurrentLayout — config.toml restaurado de um backup da ver
     expect(await manager().configUsesCurrentLayout()).toBeNull();
     world.inspectError = "daemon fora";
     expect(await manager().configUsesCurrentLayout()).toBeNull();
+  });
+});
+
+describe("stalwartBackupPaths — pastas que o backup do e-mail lê no container que existe agora", () => {
+  it("troca pendente (container ainda na imagem antiga): /opt/stalwart-mail", async () => {
+    expect(await stalwartBackupPaths("paas-stalwart")).toEqual({ dataPath: "/opt/stalwart-mail/data", etcPath: "/opt/stalwart-mail/etc" });
+    expect(calls).toEqual([["inspect", "-f", "{{.Config.Image}}", "paas-stalwart"]]);
+  });
+
+  it("versão nova, container ausente ou Docker com erro: as pastas desta versão", async () => {
+    const current = { dataPath: "/opt/stalwart/data", etcPath: "/opt/stalwart/etc" };
+    world.image = STALWART_IMAGE;
+    expect(await stalwartBackupPaths("paas-stalwart")).toEqual(current);
+    world.image = null;
+    expect(await stalwartBackupPaths("paas-stalwart")).toEqual(current);
+    world.inspectError = "daemon fora";
+    expect(await stalwartBackupPaths("paas-stalwart")).toEqual(current);
   });
 });

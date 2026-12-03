@@ -825,17 +825,25 @@ export class MailService {
       });
       return "pending";
     }
-    if (!needed) return "none";
-    if (!shouldAttemptUpgrade(this.data.stalwartUpgrade, this.now(), forced)) return "pending";
+    const previous = this.data.stalwartUpgrade;
+    // troca que o painel começou e não terminou (caiu no meio): continua, mesmo com o servidor parado por ela
+    const resuming = previous?.state === "in_progress";
+    // container já na versão nova (ou removido entre a remoção do antigo e a criação do novo): só falta ligar e terminar
+    if (!needed) return resuming ? this.resumeUpgrade() : "none";
+    if (!shouldAttemptUpgrade(previous, this.now(), forced)) return "pending";
+    const running = (await this.manager().status()).running;
     // servidor parado de propósito: a sincronização não o liga; a troca fica para o próximo "Iniciar"
-    if (!forced && !(await this.manager().status()).running) return "pending";
+    if (!forced && !resuming && !running) return "pending";
     // o container novo nasce com a configuração e os certificados de agora
     const certificates = await this.currentCertificates();
     const manager = this.manager(certificates);
 
-    // a migração da v0.15 perde o nome de exibição das caixas: guarda o que o servidor antigo tem antes de trocar
-    const displayNames = needed.legacy ? await this.readDisplayNames() : {};
-    this.log(`E-mail: atualizando o servidor de e-mail (${needed.image} → ${manager.image}) por correções de segurança da Stalwart.`);
+    // a migração da v0.15 perde o nome de exibição das caixas: guarda o que o servidor antigo tem antes de trocar (por
+    // cima do que uma tentativa anterior guardou; parado, ele não responde e vale o guardado)
+    const displayNames = { ...(previous?.displayNames ?? {}), ...(needed.legacy && running ? await this.readDisplayNames() : {}) };
+    this.log(
+      `E-mail: ${resuming ? "continuando a atualização interrompida do" : "atualizando o"} servidor de e-mail (${needed.image} → ${manager.image}) por correções de segurança da Stalwart.`,
+    );
     const record = (state: StalwartUpgradeRecord["state"], detail: string | null, backupVolume: string | null): StalwartUpgradeRecord => ({
       state,
       at: new Date(this.now()).toISOString(),
@@ -843,18 +851,23 @@ export class MailService {
       backupVolume,
       ...(Object.keys(displayNames).length > 0 ? { displayNames } : {}),
     });
+    // ANTES de parar qualquer coisa: se o painel cair no meio (cópia, troca do container, migração), a próxima
+    // sincronização sabe que a troca estava em curso e a retoma (ou religa a versão anterior); a página avisa
+    this.data.stalwartUpgrade = record("in_progress", null, previous?.backupVolume ?? null);
+    await this.save();
     let outcome: Awaited<ReturnType<StalwartManager["upgradeIfNeeded"]>>;
     try {
-      outcome = await manager.upgradeIfNeeded();
+      outcome = await manager.upgradeIfNeeded({ resume: resuming });
     } catch (err) {
-      // o container antigo já tinha sido removido: só o roteiro de volta (ou uma nova partida) resolve
-      const detail = errorText(err);
-      this.data.stalwartUpgrade = record("start_failed", detail, null);
-      await this.save();
-      this.log("E-mail: a troca de versão do servidor de e-mail falhou depois de remover o container antigo", { error: detail });
-      return "pending";
+      // só a criação do container novo lança, e o antigo já tinha sido removido: uma nova partida ou o roteiro de volta
+      return this.upgradeStartFailed("a troca de versão do servidor de e-mail falhou depois de remover o container antigo", err);
     }
-    if (outcome.kind === "current" || outcome.kind === "missing") return "none";
+    if (outcome.kind === "current" || outcome.kind === "missing") {
+      // trocado ou removido por fora entre a conferência e a troca: nada feito aqui
+      this.data.stalwartUpgrade = previous;
+      await this.save();
+      return "none";
+    }
     if (outcome.kind === "blocked") {
       this.data.stalwartUpgrade = record(outcome.reason, outcome.detail, outcome.backupVolume);
       await this.save();
@@ -863,27 +876,65 @@ export class MailService {
       });
       return "pending";
     }
-    // pessimista até a API responder: se o painel cair aqui, a página já mostra o roteiro de volta
-    this.data.stalwartUpgrade = record("start_failed", "o servidor novo ainda não respondeu", outcome.backupVolume);
+    // em andamento até a API responder (a migração dos dados roda na partida): se o painel cair aqui, retoma depois
+    this.data.stalwartUpgrade = record("in_progress", null, outcome.backupVolume);
     await this.save();
     if (outcome.copied) {
-      this.log(`E-mail: cópia dos dados da versão anterior guardada no volume ${outcome.backupVolume} (${outcome.copied.files} arquivos).`);
+      this.log(
+        outcome.copied.reused
+          ? `E-mail: a cópia dos dados da versão anterior no volume ${outcome.backupVolume} é igual aos dados de agora e foi aproveitada (${outcome.copied.files} arquivos).`
+          : `E-mail: cópia dos dados da versão anterior guardada no volume ${outcome.backupVolume} (${outcome.copied.files} arquivos).`,
+      );
     }
+    return this.awaitUpgradedServer(manager, certificates);
+  }
+
+  /**
+   * Troca interrompida depois de remover o container antigo (o painel caiu entre a remoção e a criação do novo, ou
+   * durante a migração): liga a versão nova (cria o container, se ele não existe; a cópia dos dados já estava pronta,
+   * porque o antigo só é removido depois dela) e termina o que faltou.
+   */
+  private async resumeUpgrade(): Promise<"upgraded" | "pending"> {
+    const certificates = await this.currentCertificates();
+    const manager = this.manager(certificates);
+    this.log("E-mail: continuando a atualização interrompida do servidor de e-mail (o painel reiniciou no meio); ligando a versão nova.");
+    try {
+      await manager.start();
+    } catch (err) {
+      return this.upgradeStartFailed("a versão nova do servidor de e-mail não subiu ao continuar a atualização", err);
+    }
+    return this.awaitUpgradedServer(manager, certificates);
+  }
+
+  /** Espera a versão nova responder (a migração dos dados roda antes de abrir as portas) e termina a troca. */
+  private async awaitUpgradedServer(manager: StalwartManager, certificates: MailCertificate[]): Promise<"upgraded" | "pending"> {
     try {
       if (this.inContainer) await manager.connectContainer(PANEL_CONTAINER);
       await manager.waitReady(UPGRADE_READY_TIMEOUT_MS);
     } catch (err) {
-      const detail = errorText(err);
-      this.data.stalwartUpgrade = { ...this.data.stalwartUpgrade, detail };
-      await this.save();
-      this.log("E-mail: o servidor de e-mail na versão nova não respondeu", { error: detail });
-      return "pending";
+      return this.upgradeStartFailed("o servidor de e-mail na versão nova não respondeu", err);
     }
     // subiu com a configuração e os certificados de agora, e já carregou todas as chaves DKIM
     this.data.tls = this.tlsState(certificates);
     for (const domain of Object.values(this.data.domains)) delete domain.dkimRestartPending;
     await this.finishUpgrade();
     return "upgraded";
+  }
+
+  /** A versão nova não subiu: guarda o motivo (a página mostra o roteiro de volta) e não tenta sozinho de novo. */
+  private async upgradeStartFailed(message: string, err: unknown): Promise<"pending"> {
+    const detail = errorText(err);
+    const previous = this.data.stalwartUpgrade;
+    this.data.stalwartUpgrade = {
+      state: "start_failed",
+      at: new Date(this.now()).toISOString(),
+      detail,
+      backupVolume: previous?.backupVolume ?? null,
+      ...(previous?.displayNames ? { displayNames: previous.displayNames } : {}),
+    };
+    await this.save();
+    this.log(`E-mail: ${message}`, { error: detail });
+    return "pending";
   }
 
   /** Nomes de exibição que o servidor tem agora (o que der para ler; falha = nenhum). */

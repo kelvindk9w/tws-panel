@@ -15,16 +15,19 @@
  *  - a cópia só começa se houver espaço livre para ela com folga (senão o disco da VPS inteira enche no meio);
  *  - durante a cópia o Stalwart antigo fica parado (RocksDB não se copia com o servidor gravando); se a cópia falhar,
  *    a cópia parcial é apagada e o antigo volta a rodar como estava;
- *  - a cópia só vale com a marca `COPIA-COMPLETA`, gravada no fim, depois de conferir que origem e cópia têm o mesmo
- *    número de arquivos e o mesmo total de bytes. Rodar de novo com a marca presente não copia outra vez (a cópia é a
- *    do Stalwart ANTIGO; copiar de novo depois da migração gravaria por cima dela dados que a 0.11 não lê);
- *  - sem a marca (tentativa anterior interrompida), a cópia parcial é apagada e refeita do zero.
+ *  - a cópia só vale com a marca `COPIA-COMPLETA`, gravada no fim (depois de os dados irem para o disco), depois de
+ *    conferir que origem e cópia têm o mesmo número de arquivos, o mesmo total de bytes e a mesma assinatura (nome,
+ *    tamanho e data de cada arquivo). A marca guarda essa medição;
+ *  - rodar de novo (tentativa interrompida, ou nova troca depois do roteiro de volta) sempre para o servidor antigo e
+ *    mede a origem de novo: a cópia guardada só é aproveitada se a marca e a própria pasta da cópia batem com os dados
+ *    de agora. Não batem (a 0.11 recebeu e-mail depois da cópia, cópia parcial, marca sem pasta) → a cópia guardada é
+ *    apagada e refeita do zero. Nunca se migra sem uma cópia igual aos dados do momento da troca.
  */
 
 /** Pasta base do Stalwart na imagem antiga (linha 0.11). Na nova é `/opt/stalwart` (STALWART_BASE_DIR). */
 export const STALWART_LEGACY_BASE_DIR = "/opt/stalwart-mail";
 
-/** Arquivo, na raiz do volume da cópia, que só existe quando a cópia terminou e foi conferida. */
+/** Arquivo, na raiz do volume da cópia, que só existe quando a cópia terminou, foi conferida e está no disco. */
 export const BACKUP_MARKER = "COPIA-COMPLETA";
 
 /** Pasta, dentro do volume da cópia, com a pasta base inteira do Stalwart antigo (etc/ e data/). */
@@ -49,51 +52,72 @@ export function spaceNeeded(bytes: number): number {
   return bytes + Math.max(Math.ceil(bytes * 0.1), 256 * 1024 * 1024);
 }
 
+/** Soma, em bytes, do tamanho dos arquivos comuns da pasta atual (sh). */
+const SUM_BYTES = "find . -type f -printf '%s\\n' | awk '{s+=$1} END {printf \"%.0f\", s+0}'";
+
 /**
  * Script (sh) que mede a pasta de origem e o espaço livre no volume da cópia, SEM parar o Stalwart (montagens só de
- * leitura). Saída: `marca=0|1`, `arquivos=N`, `bytes=N` (só arquivos comuns), `livre=N` (bytes livres no volume da
+ * leitura). Saída: `existente=N` (bytes de uma cópia guardada antes: a recópia a apaga antes de copiar, então esse
+ * espaço conta como livre), `arquivos=N`, `bytes=N` (só arquivos comuns) e `livre=N` (bytes livres no volume da
  * cópia). `$1` = pasta de origem; o volume da cópia fica em /copia.
  */
 export const PREFLIGHT_SCRIPT = [
   "set -eu",
-  `if [ -f /copia/${BACKUP_MARKER} ]; then echo marca=1; else echo marca=0; fi`,
+  `if [ -d /copia/${BACKUP_DIR} ]; then echo "existente=$(cd /copia/${BACKUP_DIR} && ${SUM_BYTES})"; else echo existente=0; fi`,
   'cd "$1"',
   'echo "arquivos=$(find . | wc -l)"',
-  "echo \"bytes=$(find . -type f -printf '%s\\n' | awk '{s+=$1} END {printf \"%.0f\", s+0}')\"",
+  `echo "bytes=$(${SUM_BYTES})"`,
   "echo \"livre=$(df -PB1 /copia | awk 'NR==2 {print $4}')\"",
 ].join("\n");
 
 /**
- * Script (sh) da cópia, com o Stalwart antigo PARADO: apaga uma cópia parcial de antes, copia a pasta de origem
- * preservando dono, permissões e datas (`cp -a`), confere número de arquivos e total de bytes e só então grava a
- * marca (gravada num arquivo temporário e renomeada: ou existe inteira, ou não existe). Falha em qualquer passo apaga
- * a cópia parcial (não deixa o disco cheio de lixo) e sai com erro. `$1` = pasta de origem; `$2` = imagem antiga.
- * Saída: `origem=<arquivos> <bytes>` e `copia=<arquivos> <bytes>`.
+ * Script (sh) da cópia, com o Stalwart antigo PARADO. `$1` = pasta de origem; `$2` = imagem antiga.
+ *  1. mede a origem: número de arquivos e total de bytes (`arquivos_bytes`) e a assinatura (sha256 da lista de nome,
+ *     tamanho e data de cada arquivo; `cp -a` preserva as datas);
+ *  2. cópia guardada com marca: só é aproveitada se a medição gravada na marca E a medição da pasta da cópia batem com
+ *     a da origem de agora (saída `reaproveitada=1`). Senão (dados mudaram depois da cópia, pasta incompleta), recopia;
+ *  3. apaga a cópia guardada (pasta, marca e marca temporária), copia preservando dono, permissões e datas e confere;
+ *  4. `sync` (os dados da cópia no disco) e só então grava a marca num arquivo temporário, renomeia (ou existe inteira,
+ *     ou não existe) e `sync` de novo.
+ * Falha em qualquer passo apaga a cópia, a marca e a temporária (sem lixo no disco, sem marca de uma cópia que não
+ * está lá) e sai com erro. Saída: `origem=<arquivos> <bytes>` e `copia=<arquivos> <bytes>`.
  */
 export const COPY_SCRIPT = [
   "set -u",
-  `rm -rf /copia/${BACKUP_DIR} /copia/${BACKUP_MARKER} /copia/${BACKUP_MARKER}.tmp`,
-  "medir() { ( cd \"$1\" && printf '%s %s' \"$(find . | wc -l)\" \"$(find . -type f -printf '%s\\n' | awk '{s+=$1} END {printf \"%.0f\", s+0}')\" ); }",
-  `falhou() { echo "$1" >&2; rm -rf /copia/${BACKUP_DIR} /copia/${BACKUP_MARKER}.tmp; exit 3; }`,
+  `medir() { ( cd "$1" && printf '%s %s' "$(find . | wc -l)" "$(${SUM_BYTES})" ); }`,
+  "assinar() { ( cd \"$1\" && find . -type f -printf '%P %s %T@\\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1 ); }",
+  `falhou() { echo "$1" >&2; rm -rf /copia/${BACKUP_DIR} /copia/${BACKUP_MARKER} /copia/${BACKUP_MARKER}.tmp; exit 3; }`,
+  'origem="$(medir "$1")" || falhou "não consegui medir a origem"',
+  'assinatura="$(assinar "$1")" || falhou "não consegui medir a origem"',
+  `if [ -f /copia/${BACKUP_MARKER} ] && [ -d /copia/${BACKUP_DIR} ]; then`,
+  `  marcada="$(sed -n 's/^arquivos_bytes=//p' /copia/${BACKUP_MARKER}) $(sed -n 's/^assinatura=//p' /copia/${BACKUP_MARKER})"`,
+  `  guardada="$(medir /copia/${BACKUP_DIR}) $(assinar /copia/${BACKUP_DIR})"`,
+  '  if [ "$marcada" = "$origem $assinatura" ] && [ "$guardada" = "$origem $assinatura" ]; then',
+  '    echo "reaproveitada=1"; echo "origem=$origem"; echo "copia=$origem"; exit 0',
+  "  fi",
+  '  echo "a cópia guardada não é igual aos dados de agora; copio de novo" >&2',
+  "fi",
+  `rm -rf /copia/${BACKUP_DIR} /copia/${BACKUP_MARKER} /copia/${BACKUP_MARKER}.tmp || falhou "não consegui apagar a cópia anterior"`,
   `mkdir -p /copia/${BACKUP_DIR} || falhou "não consegui criar a pasta da cópia"`,
   `cp -a "$1/." /copia/${BACKUP_DIR}/ || falhou "a cópia falhou (disco cheio ou erro de leitura)"`,
-  'origem="$(medir "$1")" || falhou "não consegui medir a origem"',
   `copia="$(medir /copia/${BACKUP_DIR})" || falhou "não consegui medir a cópia"`,
   'echo "origem=$origem"',
   'echo "copia=$copia"',
   '[ "$origem" = "$copia" ] || falhou "a cópia não confere com a origem (origem $origem, cópia $copia)"',
-  `printf 'arquivos_bytes=%s\\nimagem=%s\\ndata=%s\\n' "$origem" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /copia/${BACKUP_MARKER}.tmp || falhou "não consegui gravar a marca da cópia"`,
+  `[ "$(assinar /copia/${BACKUP_DIR})" = "$assinatura" ] || falhou "a cópia não confere com a origem (nomes, tamanhos ou datas diferentes)"`,
+  'sync || falhou "não consegui gravar a cópia no disco"',
+  `printf 'arquivos_bytes=%s\\nassinatura=%s\\nimagem=%s\\ndata=%s\\n' "$origem" "$assinatura" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /copia/${BACKUP_MARKER}.tmp || falhou "não consegui gravar a marca da cópia"`,
   `mv /copia/${BACKUP_MARKER}.tmp /copia/${BACKUP_MARKER} || falhou "não consegui gravar a marca da cópia"`,
-  "sync",
+  'sync || falhou "não consegui gravar a marca da cópia no disco"',
 ].join("\n");
 
 export interface PreflightResult {
-  /** A cópia completa (com a marca) já existe. */
-  marker: boolean;
   files: number;
   bytes: number;
   /** Bytes livres no volume da cópia. */
   available: number;
+  /** Bytes de uma cópia guardada antes (apagada antes de copiar de novo, então conta como espaço disponível). */
+  existing: number;
 }
 
 function field(stdout: string, name: string): string | null {
@@ -107,33 +131,44 @@ function count(value: string | null): number | null {
 
 /** Lê a saída do PREFLIGHT_SCRIPT; null = saída fora do formato (trata-se como falha, nunca como "pode copiar"). */
 export function parsePreflight(stdout: string): PreflightResult | null {
-  const marker = field(stdout, "marca");
   const files = count(field(stdout, "arquivos"));
   const bytes = count(field(stdout, "bytes"));
   const available = count(field(stdout, "livre"));
-  if ((marker !== "0" && marker !== "1") || files === null || bytes === null || available === null) return null;
-  return { marker: marker === "1", files, bytes, available };
+  const existing = count(field(stdout, "existente"));
+  if (files === null || bytes === null || available === null || existing === null) return null;
+  return { files, bytes, available, existing };
+}
+
+/** O que a cópia guardou: a contagem conferida e se era a cópia de antes, aproveitada por ser igual aos dados de agora. */
+export interface CopyResult {
+  files: number;
+  bytes: number;
+  reused: boolean;
 }
 
 /** Lê a saída do COPY_SCRIPT: a contagem da origem e da cópia, que precisam ser iguais. null = fora do formato. */
-export function parseCopyResult(stdout: string): { files: number; bytes: number } | null {
+export function parseCopyResult(stdout: string): CopyResult | null {
   const origem = field(stdout, "origem");
   const copia = field(stdout, "copia");
   if (origem === null || copia === null || origem !== copia) return null;
   const m = /^(\d+) (\d+)$/.exec(origem);
-  return m ? { files: Number(m[1]), bytes: Number(m[2]) } : null;
+  return m ? { files: Number(m[1]), bytes: Number(m[2]), reused: field(stdout, "reaproveitada") === "1" } : null;
 }
 
-/** Por que a atualização não aconteceu (o Stalwart antigo continua no ar em todos os casos). */
-export type UpgradeBlockReason = "pull_failed" | "inspect_failed" | "no_space" | "copy_failed";
+/**
+ * Por que a atualização não aconteceu (o Stalwart antigo continua no ar em todos os casos). `swap_failed`: a cópia
+ * ficou pronta, mas a troca do container falhou antes de remover o antigo (rede, configuração, remoção); o antigo
+ * volta a rodar.
+ */
+export type UpgradeBlockReason = "pull_failed" | "inspect_failed" | "no_space" | "copy_failed" | "swap_failed";
 
 export type StalwartUpgradeOutcome =
   /** O container já roda a imagem fixada (ou nem existe: o start() o cria já na versão nova). */
   | { kind: "current" }
   | { kind: "missing" }
   /** Trocado: container recriado na imagem nova e iniciado (a migração dos dados roda na partida). */
-  | { kind: "upgraded"; from: string; backupVolume: string | null; copied: { files: number; bytes: number } | null }
-  /** Não trocado; o container antigo segue como estava (rodando, se estava). */
+  | { kind: "upgraded"; from: string; backupVolume: string | null; copied: CopyResult | null }
+  /** Não trocado; o container antigo segue como estava (rodando, se estava, ou se a troca anterior o deixou parado). */
   | { kind: "blocked"; reason: UpgradeBlockReason; detail: string; backupVolume: string };
 
 /** Formata bytes para a mensagem (MiB/GiB com uma casa). */
@@ -144,7 +179,12 @@ export function formatBytes(bytes: number): string {
 
 /** Estado da atualização guardado pelo painel (mail.json → stalwartUpgrade). */
 export interface StalwartUpgradeRecord {
-  state: "done" | UpgradeBlockReason | "start_failed";
+  /**
+   * `in_progress`: gravado ANTES de parar o servidor antigo e mantido até a versão nova responder. Se o painel cair no
+   * meio (cópia, troca do container, migração), a sincronização seguinte vê este estado e retoma a troca, ou religa a
+   * versão anterior se a troca não puder seguir.
+   */
+  state: "done" | "in_progress" | UpgradeBlockReason | "start_failed";
   at: string;
   detail: string | null;
   backupVolume: string | null;
@@ -165,6 +205,8 @@ export function upgradeStatusMessage(record: StalwartUpgradeRecord | null | unde
   switch (record.state) {
     case "done":
       return null;
+    case "in_progress":
+      return "O servidor de e-mail está sendo atualizado para a versão nova (correções de segurança da Stalwart). Enquanto isso ele fica fora do ar: alguns minutos, mais quando há muito e-mail guardado (antes de trocar, o painel copia os dados). Quem enviar mensagem nesse tempo tem o envio repetido pelo próprio servidor de quem enviou. Não é preciso fazer nada; se o painel reiniciar no meio, ele continua sozinho na próxima sincronização.";
     case "no_space":
       return `A atualização do servidor de e-mail (para corrigir falhas de segurança da Stalwart) está pendente: falta espaço em disco para guardar antes uma cópia dos dados.${why} O servidor continua na versão anterior, funcionando. Libere espaço; o painel tenta de novo sozinho na próxima sincronização (de hora em hora).`;
     case "pull_failed":
@@ -172,23 +214,29 @@ export function upgradeStatusMessage(record: StalwartUpgradeRecord | null | unde
       return `A atualização do servidor de e-mail (para corrigir falhas de segurança da Stalwart) está pendente: não deu para preparar a versão nova.${why} O servidor continua na versão anterior, funcionando; o painel tenta de novo na próxima sincronização.`;
     case "copy_failed":
       return `A atualização do servidor de e-mail (para corrigir falhas de segurança da Stalwart) não foi feita: a cópia dos dados, feita antes de atualizar, falhou e foi descartada.${why} O servidor voltou a rodar na versão anterior, com os dados intactos. O painel tenta de novo em algumas horas; para tentar agora, pare e inicie o servidor nesta página.`;
+    case "swap_failed":
+      return `A atualização do servidor de e-mail (para corrigir falhas de segurança da Stalwart) não foi feita: a cópia dos dados ficou pronta, mas a troca do container falhou antes de remover o antigo.${why} O servidor voltou a rodar na versão anterior, com os dados intactos. O painel tenta de novo em algumas horas; para tentar agora, pare e inicie o servidor nesta página.`;
     case "start_failed":
       return `O servidor de e-mail foi trocado para a versão nova, mas não subiu.${why} A cópia dos dados antigos está guardada no volume ${record.backupVolume ?? "da cópia"}. Tente iniciar de novo (a migração dos dados continua de onde parou). ${ROLLBACK_HINT}`;
   }
 }
 
-/** Tempo entre tentativas automáticas depois de uma cópia que falhou (cada tentativa para o e-mail por um momento). */
+/**
+ * Tempo entre tentativas automáticas depois de uma cópia ou troca que falhou (cada tentativa para o e-mail por um
+ * momento).
+ */
 export const COPY_RETRY_MS = 6 * 60 * 60 * 1000;
 
 /**
- * A atualização deve ser tentada agora? Pedido do usuário (iniciar o servidor) sempre tenta. Sozinho: depois de uma
- * cópia que falhou, só passado COPY_RETRY_MS; depois de uma partida que falhou, nunca (precisa de alguém olhar). Os
- * outros bloqueios (espaço, imagem) não param o e-mail e são conferidos de novo a cada sincronização.
+ * A atualização deve ser tentada agora? Pedido do usuário (iniciar o servidor) sempre tenta, e uma troca interrompida
+ * (`in_progress`) sempre continua. Sozinho: depois de uma cópia ou troca que falhou, só passado COPY_RETRY_MS; depois
+ * de uma partida que falhou, nunca (precisa de alguém olhar). Os outros bloqueios (espaço, imagem) não param o e-mail
+ * e são conferidos de novo a cada sincronização.
  */
 export function shouldAttemptUpgrade(record: StalwartUpgradeRecord | null | undefined, now: number, forced: boolean): boolean {
   if (forced || !record) return true;
   if (record.state === "start_failed") return false;
-  if (record.state !== "copy_failed") return true;
+  if (record.state !== "copy_failed" && record.state !== "swap_failed") return true;
   const at = Date.parse(record.at);
   return !Number.isFinite(at) || now - at >= COPY_RETRY_MS;
 }

@@ -6,7 +6,7 @@
  * temporária: é o mesmo texto que roda no helper do Docker (imagem Debian, GNU findutils/coreutils).
  */
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -59,21 +59,22 @@ describe("nomes e imagens", () => {
 });
 
 describe("leitura da saída dos scripts", () => {
-  it("medição: lê marca, arquivos, bytes e espaço livre", () => {
-    expect(parsePreflight("marca=0\narquivos=12\nbytes=3456\nlivre=999999\n")).toEqual({ marker: false, files: 12, bytes: 3456, available: 999999 });
-    expect(parsePreflight("marca=1\narquivos=1\nbytes=0\nlivre=0")).toMatchObject({ marker: true });
+  it("medição: lê a cópia guardada antes, arquivos, bytes e espaço livre", () => {
+    expect(parsePreflight("existente=0\narquivos=12\nbytes=3456\nlivre=999999\n")).toEqual({ existing: 0, files: 12, bytes: 3456, available: 999999 });
+    expect(parsePreflight("existente=77\narquivos=1\nbytes=0\nlivre=0")).toMatchObject({ existing: 77 });
   });
 
   it("medição fora do formato nunca vira 'pode copiar'", () => {
     expect(parsePreflight("")).toBeNull();
-    expect(parsePreflight("marca=2\narquivos=1\nbytes=1\nlivre=1")).toBeNull();
-    expect(parsePreflight("marca=0\narquivos=x\nbytes=1\nlivre=1")).toBeNull();
-    expect(parsePreflight("marca=0\narquivos=1\nbytes=-5\nlivre=1")).toBeNull();
-    expect(parsePreflight("marca=0\narquivos=1\nbytes=1")).toBeNull();
+    expect(parsePreflight("arquivos=1\nbytes=1\nlivre=1")).toBeNull();
+    expect(parsePreflight("existente=0\narquivos=x\nbytes=1\nlivre=1")).toBeNull();
+    expect(parsePreflight("existente=0\narquivos=1\nbytes=-5\nlivre=1")).toBeNull();
+    expect(parsePreflight("existente=0\narquivos=1\nbytes=1")).toBeNull();
   });
 
-  it("cópia: só vale com origem e cópia iguais", () => {
-    expect(parseCopyResult("origem=10 2048\ncopia=10 2048\n")).toEqual({ files: 10, bytes: 2048 });
+  it("cópia: só vale com origem e cópia iguais; diz se a cópia de antes foi aproveitada", () => {
+    expect(parseCopyResult("origem=10 2048\ncopia=10 2048\n")).toEqual({ files: 10, bytes: 2048, reused: false });
+    expect(parseCopyResult("reaproveitada=1\norigem=10 2048\ncopia=10 2048\n")).toEqual({ files: 10, bytes: 2048, reused: true });
     expect(parseCopyResult("origem=10 2048\ncopia=9 2048\n")).toBeNull();
     expect(parseCopyResult("origem=10 2048\n")).toBeNull();
     expect(parseCopyResult("copia=10 2048\n")).toBeNull();
@@ -97,10 +98,16 @@ describe("quando tentar a troca", () => {
     expect(shouldAttemptUpgrade(rec("start_failed"), now + 10 * COPY_RETRY_MS, false)).toBe(false);
   });
 
-  it("cópia que falhou: só depois do intervalo (cada tentativa para o e-mail um momento)", () => {
-    expect(shouldAttemptUpgrade(rec("copy_failed"), now + COPY_RETRY_MS - 1, false)).toBe(false);
-    expect(shouldAttemptUpgrade(rec("copy_failed"), now + COPY_RETRY_MS, false)).toBe(true);
-    expect(shouldAttemptUpgrade(rec("copy_failed", "data estragada"), now, false)).toBe(true);
+  it("cópia ou troca que falhou: só depois do intervalo (cada tentativa para o e-mail um momento)", () => {
+    for (const state of ["copy_failed", "swap_failed"] as const) {
+      expect(shouldAttemptUpgrade(rec(state), now + COPY_RETRY_MS - 1, false)).toBe(false);
+      expect(shouldAttemptUpgrade(rec(state), now + COPY_RETRY_MS, false)).toBe(true);
+      expect(shouldAttemptUpgrade(rec(state, "data estragada"), now, false)).toBe(true);
+    }
+  });
+
+  it("troca interrompida (painel caiu no meio): sempre continua", () => {
+    expect(shouldAttemptUpgrade(rec("in_progress"), now, false)).toBe(true);
   });
 
   it("falta de espaço ou de imagem não param o e-mail: confere de novo a cada sincronização", () => {
@@ -129,6 +136,13 @@ describe("aviso na página E-mail", () => {
     expect(upgradeStatusMessage(rec("pull_failed"))).toMatch(/não deu para preparar a versão nova.*versão anterior/);
     expect(upgradeStatusMessage(rec("inspect_failed", null))).not.toContain("Motivo");
     expect(upgradeStatusMessage(rec("copy_failed"))).toMatch(/cópia dos dados.*falhou.*dados intactos.*pare e inicie/);
+    expect(upgradeStatusMessage(rec("swap_failed"))).toMatch(/troca do container falhou antes de remover o antigo.*Motivo: detalhe X.*voltou a rodar na versão anterior.*dados intactos/);
+  });
+
+  it("troca em andamento: avisa que está atualizando, que fica fora do ar um tempo e que continua sozinha", () => {
+    const msg = upgradeStatusMessage(rec("in_progress", null))!;
+    expect(msg).toMatch(/sendo atualizado.*fora do ar.*continua sozinho/);
+    expect(msg).not.toContain("Motivo");
   });
 
   it("partida que falhou aponta a cópia e o roteiro de volta", () => {
@@ -172,28 +186,101 @@ describe("scripts de cópia (rodando de verdade)", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it("medição: conta arquivos e bytes da origem e vê o espaço livre, sem marca", async () => {
+  it("medição: conta arquivos e bytes da origem e vê o espaço livre, sem cópia guardada", async () => {
     const out = await sh(PREFLIGHT_SCRIPT, copia, [origem]);
     expect(out.code).toBe(0);
     const m = parsePreflight(out.stdout)!;
-    expect(m.marker).toBe(false);
+    expect(m.existing).toBe(0);
     expect(m.bytes).toBe(5000 + 1 + 'path = "/opt/stalwart-mail/data"\n'.length);
     // ".", etc, data, data/sub e os 3 arquivos
     expect(m.files).toBe(7);
     expect(m.available).toBeGreaterThan(0);
   });
 
-  it("copia tudo, confere e só no fim grava a marca; a medição seguinte vê a marca", async () => {
-    const out = await sh(COPY_SCRIPT, copia, [origem, "stalwartlabs/mail-server:v0.11.8"]);
+  const copy = () => sh(COPY_SCRIPT, copia, [origem, "stalwartlabs/mail-server:v0.11.8"]);
+
+  it("copia tudo, confere e só no fim grava a marca (com a medição e a assinatura); a medição seguinte vê a cópia guardada", async () => {
+    const out = await copy();
     expect(out.code).toBe(0);
-    expect(parseCopyResult(out.stdout)).toEqual({ files: 7, bytes: expect.any(Number) });
+    expect(parseCopyResult(out.stdout)).toEqual({ files: 7, bytes: expect.any(Number), reused: false });
     expect(await readFile(path.join(copia, BACKUP_DIR, "data", "sub", "MANIFEST"), "utf8")).toBe("x");
     expect((await stat(path.join(copia, BACKUP_DIR, "data", "000123.sst"))).size).toBe(5000);
     const marker = await readFile(path.join(copia, BACKUP_MARKER), "utf8");
     expect(marker).toContain("imagem=stalwartlabs/mail-server:v0.11.8");
     expect(marker).toMatch(/arquivos_bytes=7 \d+/);
+    expect(marker).toMatch(/assinatura=[0-9a-f]{64}\n/);
     expect(await readdir(copia)).not.toContain(`${BACKUP_MARKER}.tmp`);
-    expect(parsePreflight((await sh(PREFLIGHT_SCRIPT, copia, [origem])).stdout)!.marker).toBe(true);
+    const m = parsePreflight((await sh(PREFLIGHT_SCRIPT, copia, [origem])).stdout)!;
+    expect(m.existing).toBe(m.bytes);
+  });
+
+  it("os dados vão para o disco (sync) ANTES de a marca ser gravada, e de novo depois", () => {
+    const lines = COPY_SCRIPT.split("\n");
+    const syncs = lines.flatMap((l, i) => (l.startsWith("sync") ? [i] : []));
+    const marker = lines.findIndex((l) => l.startsWith("printf 'arquivos_bytes="));
+    const rename = lines.findIndex((l) => l.startsWith(`mv /copia/${BACKUP_MARKER}.tmp`));
+    const cp = lines.findIndex((l) => l.startsWith("cp -a"));
+    expect(syncs).toHaveLength(2);
+    expect(cp).toBeLessThan(syncs[0]!);
+    expect(syncs[0]).toBeLessThan(marker);
+    expect(marker).toBeLessThan(rename);
+    expect(rename).toBeLessThan(syncs[1]!);
+  });
+
+  it("rodar de novo com os mesmos dados: aproveita a cópia guardada (não copia outra vez)", async () => {
+    await copy();
+    const before = await readFile(path.join(copia, BACKUP_MARKER), "utf8");
+    const out = await copy();
+    expect(out.code).toBe(0);
+    expect(parseCopyResult(out.stdout)).toEqual({ files: 7, bytes: expect.any(Number), reused: true });
+    expect(await readFile(path.join(copia, BACKUP_MARKER), "utf8")).toBe(before);
+  });
+
+  it("marca de outro momento (a versão anterior recebeu e-mail depois da cópia): apaga a cópia e copia de novo", async () => {
+    await copy();
+    // depois do roteiro de volta, a 0.11 grava mais dados
+    await appendFile(path.join(origem, "data", "sub", "MANIFEST"), "mais");
+    await writeFile(path.join(origem, "data", "000124.sst"), "novo");
+    const out = await copy();
+    expect(out.code).toBe(0);
+    expect(out.stderr).toContain("não é igual aos dados de agora");
+    expect(parseCopyResult(out.stdout)).toMatchObject({ files: 8, reused: false });
+    expect(await readFile(path.join(copia, BACKUP_DIR, "data", "sub", "MANIFEST"), "utf8")).toBe("xmais");
+    expect(await readFile(path.join(copia, BACKUP_DIR, "data", "000124.sst"), "utf8")).toBe("novo");
+    expect(await readFile(path.join(copia, BACKUP_MARKER), "utf8")).toMatch(/arquivos_bytes=8 /);
+  });
+
+  it("mesmo número de arquivos e de bytes, mas outro conteúdo (outra data): a assinatura não bate e copia de novo", async () => {
+    await copy();
+    await writeFile(path.join(origem, "data", "sub", "MANIFEST"), "z");
+    await utimes(path.join(origem, "data", "sub", "MANIFEST"), new Date("2030-01-01T00:00:00Z"), new Date("2030-01-01T00:00:00Z"));
+    const out = await copy();
+    expect(parseCopyResult(out.stdout)).toMatchObject({ files: 7, reused: false });
+    expect(await readFile(path.join(copia, BACKUP_DIR, "data", "sub", "MANIFEST"), "utf8")).toBe("z");
+  });
+
+  it("marca certa mas pasta da cópia mexida (arquivo apagado ou a mais): copia de novo", async () => {
+    await copy();
+    await rm(path.join(copia, BACKUP_DIR, "data", "sub", "MANIFEST"));
+    let out = await copy();
+    expect(parseCopyResult(out.stdout)).toMatchObject({ reused: false });
+    expect(await readFile(path.join(copia, BACKUP_DIR, "data", "sub", "MANIFEST"), "utf8")).toBe("x");
+    await writeFile(path.join(copia, BACKUP_DIR, "data", "intruso"), "?");
+    out = await copy();
+    expect(parseCopyResult(out.stdout)).toMatchObject({ reused: false });
+    expect(await readdir(path.join(copia, BACKUP_DIR, "data"))).not.toContain("intruso");
+  });
+
+  it("marca sem a pasta da cópia, ou marca antiga sem assinatura: copia de novo", async () => {
+    await copy();
+    await rm(path.join(copia, BACKUP_DIR), { recursive: true });
+    let out = await copy();
+    expect(parseCopyResult(out.stdout)).toMatchObject({ files: 7, reused: false });
+    const marker = await readFile(path.join(copia, BACKUP_MARKER), "utf8");
+    await writeFile(path.join(copia, BACKUP_MARKER), marker.replace(/assinatura=.*\n/, ""));
+    out = await copy();
+    expect(parseCopyResult(out.stdout)).toMatchObject({ reused: false });
+    expect(await readFile(path.join(copia, BACKUP_MARKER), "utf8")).toMatch(/assinatura=/);
   });
 
   it("cópia parcial de uma tentativa interrompida é apagada e refeita do zero", async () => {
@@ -211,6 +298,16 @@ describe("scripts de cópia (rodando de verdade)", () => {
     const out = await sh(COPY_SCRIPT, copia, [origem, "img"]);
     expect(out.code).toBe(3);
     expect(out.stderr).toContain("a cópia falhou");
+    expect(await readdir(copia)).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("falha na recópia de uma cópia guardada de outro momento apaga também a marca final antiga", async () => {
+    await copy();
+    await writeFile(path.join(origem, "data", "000124.sst"), "novo");
+    await chmod(path.join(origem, "data", "000123.sst"), 0o000);
+    const out = await copy();
+    expect(out.code).toBe(3);
+    // nenhuma marca pode sobrar apontando para uma cópia que não está lá
     expect(await readdir(copia)).toEqual([]);
   });
 

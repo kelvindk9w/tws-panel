@@ -12,6 +12,7 @@ export {
   STALWART_DATA_DIR,
   STALWART_ETC_DIR,
   StalwartUpgradePendingError,
+  stalwartBackupPaths,
   type StalwartCertificate,
   type StalwartManagerOptions,
   type RenderConfigOptions,
