@@ -153,6 +153,11 @@ after a few days with mail working, you can remove it to free space:
 sudo docker volume rm paas_stalwart_data_copia_v0_11
 ```
 
+**Email backup made before version 0.2.0, restored after the update:** its data is in the previous version's format.
+The panel recognizes this during the restore and runs the same end of the update (waits for the conversion and redoes
+display names, spam rules, search index and quota). Without the mail server created, this happens on **Start
+server**. Details in [Restore on a new VPS](restore-new-server.md#if-something-fails).
+
 ### Going back to the previous version
 
 Only if the new version does not start and there is no fix. You lose what the server received **after** the switch,

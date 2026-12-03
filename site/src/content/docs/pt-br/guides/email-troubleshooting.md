@@ -155,6 +155,11 @@ pelo painel; depois de alguns dias com o e-mail funcionando, você pode removê-
 sudo docker volume rm paas_stalwart_data_copia_v0_11
 ```
 
+**Backup do e-mail feito antes da versão 0.2.0, restaurado depois da atualização:** os dados dele estão no formato da
+versão anterior. O painel reconhece isso na restauração e faz o mesmo fim da troca (espera a conversão e refaz nomes de
+exibição, regras de spam, índice de busca e cota). Sem o servidor de e-mail criado, isso acontece no **Iniciar
+servidor**. Detalhes em [Restaurar numa VPS nova](restore-new-server.md#se-algo-falhar).
+
 ### Voltar para a versão anterior
 
 Só se a versão nova não subir e não houver correção. Você perde o que o servidor recebeu **depois** da troca, porque a

@@ -266,7 +266,9 @@ without encryption), the certificate fails until the DNS from step 6 points to t
    If the restore ends with the notice "O servidor de e-mail ainda não existe nesta VPS: abra a
    página E-mail e clique em Iniciar" (the mail server does not exist on this VPS yet: open the
    Email page and click Start; this notice comes from the server and is still in Portuguese), open **Email** and click **Start server**. It
-   starts with the restored data.
+   starts with the restored data. Backup made before panel version 0.2.0: the same notice says that, on start, the
+   data is converted to the new mail server version, and the click takes a few minutes (see
+   [If something fails](#if-something-fails)).
 2. Update the DNS (**Email** page → the domain → **DNS checklist**):
    - the **A** record of `mail.send.example.com` to the new IP;
    - the **SPF** record, which contains the old IP (`ip4:`): copy the new value from the checklist;
@@ -340,9 +342,25 @@ first: the new IP has no reputation yet.
   if [ -z "$a" ] || [ -z "$b" ]; then echo "não deu para ler (rode com sudo?)"; elif [ "$a" = "$b" ]; then echo iguais; else echo diferentes; fi
   ```
 
-- **Email backup made before panel version 0.2.0 (mail server 0.11):** you can restore it normally. The old
-  configuration points the data to another folder; at the end of the restore the panel notices, rewrites the current
-  configuration and restarts the mail server once, which converts the restored data on start.
+- **Email backup made before panel version 0.2.0 (mail server 0.11):** the data in that backup is in the previous
+  mail server's format, and the current version **converts** it on its first start. The panel recognizes the backup
+  by the configuration that comes in it and takes care of it: it does not put the old configuration back (it would
+  point the data to another folder), waits for the conversion (up to 15 minutes; a few minutes is usual, longer with a
+  lot of stored mail) and, at the end, redoes what the conversion does not carry over: the mailboxes' display names
+  (the ones in the panel's records), the spam filter rules, the **search index** (without it, webmail and IMAP search
+  do not find the old messages) and each mailbox's used **quota**.
+  - **With the mail server already created on this VPS**, this happens during the restore itself (the step
+    "Converter os dados do e-mail para a versão nova do servidor", convert the email data to the new server version,
+    can take a few minutes) and the result says "o painel converteu os dados para a versão nova" (the panel converted
+    the data to the new version; a server message, in Portuguese).
+  - **Without the mail server** (the path in this guide), the restore notice says the conversion is left for
+    **Start server**: click it in **Email**, as in step 8. The **Email** page shows that the restored data is being
+    converted, and the click only finishes after the conversion. The automatic sync does not start the server by
+    itself.
+  - If the conversion takes longer than the limit or the panel restarts halfway, nothing is lost: the **Email** page
+    says what to do (usually **Start server** again; the conversion resumes where it stopped), and the panel finishes by
+    itself when the server answers. Afterwards, use **Sync with the mail server** to add the backup's domains and
+    mailboxes.
 - **A restore fails halfway:** the panel keeps the previous state in
   `/data/backups/_painel/antes-da-restauracao/` and undoes a failed panel swap by itself. Read the
   error in **Latest backups** and run the step again.
