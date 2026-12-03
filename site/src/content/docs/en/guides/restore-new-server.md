@@ -232,6 +232,9 @@ In the **Projects** block of the card, click **Restore** next to each project.
 - Choose the date and confirm by typing the project name. The dialog comes with the most recent
   **full** backup selected. Dates with the **Database only** badge bring back only the databases
   (no volumes, files or code): on a new VPS, prefer the full one.
+- A backup made with some databases unchecked brings back only the databases it has. The others are
+  not created or touched; the restore lists them as "left out by choice". If you need them on the new
+  VPS, restore them from another backup or create them again.
 - On a new VPS the project has no containers. Keep **Deploy from GitHub before restoring** checked
   (the box also serves projects that do not come from GitHub). The panel deploys the project and
   then puts the databases and folders back. This can take several minutes per project, and the panel

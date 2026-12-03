@@ -236,6 +236,9 @@ No bloco **Projetos** do cartão, clique em **Restaurar** ao lado de cada projet
 - Escolha a data e confirme digitando o nome do projeto. A janela já vem com o backup **completo**
   mais recente marcado. As datas com o selo **Só banco** trazem só os bancos de dados (sem volumes,
   arquivos e código): numa VPS nova, prefira o completo.
+- Um backup feito com alguns bancos desmarcados traz só os bancos que tem. Os outros não são criados
+  nem tocados; a restauração os lista como "fora por escolha". Se precisar deles na VPS nova,
+  restaure-os de outro backup ou crie-os de novo.
 - Numa VPS nova o projeto não tem containers. Mantenha marcado **Publicar do GitHub antes de
   restaurar** (a caixa serve também aos projetos que não vêm do GitHub). O painel publica o projeto
   e depois devolve os bancos e as pastas. Pode levar vários minutos por projeto, e o painel espera

@@ -419,6 +419,24 @@ agendado. O botão só aparece com pelo menos um banco marcado; se outro backup 
 pedido entra na fila. Ao restaurar, a janela já vem com o backup **completo** mais recente marcado;
 escolhendo um **Só banco**, voltam só os bancos, e volumes, arquivos e código ficam como estão.
 
+**Escolher os bancos de cada servidor.** Um servidor PostgreSQL ou MySQL/MariaDB pode ter vários
+bancos dentro (por exemplo, `app` e um `dados_publicos` enorme que não precisa de backup). Em **O que
+entra no backup**, embaixo de cada servidor marcado, aparece a lista dos bancos dele com o tamanho de
+cada um, **todos marcados**. O que você desmarcar e salvar fica fora dos backups automáticos e dos
+manuais. O painel guarda só o que você desmarcou: um banco criado depois entra sozinho. Os bancos de
+sistema (`template0`, `template1` e, no MySQL, `mysql`, `sys`, `information_schema` e
+`performance_schema`) não aparecem, e os usuários e papéis do PostgreSQL entram sempre que algum banco
+do servidor entra. Se todos os bancos de um servidor ficarem desmarcados, a tela avisa e o servidor fica
+fora do backup, como se estivesse desmarcado.
+
+- **Fazer backup agora** e **Só o banco** abrem uma janela com a mesma lista, já com a sua escolha. O
+  que você mudar ali vale **só para aquele backup**; a escolha salva continua a mesma.
+- O histórico mostra **Fora deste backup, por escolha: serviço/banco**. Isso não é um backup
+  incompleto: não gera alerta e substitui as cópias antigas normalmente.
+- **Restaurar** um backup sem um banco não apaga nem mexe nesse banco no servidor: volta só o que o
+  backup tem, e a janela avisa quais bancos não estão nele. O teste de restauração confere só os
+  bancos que estão no backup.
+
 **Testar a restauração do backup numa cópia descartável.** Na aba **Backups** do projeto, **ligado
 por padrão**, no máximo uma vez por dia. Depois do backup, o painel sobe um **container descartável**
 com a **mesma imagem** (a mesma versão) do banco do projeto, **sem rede** e **sem nenhum volume do

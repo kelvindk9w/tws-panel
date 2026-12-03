@@ -423,6 +423,24 @@ backup is running, the request is queued. When restoring, the dialog comes with 
 **full** backup selected; if you choose a **Database only** one, only the databases go back, and
 volumes, files and code stay as they are.
 
+**Choose the databases on each server.** A PostgreSQL or MySQL/MariaDB server can hold several
+databases (for example, `app` and a huge `dados_publicos` that does not need a backup). In **What goes
+into the backup**, under each selected server, you see the list of its databases with the size of each
+one, **all checked**. What you uncheck and save stays out of scheduled and manual backups. The panel
+stores only what you unchecked: a database created later is included automatically. System databases
+(`template0`, `template1` and, on MySQL, `mysql`, `sys`, `information_schema` and
+`performance_schema`) are not listed, and PostgreSQL users and roles are included whenever any
+database of the server is. If all databases of a server are unchecked, the screen warns you and the
+server stays out of the backup, as if it were unchecked.
+
+- **Back up now** and **Database only** open a dialog with the same list, already showing your choice.
+  What you change there applies **to that backup only**; the saved choice stays the same.
+- The history shows **Left out of this backup, by choice: service/database**. This is not an
+  incomplete backup: it raises no alert and replaces older copies as usual.
+- **Restoring** a backup without a database does not delete or touch that database on the server: only
+  what the backup has goes back, and the dialog tells you which databases are not in it. The restore
+  test checks only the databases that are in the backup.
+
 **Test the backup restore in a disposable copy.** In the project's **Backups** tab, **on by
 default**, at most once a day. After the backup, the panel starts a **disposable container** with
 the **same image** (the same version) as the project's database, **with no network** and **none of

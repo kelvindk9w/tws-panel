@@ -169,6 +169,7 @@
     "Volumes não são restaurados: o teste prova que o .7z está íntegro (CRC) e que cada .tar abre e lista, não que a aplicação funciona com aqueles arquivos.",
     "O backup do painel leva data/backups.json: a configuração do teste viaja com ele.",
     "Isolamento dos outros recursos do painel: containerIdentity só trata como container do teste (de projeto nenhum) o que tem, ao mesmo tempo, o nome exato tws-rc-<16 hexadecimais>, tws.restore-check=1 e a label do compose vazia; um LABEL tws.restore-check no Dockerfile de um projeto não esconde nada do monitoramento (o compose grava a sua label por cima, e CONTAINER_HARDENING zera tws.restore-check nos docker run do painel). Os rótulos do compose e paas.* chegam VAZIOS no container do teste, e o guardrail do compose reserva tws.restore-check*.",
-    "Espaço: o disco do Docker é medido de dentro do container descartável (df na pasta de dados do banco), que é onde o volume anônimo grava; quando a imagem não tem df/awk, vale a medida do disco do painel (o mesmo na VPS comum)."
+    "Espaço: o disco do Docker é medido de dentro do container descartável (df na pasta de dados do banco), que é onde o volume anônimo grava; quando a imagem não tem df/awk, vale a medida do disco do painel (o mesmo na VPS comum).",
+    "Backup com bancos desmarcados (03/12/2026): o teste restaura e confere só os bancos que estão no backup (os do manifesto); o que ficou de fora por escolha não é testado e o backup não conta como incompleto (o teste roda normalmente). Teste: apps/server/tests/backup-restore-check.test.ts ('backup com um banco desmarcado')."
   ]
 }
