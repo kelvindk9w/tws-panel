@@ -386,3 +386,72 @@ describe("S3Storage", () => {
     expect(((await s.list("x/").catch((e: unknown) => e)) as StorageError).code).toBe("invalid_credentials");
   });
 });
+
+describe("bytes do envio e do download (progresso do backup)", () => {
+  it("envio em partes: os bytes aceitos chegam acumulados a cada parte, até o tamanho do arquivo", async () => {
+    const file = path.join(dir, "grande.7z");
+    await writeFile(file, Buffer.alloc(2_500_000, 3));
+    const sent: number[] = [];
+    await storage({ partSize: 1_000_000, multipartThreshold: 1_500_000 }).upload("TWS Panel Backups/x/2026-10-14_03-00.7z", file, { onBytes: (n) => sent.push(n) });
+    expect(sent).toEqual([1_000_000, 2_000_000, 2_500_000]);
+  });
+
+  it("envio de uma vez só (até o limite das partes): os bytes chegam uma vez, no fim", async () => {
+    const file = path.join(dir, "pequeno.7z");
+    await writeFile(file, Buffer.from("conteudo do backup"));
+    const sent: number[] = [];
+    await storage().upload("TWS Panel Backups/x/2026-10-14_03-00.7z", file, { onBytes: (n) => sent.push(n) });
+    expect(sent).toEqual([18]);
+  });
+
+  it("parte recusada: os bytes param na última parte aceita e o envio falha como antes", async () => {
+    const file = path.join(dir, "grande.7z");
+    await writeFile(file, Buffer.alloc(2_500_000, 1));
+    const original = fake.server.listeners("request")[0] as (req: IncomingMessage, res: ServerResponse) => void;
+    fake.server.removeAllListeners("request");
+    fake.server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.includes("partNumber=2")) {
+        req.resume();
+        req.on("end", () => xmlError(res, 500, "InternalError"));
+        return;
+      }
+      original(req, res);
+    });
+    const sent: number[] = [];
+    const s = storage({ partSize: 1_000_000, multipartThreshold: 1_500_000 });
+    await expect(s.upload("TWS Panel Backups/x/2026-10-14_03-00.7z", file, { onBytes: (n) => sent.push(n) })).rejects.toBeInstanceOf(StorageError);
+    expect(sent).toEqual([1_000_000]);
+  });
+
+  it("erro em quem acompanha não derruba o envio (de uma vez e em partes)", async () => {
+    const big = path.join(dir, "grande.7z");
+    const data = Buffer.alloc(2_500_000, 9);
+    await writeFile(big, data);
+    const small = path.join(dir, "pequeno.7z");
+    await writeFile(small, "abc");
+    const boom = () => {
+      throw new Error("medidor quebrado");
+    };
+    const s = storage({ partSize: 1_000_000, multipartThreshold: 1_500_000 });
+    await s.upload("TWS Panel Backups/x/a.7z", big, { onBytes: boom });
+    await s.upload("TWS Panel Backups/x/b.7z", small, { onBytes: boom });
+    expect(fake.objects.get("TWS Panel Backups/x/a.7z")!.equals(data)).toBe(true);
+    expect(fake.objects.get("TWS Panel Backups/x/b.7z")!.toString()).toBe("abc");
+  });
+
+  it("download: a soma dos pedaços é o tamanho do arquivo; erro em quem acompanha não para o download", async () => {
+    const data = Buffer.alloc(3_000_000, 5);
+    fake.objects.set("TWS Panel Backups/x/c.7z", data);
+    let total = 0;
+    const out = path.join(dir, "c.7z");
+    await storage().download("TWS Panel Backups/x/c.7z", out, { onBytes: (n) => (total += n) });
+    expect(total).toBe(data.length);
+    const out2 = path.join(dir, "c2.7z");
+    await storage().download("TWS Panel Backups/x/c.7z", out2, {
+      onBytes: () => {
+        throw new Error("medidor quebrado");
+      },
+    });
+    expect((await readFile(out2)).equals(data)).toBe(true);
+  });
+});

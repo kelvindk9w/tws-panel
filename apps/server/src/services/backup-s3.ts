@@ -17,7 +17,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { open, rm, stat } from "node:fs/promises";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { BACKUP_ROOT_FOLDER } from "@paas/core";
 
@@ -36,9 +36,13 @@ export interface StoredObject {
 export interface BackupStorage {
   /** Grava, lê e apaga um arquivo pequeno: confirma endereço, chaves e permissão. */
   test(): Promise<void>;
-  upload(key: string, filePath: string): Promise<void>;
-  /** `opts.signal`: interrompe o download (o teste de restauração cancelado). */
-  download(key: string, filePath: string, opts?: { signal?: AbortSignal }): Promise<void>;
+  /**
+   * `opts.onBytes`: bytes já aceitos pelo armazenamento (acumulado), a cada parte do envio em partes; no
+   * envio de uma vez só (até o limite do envio em partes), uma vez, no fim.
+   */
+  upload(key: string, filePath: string, opts?: { onBytes?: (sent: number) => void }): Promise<void>;
+  /** `opts.signal`: interrompe o download (o teste de restauração cancelado). `opts.onBytes`: cada pedaço recebido. */
+  download(key: string, filePath: string, opts?: { signal?: AbortSignal; onBytes?: (bytes: number) => void }): Promise<void>;
   /** Arquivos com o prefixo (sem as "subpastas"). */
   list(prefix: string): Promise<StoredObject[]>;
   /** Nomes das "pastas" logo abaixo do prefixo. */
@@ -272,7 +276,14 @@ export class S3Storage implements BackupStorage {
     await this.request({ method: "DELETE", key });
   }
 
-  async upload(key: string, filePath: string): Promise<void> {
+  async upload(key: string, filePath: string, opts?: { onBytes?: (sent: number) => void }): Promise<void> {
+    const report = (sent: number): void => {
+      try {
+        opts?.onBytes?.(sent);
+      } catch {
+        /* a medição nunca derruba o envio */
+      }
+    };
     const { size } = await stat(filePath);
     const handle = await open(filePath, "r");
     try {
@@ -280,6 +291,7 @@ export class S3Storage implements BackupStorage {
         const body = Buffer.alloc(size);
         await handle.read(body, 0, size, 0);
         await this.withRetry(() => this.request({ method: "PUT", key, body }));
+        report(size);
         return;
       }
       const init = await this.request({ method: "POST", key, query: { uploads: "" } });
@@ -295,6 +307,7 @@ export class S3Storage implements BackupStorage {
             this.request({ method: "PUT", key, query: { partNumber: String(n), uploadId }, body }),
           );
           etags.push(res.headers.get("etag") ?? "");
+          report(offset + length);
         }
         const xml =
           "<CompleteMultipartUpload>" +
@@ -310,10 +323,22 @@ export class S3Storage implements BackupStorage {
     }
   }
 
-  async download(key: string, filePath: string, opts?: { signal?: AbortSignal }): Promise<void> {
+  async download(key: string, filePath: string, opts?: { signal?: AbortSignal; onBytes?: (bytes: number) => void }): Promise<void> {
     const res = await this.request({ method: "GET", key, raw: true, signal: opts?.signal });
+    const onBytes = opts?.onBytes;
+    // Conta cada pedaço que passa (a conferência mostra os bytes baixados); um erro na contagem não para o download.
+    const counter = new Transform({
+      transform(chunk: Buffer, _enc, done) {
+        try {
+          onBytes?.(chunk.length);
+        } catch {
+          /* a medição nunca derruba o download */
+        }
+        done(null, chunk);
+      },
+    });
     try {
-      await pipeline(Readable.fromWeb(res.body as import("node:stream/web").ReadableStream), createWriteStream(filePath, { mode: 0o600 }));
+      await pipeline(Readable.fromWeb(res.body as import("node:stream/web").ReadableStream), counter, createWriteStream(filePath, { mode: 0o600 }));
     } catch {
       await rm(filePath, { force: true });
       throw new StorageError("A conexão caiu no meio do download. Tente de novo.", "unreachable");

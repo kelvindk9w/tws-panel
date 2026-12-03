@@ -167,6 +167,18 @@ describe("rotas de backups", () => {
     expect((await call("GET", "/api/backups/records/r1")).json()).toEqual({ id: "r1", status: "running" });
   });
 
+  it("registro do backup em andamento: a mesma rota devolve o progress (fase, bytes, total, taxa, previsão) como o serviço tem", async () => {
+    const progress = { phase: "upload", bytesDone: 52_428_800, bytesTotal: 104_857_600, totalEstimated: false, bytesPerSecond: 5_242_880, etaSeconds: 10 };
+    service.record.mockResolvedValueOnce({ id: "r1", status: "running", progress } as never);
+    const res = await call("GET", "/api/backups/records/r1");
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ id: "r1", status: "running", progress });
+    expect(service.record).toHaveBeenCalledWith("r1");
+    // terminado: sem o campo
+    service.record.mockResolvedValueOnce({ id: "r1", status: "success" } as never);
+    expect((await call("GET", "/api/backups/records/r1")).json()).toEqual({ id: "r1", status: "success" });
+  });
+
   it("restaurar (projeto, painel e e-mail) exige a senha de login: 401 sem ela ou com ela errada", async () => {
     const body = { fileName: "2026-10-14_03-00.7z", source: "local", confirm: "Loja" };
     const without = await call("POST", "/api/backups/targets/project:p1/restore", body);
