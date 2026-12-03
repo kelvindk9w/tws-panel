@@ -20,7 +20,7 @@
   "respostas": [
     {
       "status": 200,
-      "corpo": "BackupCatalog"
+      "corpo": "BackupCatalog (cada ponto com scope: 'database' para os arquivos -banco, 'full' para os outros; do mais novo ao mais antigo)"
     }
   ],
   "erros": [
@@ -44,7 +44,11 @@
   ],
   "testes": [
     "apps/server/tests/routes-backups.test.ts",
-    "apps/server/tests/backup-service.test.ts"
+    "apps/server/tests/backup-service.test.ts",
+    "apps/web/tests/backup-settings.test.tsx (escolha padrão do completo no catálogo)"
   ],
-  "observacoes": []
+  "observacoes": [
+    "Arquivos -banco (backup só do banco de dados) aparecem com scope 'database'. Painéis anteriores a essa opção não os listam (a regra de nome antiga não os aceita).",
+    "Tela (A3, 02/12/2026): em 'Restaurar de outro servidor', a janela de restauração marca o completo mais recente da pasta, não o -banco mais novo; um -banco só com escolha da pessoa ou sem nenhum completo (com aviso). Teste: apps/web/tests/backup-settings.test.tsx."
+  ]
 }

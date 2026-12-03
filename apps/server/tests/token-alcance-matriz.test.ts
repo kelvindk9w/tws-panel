@@ -203,6 +203,16 @@ describe("matriz rota × alcance (painel real, todas as rotas)", () => {
     }
   });
 
+  it("backup só do banco: o corpo com o escopo não muda o alcance da rota de Fazer backup agora", async () => {
+    const run = (token: string, target: string) =>
+      panel.app.inject({ method: "POST", url: `/api/backups/targets/${target}/run`, headers: { authorization: `Bearer ${token}` }, payload: { scope: "database" } });
+    expect(outcomeOf(await run(tokens.soA, `project:${A}`))).toBe("reached");
+    expect(outcomeOf(await run(tokens.soA, `project:${B}`))).toBe("not_found");
+    expect(outcomeOf(await run(tokens.soA, "panel"))).toBe("forbidden");
+    expect(outcomeOf(await run(tokens.vazio, `project:${A}`))).toBe("not_found");
+    expect(outcomeOf(await run(tokens.painel, `project:${B}`))).toBe("reached");
+  });
+
   it("o painel inteiro continua chegando às rotas do painel (Fase 0 intacta) e a lista de exclusão vale até para ele", async () => {
     const mail = await call(tokens.painel, "GET /api/mail/domains", A);
     expect(outcomeOf(mail)).toBe("reached");

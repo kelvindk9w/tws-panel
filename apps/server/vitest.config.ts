@@ -84,6 +84,7 @@ export default defineConfig({
         "src/services/confirm-identity.ts",
         "src/services/backup-detect.ts",
         "src/services/backup-passphrase.ts",
+        "src/services/backup-progress.ts",
         "src/services/backup-s3.ts",
         "src/services/backup-schedule.ts",
         "src/services/backup-service.ts",

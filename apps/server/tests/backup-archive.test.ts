@@ -12,7 +12,7 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ArchiveError, SevenZip, parseArchiveListing, parseArchiveWarnings } from "../src/services/backup-archive.js";
+import { ArchiveError, SevenZip, SevenZipProgressParser, parseArchiveListing, parseArchiveWarnings, parseSevenZipPercent } from "../src/services/backup-archive.js";
 import { removeDir } from "./helpers/tmp.js";
 
 let dir: string;
@@ -38,6 +38,23 @@ process.stdin.on("end", () => {
     process.stderr.write("Scan WARNINGS for files and folders:\\n\\n" + inputs[0] + "/sumiu.json : errno=2 : No such file or directory\\n");
     process.stderr.write(inputs[0] + "/sub/trancado.key : errno=13 : Permission denied\\n----------------\\nScan WARNINGS: 2\\n");
     return process.exit(1);
+  }
+  if (process.env.FAKE_PROGRESS && args[0] === "a") {
+    // progresso real do 7zz (fixture) na saída padrão, em pedaços pequenos que partem os trechos ao meio
+    const data = fs.readFileSync(process.env.FAKE_PROGRESS);
+    const inputs = args.filter((a) => a.startsWith("/") && !a.endsWith(".7z"));
+    if (mode === "progresswarn") process.stderr.write("\\nScan WARNINGS for files and folders:\\n\\n" + inputs[0] + "/sumiu.json : errno=2 : No such file or directory\\n");
+    let i = 0;
+    const step = () => {
+      if (i >= data.length) {
+        fs.writeFileSync(args.find((a) => a.endsWith(".7z")), "7z|aberto");
+        return process.exit(mode === "progresswarn" ? 1 : 0);
+      }
+      const chunk = data.subarray(i, i + 37);
+      i += 37;
+      process.stdout.write(chunk, step);
+    };
+    return step();
   }
   const cmd = args[0];
   if (cmd === "a") {
@@ -97,6 +114,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   delete process.env.FAKE_MODE;
+  delete process.env.FAKE_PROGRESS;
   await removeDir(dir);
 });
 
@@ -377,5 +395,133 @@ describe("SevenZip: cancelar o teste, a extração e a listagem", () => {
     // sem cancelar, o sinal não atrapalha
     process.env.FAKE_MODE = "ok";
     await z.test(archive, null, new AbortController().signal);
+  });
+});
+
+/**
+ * Saídas REAIS do `7zz a -t7z -mx=5 -bsp1 -bso0 -y`, capturadas do 7-Zip 26.02 do pacote `7zip` do Debian 12
+ * (versão 22.01+really26.02+dfsg-0+deb12u1, o mesmo pacote da imagem do painel), num container descartável
+ * `node:22-bookworm-slim`, com a saída padrão num arquivo (sem terminal, como no painel):
+ *  - 7zz-bsp1-criar.txt: 300 MB aleatórios + 50 MB de zeros + um arquivo pequeno, sem senha;
+ *  - 7zz-bsp1-criar-cifrado.txt: o mesmo, com -p -mhe=on (senha pela entrada padrão);
+ *  - 7zz-bsp1-arquivo-pequeno.txt: um arquivo de 2 bytes (o 7-Zip só chega a imprimir "0%").
+ * Cada leitura é reescrita no lugar da anterior com backspaces (\b), sem quebra de linha. Com `-bd -bsp1`
+ * a saída sai VAZIA (o -bd desliga o indicador): por isso o create com progresso não passa o -bd.
+ */
+const FIXTURES = path.join(path.dirname(new URL(import.meta.url).pathname), "fixtures");
+const BSP1_REAL = path.join(FIXTURES, "7zz-bsp1-criar.txt");
+const BSP1_CIPHER = path.join(FIXTURES, "7zz-bsp1-criar-cifrado.txt");
+const BSP1_SMALL = path.join(FIXTURES, "7zz-bsp1-arquivo-pequeno.txt");
+
+function percentsOf(text: string, chunk: number): number[] {
+  const parser = new SevenZipProgressParser();
+  const seen: number[] = [];
+  for (let i = 0; i < text.length; i += chunk) {
+    // cada pedaço pode trazer várias leituras: o parser devolve só a última; aqui, uma a uma
+    for (const piece of text.slice(i, i + chunk).split(/(?<=[\b])/)) {
+      const n = parser.push(piece);
+      if (n !== null) seen.push(n);
+    }
+  }
+  return seen;
+}
+
+describe("progresso do 7-Zip (-bsp1)", () => {
+  it("parseSevenZipPercent: a porcentagem no começo do trecho; o resto é ignorado", () => {
+    expect(parseSevenZipPercent("  0%")).toBe(0);
+    expect(parseSevenZipPercent(" 45% 3 + in/a.bin")).toBe(45);
+    expect(parseSevenZipPercent("100% 3 Header creation")).toBe(100);
+    expect(parseSevenZipPercent("  0M Scan  /t/")).toBeNull();
+    expect(parseSevenZipPercent("")).toBeNull();
+    expect(parseSevenZipPercent("   ")).toBeNull();
+    expect(parseSevenZipPercent("150% 3 + x")).toBeNull();
+    expect(parseSevenZipPercent("1000%")).toBeNull();
+    expect(parseSevenZipPercent("12%x")).toBeNull();
+    expect(parseSevenZipPercent("abc% 1 + y")).toBeNull();
+    expect(parseSevenZipPercent("%")).toBeNull();
+    expect(parseSevenZipPercent("-5%")).toBeNull();
+    expect(parseSevenZipPercent("ERROR: 50% of nothing")).toBeNull();
+  });
+
+  it("saída real (sem senha): de 0 a 100, nunca voltando, ignorando a varredura", async () => {
+    const text = await readFile(BSP1_REAL, "latin1");
+    const seen = percentsOf(text, text.length);
+    expect(seen[0]).toBe(0);
+    expect(seen.at(-1)).toBe(100);
+    expect(seen.length).toBeGreaterThan(50);
+    for (let i = 1; i < seen.length; i++) expect(seen[i]!).toBeGreaterThanOrEqual(seen[i - 1]!);
+  });
+
+  it("saída real em pedaços de qualquer tamanho (o trecho partido entre dois pedaços): o mesmo resultado", async () => {
+    const text = await readFile(BSP1_REAL, "latin1");
+    const whole = percentsOf(text, text.length);
+    for (const size of [1, 2, 3, 7, 16, 37, 100, 1000]) expect(percentsOf(text, size), `pedaços de ${size}`).toEqual(whole);
+  });
+
+  it("saída real cifrada e a de um arquivo pequeno", async () => {
+    const cipher = percentsOf(await readFile(BSP1_CIPHER, "latin1"), 64);
+    expect(cipher[0]).toBe(0);
+    expect(cipher.at(-1)).toBe(100);
+    expect(percentsOf(await readFile(BSP1_SMALL, "latin1"), 5)).toEqual([0]);
+  });
+
+  it("lixo não derruba o parser: bytes aleatórios, linhas soltas, texto enorme sem separador", () => {
+    const parser = new SevenZipProgressParser();
+    const junk = Buffer.from(Array.from({ length: 5000 }, (_, i) => (i * 7919) % 256)).toString("latin1");
+    expect(() => parser.push(junk)).not.toThrow();
+    expect(parser.push("ERROR: algo\nWARNING: x\r\n")).toBeNull();
+    expect(parser.push("x".repeat(100_000))).toBeNull();
+    // o resto guardado é limitado: depois do lixo, uma leitura válida ainda é lida
+    expect(parser.push("\b 42% 1 + a\b")).toBe(42);
+    expect(parser.push("\r 43% 1 + a\n")).toBe(43);
+  });
+
+  it("create com progresso: -bsp1 sem -bd (que desligaria o indicador) e as porcentagens chegam a quem acompanha", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    process.env.FAKE_PROGRESS = BSP1_REAL;
+    const seen: number[] = [];
+    await z.create(path.join(dir, "b.7z"), [path.join(dir, "log.jsonl")], { onProgress: (p) => seen.push(p) });
+    const [call] = await calls();
+    expect(call!.args).toContain("-bsp1");
+    expect(call!.args).not.toContain("-bd");
+    expect(call!.args).not.toContain("-bsp0");
+    expect(call!.args).toContain("-bso0");
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.at(-1)).toBe(100);
+    for (let i = 1; i < seen.length; i++) expect(seen[i]!).toBeGreaterThanOrEqual(seen[i - 1]!);
+  });
+
+  it("create sem quem acompanhe: como antes (-bd -bsp0)", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    await z.create(path.join(dir, "b.7z"), [dir], {});
+    const [call] = await calls();
+    expect(call!.args).toContain("-bd");
+    expect(call!.args).toContain("-bsp0");
+    expect(call!.args).not.toContain("-bsp1");
+  });
+
+  it("erro em quem acompanha não derruba a compactação", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    process.env.FAKE_PROGRESS = BSP1_REAL;
+    let calls = 0;
+    await expect(
+      z.create(path.join(dir, "b.7z"), [dir], {
+        onProgress: () => {
+          calls++;
+          throw new Error("medidor quebrado");
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(calls).toBeGreaterThan(0);
+  });
+
+  it("com progresso, o aviso de arquivo não lido (saída de erro) continua virando falha, mesmo com muita saída de progresso", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    process.env.FAKE_PROGRESS = BSP1_REAL;
+    process.env.FAKE_MODE = "progresswarn";
+    const painel = path.join(dir, "painel");
+    const err = await z.create(path.join(dir, "b.7z"), [painel], { onProgress: () => undefined }).catch((e: unknown) => e);
+    expect((err as ArchiveError).code).toBe("incomplete");
+    expect((err as ArchiveError).message).toContain("painel/sumiu.json (não encontrado)");
   });
 });

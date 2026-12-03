@@ -16,12 +16,12 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDecipheriv } from "node:crypto";
 import { ingestCode, writeProjectDotenv } from "@paas/deploy";
-import { BACKUP_ROOT_FOLDER, backupFileStamp, type Project } from "@paas/core";
+import { BACKUP_ROOT_FOLDER, backupFileStamp, backupRetentionVictims as retentionVictims, orderBackupFiles as orderBackups, nextBackupProgress, type BackupProgress, type BackupProgressSample, type Project } from "@paas/core";
 import { ArchiveError } from "../src/services/backup-archive.js";
 import type { ContainerInspect } from "../src/services/backup-detect.js";
 import type { BackupDocker, ProjectContainer } from "../src/services/backup-docker.js";
 import { StorageError, type BackupStorage, type StoredObject } from "../src/services/backup-s3.js";
-import { BackupService, orderBackups, projectTargetId, retentionVictims, type Archiver, type BackupServiceOptions } from "../src/services/backup-service.js";
+import { BackupService, projectTargetId, type Archiver, type BackupServiceOptions } from "../src/services/backup-service.js";
 import type { NotificationEvent } from "../src/services/notification-service.js";
 import { RestoreReconciliation } from "../src/services/restore-reconciliation.js";
 import { removeDir } from "./helpers/tmp.js";
@@ -40,10 +40,15 @@ async function readInput(inFile: string | Readable): Promise<string> {
 // Dublês
 // ---------------------------------------------------------------------------
 
+/** Chamado pelos dublês logo depois de informar bytes ao serviço (os testes do progresso olham o registro aí). */
+let onMeasure: (() => void) | null = null;
+
 /** "7-Zip" que guarda os arquivos num JSON (com a senha, para conferir). */
 class FakeArchiver implements Archiver {
   calls: Array<{ op: string; password: string | null }> = [];
   ok = true;
+  /** Porcentagens que o "7-Zip" informa ao criar com acompanhamento. */
+  percents = [0, 50, 100];
   async available() {
     return this.ok;
   }
@@ -53,8 +58,12 @@ class FakeArchiver implements Archiver {
       for (const name of await readdir(p)) await this.collect(path.join(p, name), `${base}/${name}`, out);
     } else out[base] = (await readFile(p)).toString("base64");
   }
-  async create(archive: string, inputs: string[], opts: { password?: string | null }) {
+  async create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }) {
     this.calls.push({ op: "create", password: opts.password ?? null });
+    for (const p of opts.onProgress ? this.percents : []) {
+      opts.onProgress!(p);
+      onMeasure?.();
+    }
     const files: Record<string, string> = {};
     for (const i of inputs) await this.collect(i, path.basename(i), files);
     await writeFile(archive, JSON.stringify({ password: opts.password ?? null, files }));
@@ -92,13 +101,21 @@ class FakeStorage implements BackupStorage {
   async test() {
     if (this.failTest) throw this.failTest;
   }
-  async upload(key: string, file: string) {
+  async upload(key: string, file: string, opts?: { onBytes?: (sent: number) => void }) {
     if (this.failUpload) throw new StorageError("O armazenamento respondeu com erro 500.", "server_error");
-    this.objects.set(key, await readFile(file));
+    const data = await readFile(file);
+    opts?.onBytes?.(data.length);
+    onMeasure?.();
+    // os testes seguram o envio aqui para olhar a situação com o backup no meio
+    if (this.gate) await this.gate;
+    this.objects.set(key, data);
   }
-  async download(key: string, file: string) {
+  gate: Promise<void> | null = null;
+  async download(key: string, file: string, opts?: { onBytes?: (bytes: number) => void }) {
     const obj = this.objects.get(key);
     if (!obj) throw new StorageError("Arquivo não encontrado no armazenamento.", "not_found");
+    opts?.onBytes?.(obj.length);
+    onMeasure?.();
     await writeFile(file, this.corruptDownload ? Buffer.concat([obj, Buffer.from("x")]) : obj);
   }
   async list(prefix: string): Promise<StoredObject[]> {
@@ -179,10 +196,20 @@ class FakeDocker implements BackupDocker {
   async sizes(items: Array<{ id: string }>) {
     return { sizes: Object.fromEntries(items.map((i) => [i.id, 1000])), files: new Set<string>() };
   }
-  async execToFile(container: string, script: string, args: string[], outFile: string) {
+  /** Pedaços (em bytes) que cada dump informa, um por um; vazio = um pedaço do tamanho do arquivo. */
+  dumpChunks: number[] = [];
+  /** Avanço do relógio do serviço a cada pedaço informado. */
+  chunkMs = 0;
+  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: { onBytes?: (bytes: number) => void }) {
     this.calls.push(`execToFile ${container} ${args.join(",")}`);
     if (this.failDump) throw new Error("pg_dump: conexão recusada");
-    await writeFile(outFile, `dump ${container} ${args.join(",")} ${script.includes("globals-only") ? "papeis" : "banco"}${this.dumpTag}`);
+    const content = `dump ${container} ${args.join(",")} ${script.includes("globals-only") ? "papeis" : "banco"}${this.dumpTag}`;
+    await writeFile(outFile, content);
+    for (const n of this.dumpChunks.length > 0 ? this.dumpChunks : [Buffer.byteLength(content)]) {
+      now += this.chunkMs;
+      opts?.onBytes?.(n);
+      onMeasure?.();
+    }
     return { stderr: "" };
   }
   async execCapture(container: string, script: string, args: string[] = []): Promise<string> {
@@ -228,11 +255,13 @@ class FakeDocker implements BackupDocker {
   }
   /** Permissão (octal) da pasta onde o docker cp grava, no instante da cópia. */
   copyOutDirModes: string[] = [];
-  async copyOut(container: string, p: string, outFile: string) {
+  async copyOut(container: string, p: string, outFile: string, opts?: { onBytes?: (bytes: number) => void }) {
     this.calls.push(`copyOut ${container} ${p}`);
     if (this.failCopyOut === container) throw new Error("docker cp: no space left on device");
     this.copyOutDirModes.push(`${container}:${((await stat(path.dirname(outFile))).mode & 0o777).toString(8)}`);
     await writeFile(outFile, `tar ${container} ${p}`);
+    opts?.onBytes?.(Buffer.byteLength(`tar ${container} ${p}`));
+    onMeasure?.();
   }
   async copyIn(container: string, parent: string, tarFile: string) {
     this.calls.push(`copyIn ${container} ${parent}`);
@@ -399,6 +428,7 @@ beforeEach(async () => {
   maintenance = [];
   restarted = 0;
   restartWaiters = [];
+  onMeasure = null;
   free = 50 * 1024 ** 3;
   await writeFile(path.join(dir, "users.json"), '{"users":[]}');
   service = build();
@@ -1795,6 +1825,27 @@ describe("restaurar o painel em outra VPS", () => {
       const b = await backup();
       expect(b.status).not.toBe("failed");
       expect((await service.projectView("p1")).target.pausedReason ?? null).toBeNull();
+    });
+
+    it("um backup SÓ DO BANCO feito à mão não libera (nem a restauração dele): os volumes não voltaram", async () => {
+      await restoredWithEmptyProject();
+      docker.containers = new FakeDocker().containers;
+      await service.updateTarget(projectTargetId("p1"), { choices: { "db:db": true } }, "admin");
+      const r = await service.runNow(projectTargetId("p1"), "admin", "database");
+      await service.idle();
+      const b = await service.record(r.id);
+      expect(b).toMatchObject({ scope: "database" });
+      expect(b.status).not.toBe("failed");
+      expect((await service.projectView("p1")).target.pausedReason).toMatch(/restaur/i);
+      const rr = await service.restore(projectTargetId("p1"), { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(rr.id)).status).not.toBe("failed");
+      expect((await service.projectView("p1")).target.pausedReason).toMatch(/restaur/i);
+      // o automático continua parado no horário seguinte
+      now = new Date(2026, 9, 15, 3, 1).getTime();
+      await service.tick();
+      await service.idle();
+      expect((await service.status()).history.filter((x) => x.target === "project:p1" && x.trigger === "schedule")).toHaveLength(0);
     });
 
     it("sem ninguém restaurar, a pausa acaba sozinha em 7 dias (nada fica sem backup para sempre)", async () => {
@@ -4475,5 +4526,711 @@ describe("secretValues (máscara dos logs do servidor)", () => {
     expect(await service.secretValues()).toEqual([DEST.secretAccessKey]);
     await service.setPassword(PW, true, "admin");
     expect((await service.secretValues()).sort()).toEqual([DEST.secretAccessKey, PW].sort());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Backup só do banco de dados (escopo "database")
+// ---------------------------------------------------------------------------
+
+describe("backup só do banco de dados", () => {
+  const P1 = projectTargetId("p1");
+  const PASTA = () => path.join(dir, "backups", "loja");
+  const REMOTO = `${BACKUP_ROOT_FOLDER}/loja/`;
+
+  async function dbBackup(id = P1) {
+    const r = await service.runNow(id, "admin", "database");
+    await service.idle();
+    return service.record(r.id);
+  }
+
+  /** Arquivos dentro de um .7z do FakeArchiver (cópia da VPS ou externa). */
+  async function filesOf(raw: string | Buffer): Promise<Record<string, string>> {
+    return (JSON.parse(raw.toString()) as { files: Record<string, string> }).files;
+  }
+
+  const decoded = (files: Record<string, string>, name: string) => Buffer.from(files[name]!, "base64").toString();
+
+  async function stored(): Promise<Record<string, any>> {
+    await service.flush();
+    return JSON.parse(await readFile(path.join(dir, "backups.json"), "utf8")) as Record<string, any>;
+  }
+
+  it("leva SÓ os dumps dos bancos, com o nome -banco; o resto do caminho (cifra, envio, conferência) é o mesmo", async () => {
+    await connect();
+    const r = await dbBackup();
+    expect(r).toMatchObject({ status: "success", scope: "database", local: true, remote: "verified", remoteEncrypted: true });
+    expect(r.fileName).toBe("2026-10-14_10-00-banco.7z");
+    const local = await filesOf(await readFile(path.join(PASTA(), r.fileName!)));
+    expect(Object.keys(local).sort()).toEqual(["LEIA-ME.txt", "bancos/db/_papeis.sql", "bancos/db/app.sql", "bancos/db/postgres.sql", "manifesto.json"]);
+    const manifest = JSON.parse(decoded(local, "manifesto.json")) as { scope: string; items: Array<{ type: string }> };
+    expect(manifest.scope).toBe("database");
+    expect(manifest.items.map((i) => i.type)).toEqual(["database"]);
+    expect(decoded(local, "LEIA-ME.txt")).toMatch(/SÓ DO BANCO DE DADOS/);
+    // nenhum volume, pasta ou código copiado
+    expect(docker.calls.filter((c) => c.startsWith("copyOut"))).toEqual([]);
+    // a cópia externa é cifrada, foi conferida e também só tem os dumps
+    const remote = storage.objects.get(`${REMOTO}${r.fileName}`)!;
+    expect((JSON.parse(remote.toString()) as { password: string }).password).toBe(PW);
+    expect(Object.keys(await filesOf(remote)).filter((f) => f.startsWith("volumes/"))).toEqual([]);
+    expect(r.steps.map((s) => s.label)).toEqual(expect.arrayContaining(["Conferir a cópia externa (baixar e abrir)"]));
+    expect(audits.at(-1)).toMatchObject({ action: "backups.run", detail: expect.stringContaining("só do banco de dados") });
+  });
+
+  it("o completo continua igual: tudo marcado, nome sem sufixo, escopo full no registro e no manifesto", async () => {
+    const r = await backup();
+    expect(r).toMatchObject({ status: "success", scope: "full", fileName: "2026-10-14_10-00.7z" });
+    const local = await filesOf(await readFile(path.join(PASTA(), r.fileName!)));
+    expect(Object.keys(local)).toContain("volumes/web__app_uploads.tar");
+    expect(JSON.parse(decoded(local, "manifesto.json")).scope).toBe("full");
+    expect(decoded(local, "LEIA-ME.txt")).not.toMatch(/SÓ DO BANCO/);
+  });
+
+  it("painel e e-mail não têm backup só do banco: 400 scope_not_supported, nada entra na fila", async () => {
+    await expect(service.runNow("panel", "admin", "database")).rejects.toMatchObject({ statusCode: 400, code: "scope_not_supported" });
+    await expect(service.runNow("email", "admin", "database")).rejects.toMatchObject({ statusCode: 400, code: "scope_not_supported" });
+    expect((await service.status()).history).toHaveLength(0);
+  });
+
+  it("projeto sem banco reconhecido: 400 no_databases (detecta na hora, sem detecção guardada)", async () => {
+    docker.containers = [{ id: "c-web", name: "paas-loja-web-1", service: "web", running: true }];
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 400, code: "no_databases", message: expect.stringMatching(/não tem banco/) });
+    expect((await service.status()).history).toHaveLength(0);
+    // o completo do mesmo projeto continua permitido
+    expect((await backup()).status).toBe("success");
+  });
+
+  it("banco desmarcado na aba Backups: 400 no_databases; marcado de novo, passa", async () => {
+    await service.detectProject("p1");
+    await service.updateTarget(P1, { choices: { "db:db": false } }, "admin");
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 400, code: "no_databases", message: expect.stringMatching(/marcado/) });
+    await service.updateTarget(P1, { choices: { "db:db": true } }, "admin");
+    expect((await dbBackup()).status).toBe("success");
+  });
+
+  it("detecção que falha ao conferir os bancos: 409 detection_failed", async () => {
+    docker.projectContainers = async () => {
+      throw new Error("docker não respondeu");
+    };
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "detection_failed" });
+  });
+
+  it("detecção guardada com erro (projeto estava parado) e o projeto de volta: detecta de novo e o backup só do banco entra", async () => {
+    const containers = docker.containers;
+    docker.containers = [];
+    const parada = await service.detectProject("p1");
+    expect(parada.error).toMatch(/Nenhum container/);
+    expect(parada.databases).toEqual([]);
+    docker.containers = containers;
+    const r = await dbBackup();
+    expect(r).toMatchObject({ status: "success", scope: "database", fileName: "2026-10-14_10-00-banco.7z" });
+  });
+
+  it("detecção guardada com erro e o projeto ainda parado: 409 detection_failed, nunca 400 no_databases", async () => {
+    docker.containers = [];
+    await service.detectProject("p1");
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "detection_failed", message: expect.stringMatching(/Nenhum container/) });
+  });
+
+  it("sem detecção guardada e sem containers: 409 detection_failed (a detecção devolve erro, não lança)", async () => {
+    docker.containers = [];
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "detection_failed", message: expect.stringMatching(/Nenhum container/) });
+    expect((await service.status()).history).toHaveLength(0);
+  });
+
+  it("detecção guardada sem banco (velha) e o banco já no ar: detecta de novo antes de dizer que não há banco", async () => {
+    const containers = docker.containers;
+    docker.containers = containers.filter((c) => c.service !== "db");
+    expect((await service.detectProject("p1")).databases).toEqual([]);
+    docker.containers = containers;
+    expect((await dbBackup()).status).toBe("success");
+  });
+
+  it("só do banco sem nada para copiar, mesmo sem pessoa (agendador): falha e NÃO desliga o backup automático", async () => {
+    const r = await service.runNow(P1, null, "database");
+    await service.updateTarget(P1, { choices: { "db:db": false } }, "admin");
+    await service.idle();
+    expect(await service.record(r.id)).toMatchObject({ status: "failed", scope: "database", error: expect.stringMatching(/Nenhum banco de dados/) });
+    expect((await service.projectView("p1")).target.enabled).toBe(true);
+    expect(notices.some((n) => n.key === `backup-empty:${P1}`)).toBe(false);
+    expect(audits.some((a) => /desligado/i.test(a.detail))).toBe(false);
+  });
+
+  it("controle: o completo agendado sem nada para copiar continua desligando o automático", async () => {
+    await service.updateTarget(P1, { choices: { "db:db": false, "mnt:web:/app/uploads": false } }, "admin");
+    const r = await service.runNow(P1, null);
+    await service.idle();
+    expect((await service.record(r.id)).status).toBe("warning");
+    expect((await service.projectView("p1")).target.enabled).toBe(false);
+  });
+
+  it("roteiro: um só do banco enviado com sucesso não esconde a falha de envio do completo", async () => {
+    await connect();
+    storage.corruptDownload = true;
+    const ruim = await backup();
+    expect(ruim.remote).toBe("failed");
+    storage.corruptDownload = false;
+    now += H;
+    expect((await dbBackup()).remote).toBe("verified");
+    const f = await service.facts();
+    expect(f.lastFailure).toMatch(/hash/);
+    expect(f.lastFailureAt).toBe(ruim.finishedAt ?? ruim.startedAt);
+    // e o completo seguinte, conferido, resolve
+    now += H;
+    expect((await backup()).remote).toBe("verified");
+    expect((await service.facts()).lastFailure).toBeNull();
+  });
+
+  it("projeto sem deploy: 409 not_deployed, como o completo", async () => {
+    projects = [project({ lastDeployAt: null })];
+    await expect(service.runNow(P1, "admin", "database")).rejects.toMatchObject({ statusCode: 409, code: "not_deployed" });
+  });
+
+  it("banco desmarcado depois de entrar na fila: o backup falha dizendo que não há banco (nada é gravado)", async () => {
+    const r = await service.runNow(P1, "admin", "database");
+    await service.updateTarget(P1, { choices: { "db:db": false } }, "admin");
+    await service.idle();
+    const done = await service.record(r.id);
+    expect(done).toMatchObject({ status: "failed", error: expect.stringMatching(/Nenhum banco de dados/) });
+    expect(existsSync(PASTA()) ? await readdir(PASTA()) : []).toEqual([]);
+  });
+
+  it("fila: o mesmo escopo pedido duas vezes entra uma só; o outro escopo entra à parte (o completo agendado nunca se perde)", async () => {
+    const a = await service.runNow(P1, "admin", "database");
+    const b = await service.runNow(P1, "admin", "database");
+    expect(b.id).toBe(a.id);
+    const c = await service.runNow(P1, null); // o agendador, com o só do banco na fila
+    expect(c.id).not.toBe(a.id);
+    expect(c.scope).toBe("full");
+    await service.idle();
+    expect((await service.record(a.id)).fileName).toBe("2026-10-14_10-00-banco.7z");
+    expect((await service.record(c.id)).fileName).toBe("2026-10-14_10-00.7z");
+  });
+
+  it("não mexe em lastSuccessAt, lastRemoteVerifiedAt, lastRemoteSentAt nem lastSlot; o completo atualiza", async () => {
+    await connect();
+    const antes = (await stored()).targets[P1];
+    expect(antes).toMatchObject({ lastSuccessAt: null, lastRemoteVerifiedAt: null, lastRemoteSentAt: null });
+    now += 2 * H;
+    expect((await dbBackup()).remote).toBe("verified");
+    const depoisBanco = (await stored()).targets[P1];
+    expect(depoisBanco.lastSuccessAt).toBeNull();
+    expect(depoisBanco.lastRemoteVerifiedAt).toBeNull();
+    expect(depoisBanco.lastRemoteSentAt).toBeNull();
+    expect(depoisBanco.lastSlot).toBe(antes.lastSlot);
+    expect(depoisBanco.lastStaleNoticeAt).toBe(antes.lastStaleNoticeAt);
+    // a situação (tela) também não muda
+    const t = (await service.status()).targets.find((x) => x.id === P1)!;
+    expect(t).toMatchObject({ lastSuccessAt: null, lastRemoteVerifiedAt: null });
+    expect(t.lastBackup).toMatchObject({ scope: "database" });
+    now += H;
+    await backup();
+    const depoisCompleto = (await stored()).targets[P1];
+    const quando = new Date(now).toISOString();
+    expect(depoisCompleto).toMatchObject({ lastSuccessAt: quando, lastRemoteVerifiedAt: quando, lastRemoteSentAt: quando });
+  });
+
+  it("não cala o aviso de backup externo atrasado (backup_stale); o completo cala", async () => {
+    await connect();
+    now += 3 * 24 * H;
+    await service.timezoneChanged(); // o horário de agora conta como atendido: o tick abaixo não agenda nada
+    expect((await dbBackup()).remote).toBe("verified");
+    await service.tick();
+    await service.idle();
+    expect((await service.status()).history.filter((r) => r.trigger === "schedule")).toHaveLength(0);
+    expect(notices.filter((n) => n.key === `backup-stale:${P1}`)).toHaveLength(1);
+    await backup();
+    now += 25 * H;
+    await service.tick();
+    await service.idle();
+    expect(notices.filter((n) => n.key === `backup-stale:${P1}`)).toHaveLength(1);
+  });
+
+  it("não adia o backup automático completo: no horário seguinte o completo roda", async () => {
+    await dbBackup();
+    now = new Date(2026, 9, 15, 3, 1).getTime();
+    await service.tick();
+    await service.idle();
+    const agendados = (await service.status()).history.filter((r) => r.target === P1 && r.trigger === "schedule");
+    expect(agendados).toHaveLength(1);
+    expect(agendados[0]).toMatchObject({ scope: "full", status: "success", fileName: "2026-10-15_03-01.7z" });
+  });
+
+  it("caso-motivo: com 2 cópias, dois backups só do banco seguidos não apagam o último completo (VPS e externo)", async () => {
+    await connect();
+    await service.updateTarget(P1, { localKeep: 2, remoteKeep: 2 }, "admin");
+    const completo = await backup();
+    for (let i = 0; i < 3; i++) {
+      now += H;
+      await dbBackup();
+    }
+    const esperado = [completo.fileName!, "2026-10-14_12-00-banco.7z", "2026-10-14_13-00-banco.7z"].sort();
+    expect((await readdir(PASTA())).sort()).toEqual(esperado);
+    expect((await storage.list(REMOTO)).map((o) => o.key.slice(REMOTO.length)).sort()).toEqual(esperado);
+    // dois completos novos: o completo antigo sai, os só do banco ficam (cada escopo conta à parte)
+    for (let i = 0; i < 2; i++) {
+      now += H;
+      await backup();
+    }
+    const depois = ["2026-10-14_12-00-banco.7z", "2026-10-14_13-00-banco.7z", "2026-10-14_14-00.7z", "2026-10-14_15-00.7z"];
+    expect((await readdir(PASTA())).sort()).toEqual(depois);
+    expect((await storage.list(REMOTO)).map((o) => o.key.slice(REMOTO.length)).sort()).toEqual(depois);
+  });
+
+  it("retenção mista com números diferentes na VPS (1) e fora (3)", async () => {
+    await connect();
+    await service.updateTarget(P1, { localKeep: 1, remoteKeep: 3 }, "admin");
+    for (let i = 0; i < 4; i++) {
+      await backup();
+      now += H;
+      await dbBackup();
+      now += H;
+    }
+    expect((await readdir(PASTA())).sort()).toEqual(["2026-10-14_16-00.7z", "2026-10-14_17-00-banco.7z"]);
+    expect((await storage.list(REMOTO)).map((o) => o.key.slice(REMOTO.length)).sort()).toEqual([
+      "2026-10-14_12-00.7z",
+      "2026-10-14_13-00-banco.7z",
+      "2026-10-14_14-00.7z",
+      "2026-10-14_15-00-banco.7z",
+      "2026-10-14_16-00.7z",
+      "2026-10-14_17-00-banco.7z",
+    ]);
+  });
+
+  it("colisão no mesmo minuto: -2-banco, -3-banco; a ordem lê o número antes do -banco (a retenção apaga o mais antigo)", async () => {
+    await connect();
+    await service.updateTarget(P1, { localKeep: 2, remoteKeep: 2 }, "admin");
+    // mesmo instante registrado: o desempate é o número de colisão (o -banco não pode esconder o -2)
+    const nomes = [];
+    for (let i = 0; i < 3; i++) nomes.push((await dbBackup()).fileName);
+    expect(nomes).toEqual(["2026-10-14_10-00-banco.7z", "2026-10-14_10-00-2-banco.7z", "2026-10-14_10-00-3-banco.7z"]);
+    const ficam = ["2026-10-14_10-00-2-banco.7z", "2026-10-14_10-00-3-banco.7z"];
+    expect((await readdir(PASTA())).sort()).toEqual(ficam);
+    expect((await storage.list(REMOTO)).map((o) => o.key.slice(REMOTO.length)).sort()).toEqual(ficam);
+    // o completo no mesmo minuto (30 s depois) tem a sequência dele; a data registrada manda na ordem
+    now += 30_000;
+    expect((await backup()).fileName).toBe("2026-10-14_10-00.7z");
+    expect((await service.points(P1)).map((p) => [p.fileName, p.scope])).toEqual([
+      ["2026-10-14_10-00.7z", "full"],
+      ["2026-10-14_10-00-3-banco.7z", "database"],
+      ["2026-10-14_10-00-2-banco.7z", "database"],
+    ]);
+  });
+
+  it("pontos para restaurar e catálogo trazem o escopo de cada backup (do mais novo ao mais antigo)", async () => {
+    await connect();
+    await backup();
+    now += H;
+    await dbBackup();
+    expect((await service.points(P1)).map((p) => [p.fileName, p.scope, p.local, p.remote])).toEqual([
+      ["2026-10-14_11-00-banco.7z", "database", true, true],
+      ["2026-10-14_10-00.7z", "full", true, true],
+    ]);
+    const catalog = await service.catalog();
+    expect(catalog.projects.find((p) => p.folder === "loja")!.points.map((p) => [p.fileName, p.scope])).toEqual([
+      ["2026-10-14_11-00-banco.7z", "database"],
+      ["2026-10-14_10-00.7z", "full"],
+    ]);
+    expect(catalog.panel).toEqual([]);
+  });
+
+  it("sem o armazenamento: os pontos da VPS (usados pelo teste de restauração) também trazem o escopo", async () => {
+    await dbBackup();
+    expect(await service.points(P1)).toEqual([expect.objectContaining({ fileName: "2026-10-14_10-00-banco.7z", scope: "database", local: true, remote: false })]);
+  });
+
+  it("backup antigo (sem o campo no registro, no manifesto e sem -banco no nome) é lido e restaurado como completo", async () => {
+    const r = await backup();
+    // registro e manifesto de antes da opção: sem o campo
+    await service.flush();
+    const histFile = path.join(dir, "backups-history.json");
+    const hist = JSON.parse(await readFile(histFile, "utf8")) as { entries: BackupRecordLike[] };
+    expect(hist.entries.length).toBeGreaterThan(0);
+    for (const x of hist.entries) delete x.scope;
+    await writeFile(histFile, JSON.stringify(hist));
+    const arq = path.join(PASTA(), r.fileName!);
+    const raw = JSON.parse(await readFile(arq, "utf8")) as { password: null; files: Record<string, string> };
+    const m = JSON.parse(decoded(raw.files, "manifesto.json")) as Record<string, unknown>;
+    delete m.scope;
+    raw.files["manifesto.json"] = Buffer.from(JSON.stringify(m)).toString("base64");
+    await writeFile(arq, JSON.stringify(raw));
+    service = build();
+    const view = await service.projectView("p1");
+    expect(view.history.find((h) => h.id === r.id)).toMatchObject({ scope: "full" });
+    expect(await service.record(r.id)).toMatchObject({ scope: "full" });
+    expect(view.target.lastBackup).toMatchObject({ id: r.id, scope: "full" });
+    expect((await service.status()).history.find((h) => h.id === r.id)).toMatchObject({ scope: "full" });
+    expect((await service.points(P1))[0]).toMatchObject({ fileName: r.fileName, scope: "full" });
+    docker.calls = [];
+    const rr = await service.restore(P1, { fileName: r.fileName!, source: "local", confirm: "Loja" }, "admin");
+    await service.idle();
+    expect((await service.record(rr.id)).status).toBe("success");
+    expect(docker.calls).toContain("restorePath c-web /app/uploads");
+  });
+
+  it("restaurar um backup só do banco restaura só os bancos e não toca em volumes nem pastas", async () => {
+    await service.updateTarget(P1, { extraFolders: [{ service: "web", path: "/app/config" }] }, "admin");
+    const b = await dbBackup();
+    docker.calls = [];
+    docker.restored = [];
+    const r = await service.restore(P1, { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+    await service.idle();
+    const done = await service.record(r.id);
+    expect(done.status).toBe("success");
+    expect(done.steps.map((s) => s.label)).toEqual(expect.arrayContaining([expect.stringMatching(/só os bancos de dados/)]));
+    expect(docker.dbInput.some((d) => d.args[0] === "app")).toBe(true);
+    expect(docker.calls.filter((c) => c.startsWith("restorePath") || c.startsWith("copyIn") || c.startsWith("restoreVolume"))).toEqual([]);
+    expect(docker.restored).toEqual([]);
+    // o app foi parado durante a troca do banco e ligado de novo
+    expect(docker.calls).toContain("stop c-web");
+    expect(docker.calls.at(-1)).toBe("start c-web");
+  });
+
+  describe("arquivo só do banco adulterado: volumes e pastas citados no manifesto são ignorados", () => {
+    const b64 = (s: string) => Buffer.from(s).toString("base64");
+    const MOUNT = { type: "mount", service: "web", destination: "/app/uploads", mountType: "volume", file: "volumes/web__app_uploads.tar" };
+    const DB = { type: "database", service: "db", engine: "postgres", databases: [{ name: "app", file: "bancos/db/app.sql" }] };
+
+    async function forge(file: string, manifestExtra: Record<string, unknown>): Promise<void> {
+      const manifest = { version: 1, kind: "project", name: "Loja", projectId: "p1", slug: "loja", createdAt: "2026-10-13T06:00:00Z", items: [DB, MOUNT], ...manifestExtra };
+      const files = { "manifesto.json": b64(JSON.stringify(manifest)), "bancos/db/app.sql": b64("dump forjado"), "volumes/web__app_uploads.tar": b64("tar forjado") };
+      await mkdir(PASTA(), { recursive: true });
+      await writeFile(path.join(PASTA(), file), JSON.stringify({ password: null, files }));
+    }
+
+    async function restoreFile(file: string) {
+      const r = await service.restore(P1, { fileName: file, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      return service.record(r.id);
+    }
+
+    it("nome -banco com manifesto sem o escopo: só o banco volta, o volume é ignorado com aviso", async () => {
+      await forge("2026-10-13_03-00-banco.7z", {});
+      const done = await restoreFile("2026-10-13_03-00-banco.7z");
+      expect(done.status).toBe("warning");
+      expect(done.warnings.join(" ")).toMatch(/só do banco de dados: 1 item\(ns\).*volumes\/web__app_uploads\.tar/);
+      expect(docker.restored).toEqual([]);
+      expect(docker.dbInput.find((d) => d.args[0] === "app")!.content).toBe("dump forjado");
+    });
+
+    it("manifesto com escopo database num nome sem -banco: também só o banco", async () => {
+      await forge("2026-10-13_03-00.7z", { scope: "database" });
+      const done = await restoreFile("2026-10-13_03-00.7z");
+      expect(done.status).toBe("warning");
+      expect(docker.restored).toEqual([]);
+    });
+
+    it("controle: o mesmo arquivo como completo restaura o volume (a restauração completa não mudou)", async () => {
+      await forge("2026-10-13_03-00.7z", {});
+      const done = await restoreFile("2026-10-13_03-00.7z");
+      expect(done.status).toBe("success");
+      expect(docker.restored).toEqual([{ container: "c-web", dest: "/app/uploads", content: "tar forjado" }]);
+    });
+  });
+});
+
+type BackupRecordLike = { scope?: string };
+
+// ---------------------------------------------------------------------------
+// Progresso por bytes do backup em andamento (record.progress)
+// ---------------------------------------------------------------------------
+
+describe("progresso por bytes do backup em andamento", () => {
+  type Snap = { at: number; progress: BackupProgress | undefined };
+
+  /** Pede o backup e guarda o `progress` do registro a cada medição informada pelos dublês. */
+  async function watched(id = projectTargetId("p1"), scope: "full" | "database" = "full"): Promise<{ id: string; snaps: Snap[] }> {
+    const snaps: Snap[] = [];
+    const r = await service.runNow(id, "admin", scope);
+    onMeasure = () => snaps.push({ at: now, progress: r.progress ? { ...r.progress } : undefined });
+    await service.idle();
+    onMeasure = null;
+    return { id: r.id, snaps };
+  }
+
+  /** Fases na ordem em que apareceram (sem repetir as seguidas). */
+  function phases(snaps: Snap[]): string[] {
+    const out: string[] = [];
+    for (const s of snaps) if (s.progress && out.at(-1) !== s.progress.phase) out.push(s.progress.phase);
+    return out;
+  }
+
+  it("com armazenamento cifrado: dump → compactação (duas vezes) → envio → conferência, cada fase do zero; no fim o progress some", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    await connect();
+    const { id, snaps } = await watched();
+    expect(phases(snaps)).toEqual(["dump", "compress", "upload", "verify"]);
+    // compactação: 0, 50% e 100% do tamanho das entradas, e de novo do zero para a cópia cifrada
+    const compress = snaps.filter((s) => s.progress?.phase === "compress").map((s) => s.progress!);
+    expect(compress).toHaveLength(6);
+    expect(compress.map((p) => p.bytesDone / p.bytesTotal!)).toEqual([0, 0.5, 1, 0, 0.5, 1].map((f) => expect.closeTo(f, 2)));
+    expect(compress.every((p) => p.totalEstimated === false && p.bytesTotal! > 0)).toBe(true);
+    // envio e conferência: o tamanho do arquivo enviado, exato
+    const rec = await service.record(id);
+    const sent = storage.objects.get(`${BACKUP_ROOT_FOLDER}/loja/${rec.fileName}`)!.length;
+    expect(snaps.find((s) => s.progress?.phase === "upload")!.progress).toMatchObject({ bytesDone: sent, bytesTotal: sent, totalEstimated: false });
+    expect(snaps.find((s) => s.progress?.phase === "verify")!.progress).toMatchObject({ bytesDone: sent, bytesTotal: sent, totalEstimated: false });
+    expect(rec.status).toBe("success");
+    expect("progress" in rec).toBe(false);
+    // o histórico gravado em disco nunca leva o progress
+    await service.flush();
+    expect(await readFile(path.join(dir, "backups-history.json"), "utf8")).not.toContain("progress");
+  });
+
+  it("dump: o total é a estimativa da detecção (marcado como estimado) e cada dump e cópia soma os bytes", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    const { snaps } = await watched();
+    const dump = snaps.filter((s) => s.progress?.phase === "dump").map((s) => s.progress!);
+    expect(dump.length).toBeGreaterThan(2);
+    // dublê: 1000 bytes por montagem (volume do banco coberto pelo dump + uploads do web)
+    expect(dump.every((p) => p.bytesTotal === 2000 && p.totalEstimated)).toBe(true);
+    for (let i = 1; i < dump.length; i++) expect(dump[i]!.bytesDone).toBeGreaterThan(dump[i - 1]!.bytesDone);
+    const tars = docker.calls.filter((c) => c.startsWith("copyOut")).length;
+    expect(tars).toBeGreaterThan(0);
+  });
+
+  it("sem armazenamento: só dump e compactação; backup só do banco também mede", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    expect(phases((await watched()).snaps)).toEqual(["dump", "compress"]);
+    const db = await watched(projectTargetId("p1"), "database");
+    expect(phases(db.snaps)).toEqual(["dump", "compress"]);
+    expect("progress" in (await service.record(db.id))).toBe(false);
+  });
+
+  it("e-mail mede o dump pelo volume de dados; sem o tamanho do volume, total desconhecido e só os bytes", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    const email = await watched("email");
+    expect(phases(email.snaps)).toEqual(["dump", "compress"]);
+    expect(email.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: 1000, totalEstimated: true });
+    docker.sizes = async () => ({ sizes: {}, files: new Set<string>() });
+    now += 60_000;
+    const unknown = await watched("email");
+    expect(unknown.snaps[0]!.progress).toMatchObject({ phase: "dump", bytesTotal: null, totalEstimated: false });
+    expect(unknown.snaps[0]!.progress!.bytesDone).toBeGreaterThan(0);
+  });
+
+  /** Guarda cada leitura que o serviço passa ao cálculo (o compute real continua calculando). */
+  function recordingCompute(): { samples: BackupProgressSample[]; compute: typeof nextBackupProgress } {
+    const samples: BackupProgressSample[] = [];
+    return {
+      samples,
+      compute: (meter, sample) => {
+        samples.push({ ...sample });
+        return nextBackupProgress(meter, sample);
+      },
+    };
+  }
+
+  /** Arquivos do .7z (dublê) com o tamanho de cada um, sem o manifesto e o LEIA-ME (que o serviço escreve, não copia). */
+  async function copiedBytes(file: string): Promise<{ total: number; names: string[] }> {
+    const raw = JSON.parse(await readFile(file, "utf8")) as { files: Record<string, string> };
+    const names = Object.keys(raw.files).filter((n) => n !== "manifesto.json" && n !== "LEIA-ME.txt");
+    return { total: names.reduce((sum, n) => sum + Buffer.from(raw.files[n]!, "base64").length, 0), names };
+  }
+
+  const dumpOf = (samples: BackupProgressSample[]) => samples.filter((x) => x.phase === "dump");
+
+  it("painel: dump com o tamanho medido do diretório de dados (estimado) e a soma dos arquivos copiados", async () => {
+    await writeFile(path.join(dir, "projetos.json"), "x".repeat(5000));
+    await mkdir(path.join(dir, "sub"), { recursive: true });
+    await writeFile(path.join(dir, "sub", "a.json"), "y".repeat(777));
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute } });
+    const r = await backup("panel");
+    expect(r.status).toBe("success");
+    const copied = await copiedBytes(path.join(dir, "backups", "_painel", r.fileName!));
+    expect(copied.names).toEqual(expect.arrayContaining(["projetos.json", "sub/a.json", "users.json"]));
+    const dump = dumpOf(rec.samples);
+    expect(dump.length).toBeGreaterThan(2);
+    // total = o tamanho medido antes da cópia (os mesmos arquivos), marcado como estimativa
+    expect(dump.every((x) => x.bytesTotal === copied.total && x.totalEstimated)).toBe(true);
+    expect(dump[0]!.bytesDone).toBe(0);
+    // cada arquivo copiado soma: o fim do dump é a soma exata do que entrou no .7z
+    expect(dump.at(-1)!.bytesDone).toBe(copied.total);
+  });
+
+  it("painel cifrado: o .tar dos certificados do Caddy soma no dump por cima dos arquivos", async () => {
+    docker.states["paas-caddy"] = { exists: true, running: true };
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute }, caddy: { container: "paas-caddy", volume: "paas_caddy_data", dataPath: "/data" } });
+    await connect();
+    const r = await backup("panel");
+    expect(r.status).toBe("success");
+    expect(docker.calls).toContain("copyOut paas-caddy /data");
+    // a cópia da VPS não leva o Caddy: ela é exatamente os arquivos do painel
+    const files = (await copiedBytes(path.join(dir, "backups", "_painel", r.fileName!))).total;
+    const caddyTar = Buffer.byteLength("tar paas-caddy /data");
+    const dump = dumpOf(rec.samples);
+    expect(dump.at(-1)!.bytesDone).toBe(files + caddyTar);
+    expect(dump.at(-2)!.bytesDone).toBe(files);
+  });
+
+  it("projeto com código fora do GitHub: o .tar do código soma no dump (o fim do dump é tudo o que entrou no .7z)", async () => {
+    projects = [project({ ingestMode: "upload", source: "/x" })];
+    const rec = recordingCompute();
+    service = build({
+      progress: { intervalMs: 0, compute: rec.compute },
+      tar: { create: async (_parent, name, out) => writeFile(out, `codigo ${name} `.repeat(50)), extract: async () => undefined },
+    });
+    const r = await backup();
+    expect(r.status).toBe("success");
+    const copied = await copiedBytes(path.join(dir, "backups", "loja", r.fileName!));
+    expect(copied.names).toContain("codigo/codigo.tar");
+    const dump = dumpOf(rec.samples);
+    const tarSize = Buffer.byteLength("codigo src ".repeat(50));
+    expect(dump.at(-1)!.bytesDone).toBe(copied.total);
+    expect(dump.at(-1)!.bytesDone - dump.at(-2)!.bytesDone).toBe(tarSize);
+  });
+
+  it("compactação: a porcentagem que volta (o 7-Zip reescrevendo) nunca faz a barra voltar", async () => {
+    archiver.percents = [0, 60, 40, 100];
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute } });
+    await backup();
+    const compress = rec.samples.filter((x) => x.phase === "compress");
+    const fractions = compress.map((x) => x.bytesDone / x.bytesTotal!);
+    expect(fractions).toEqual([0, 0, 0.6, 0.6, 1].map((f) => expect.closeTo(f, 2)));
+  });
+
+  it("no máximo uma atualização a cada 500 ms (relógio do serviço; temporizadores falsos, nada depende do relógio real)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      docker.dumpChunks = Array.from({ length: 10 }, () => 100);
+      docker.chunkMs = 100;
+      const { snaps } = await watched();
+      const dump = snaps.filter((s) => s.progress?.phase === "dump");
+      expect(dump.length).toBeGreaterThanOrEqual(20);
+      let lastChange = -Infinity;
+      let prev = dump[0]!.progress!.bytesDone;
+      let changes = 0;
+      for (const s of dump.slice(1)) {
+        if (s.progress!.bytesDone !== prev) {
+          expect(s.at - lastChange).toBeGreaterThanOrEqual(500);
+          lastChange = s.at;
+          prev = s.progress!.bytesDone;
+          changes++;
+        }
+      }
+      // houve atualização, mas bem menos que uma por pedaço
+      expect(changes).toBeGreaterThan(0);
+      expect(changes).toBeLessThan(dump.length / 3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("no meio do backup, o progress sai também na situação (lastBackup) e no histórico da aba do projeto", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    await connect();
+    let release!: () => void;
+    storage.gate = new Promise<void>((resolve) => (release = resolve));
+    const r = await service.runNow(projectTargetId("p1"), "admin");
+    while (r.progress?.phase !== "upload") await new Promise((res) => setTimeout(res, 5));
+    const target = (await service.status()).targets.find((t) => t.id === "project:p1")!;
+    expect(target.lastBackup).toMatchObject({ id: r.id, status: "running", progress: { phase: "upload" } });
+    const view = await service.projectView("p1");
+    expect(view.history.find((h) => h.id === r.id)!.progress).toMatchObject({ phase: "upload" });
+    // outro pedido na fila grava o histórico em disco enquanto este roda (com o progress na memória): sai sem ele
+    await service.runNow("email", "admin");
+    await service.flush();
+    expect(await readFile(path.join(dir, "backups-history.json"), "utf8")).not.toContain("progress");
+    release();
+    await service.idle();
+    expect((await service.status()).targets.find((t) => t.id === "project:p1")!.lastBackup).not.toHaveProperty("progress");
+  });
+
+  it("código do projeto que não vem do GitHub: sem o tamanho do .tar, o progresso não soma e o backup segue", async () => {
+    projects = [project({ ingestMode: "upload", source: "/x" })];
+    // o tar de mentira não grava nada: o tamanho do .tar não pode ser lido
+    service = build({ progress: { intervalMs: 0 }, tar: { create: async () => undefined, extract: async () => undefined } });
+    const { id, snaps } = await watched();
+    expect(phases(snaps)).toEqual(["dump", "compress"]);
+    expect((await service.record(id)).status).toBe("success");
+  });
+
+  it("falha no dump: o registro fica com o erro e sem progress", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    docker.failDump = true;
+    const { id } = await watched();
+    const rec = await service.record(id);
+    expect(rec.status).toBe("failed");
+    expect("progress" in rec).toBe(false);
+  });
+
+  it("falha no envio: aviso, e o progress some do mesmo jeito", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    await connect();
+    storage.failUpload = true;
+    const { id, snaps } = await watched();
+    expect(phases(snaps)).toContain("compress");
+    const rec = await service.record(id);
+    expect(rec.remote).toBe("failed");
+    expect(rec.status).toBe("warning");
+    expect("progress" in rec).toBe(false);
+  });
+
+  it("erro na medição não derruba o backup: o backup termina igual, sem progress, com uma linha no log", async () => {
+    service = build({
+      progress: {
+        intervalMs: 0,
+        compute: () => {
+          throw new Error("conta impossível");
+        },
+      },
+    });
+    await connect();
+    const { id, snaps } = await watched();
+    const rec = await service.record(id);
+    expect(rec.status).toBe("success");
+    expect(rec.remote).toBe("verified");
+    expect(existsSync(path.join(dir, "backups", "loja", rec.fileName!))).toBe(true);
+    expect(snaps.every((s) => s.progress === undefined)).toBe(true);
+    expect(logs.filter((l) => l.includes("medição do progresso"))).toHaveLength(1);
+  });
+
+  it("restauração não mede (nem a cópia de segurança dos bancos feita antes dela)", async () => {
+    service = build({ progress: { intervalMs: 0 } });
+    const b = await backup();
+    const seen: Array<BackupProgress | undefined> = [];
+    const rr = await service.restore(projectTargetId("p1"), { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+    onMeasure = () => seen.push(rr.progress ?? undefined);
+    await service.idle();
+    expect(seen.every((p) => p === undefined)).toBe(true);
+    expect("progress" in (await service.record(rr.id))).toBe(false);
+  });
+
+  it("registro de antes que ficou 'rodando' com progress no disco: ao subir, vira falha e perde o progress", async () => {
+    await writeFile(
+      path.join(dir, "backups-history.json"),
+      JSON.stringify({
+        entries: [
+          {
+            id: "velho1",
+            target: "panel",
+            targetName: "Painel",
+            operation: "backup",
+            trigger: "schedule",
+            status: "running",
+            queuedAt: "2026-10-14T03:00:00.000Z",
+            startedAt: "2026-10-14T03:00:00.000Z",
+            finishedAt: null,
+            fileName: null,
+            sizeBytes: null,
+            local: false,
+            remote: "none",
+            remoteEncrypted: false,
+            remoteDetail: null,
+            steps: [],
+            warnings: [],
+            error: null,
+            progress: { phase: "dump", bytesDone: 1, bytesTotal: null, totalEstimated: false, bytesPerSecond: null, etaSeconds: null },
+          },
+        ],
+      }),
+    );
+    service = build();
+    const rec = await service.record("velho1");
+    expect(rec.status).toBe("failed");
+    expect("progress" in rec).toBe(false);
   });
 });

@@ -46,5 +46,8 @@
     "apps/server/tests/routes-backups.test.ts",
     "apps/server/tests/backup-service.test.ts"
   ],
-  "observacoes": []
+  "observacoes": [
+    "Registro de backup traz scope ('full' ou 'database'). Registros anteriores à opção não têm o campo no arquivo de histórico; ao ler (GET /api/backups/records/:id, histórico da situação e da aba, lastBackup), o serviço preenche 'full'. targets[].lastSuccessAt e lastRemoteVerifiedAt só andam com backup completo.",
+    "Tela (B3, 02/12/2026): Configurações → Backups mostra a barra de progresso (BackupProgressBar) do backup em status.running no cartão do painel ou do e-mail (abaixo de 'Último backup') ou na linha do projeto em Projetos. Enquanto o backup roda, a página consulta só GET /api/backups/records/:id a cada 1,5 s e recarrega GET /api/backups uma vez no fim; a consulta da página inteira a cada 3 s fica para restauração, conferência, teste de restauração e fila. Detalhes em progresso.json."
+  ]
 }

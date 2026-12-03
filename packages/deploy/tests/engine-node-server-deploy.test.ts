@@ -278,12 +278,14 @@ describe("deploy node-server — rollback", () => {
     expect(logs.join("")).toContain("Não consegui reaplicar o proxy com a porta da versão anterior (3000): caddy fora");
   });
 
-  it("os outros tipos não são afetados: sem rename/stop/previous", async () => {
+  it("Dockerfile sem a troca também guarda a anterior e a remove no fim, mas sem a poda de imagem do Next.js", async () => {
     const p = project();
     p.detection!.type = "dockerfile";
     await writeFile(path.join(src, "Dockerfile"), "FROM scratch\nEXPOSE 3000\n");
     await engine.deploy(p, [p], () => undefined);
-    expect(has((a) => a.includes("paas-loja-app-previous"))).toBe(false);
+    expect(has((a) => a[0] === "rename" && a[1] === "paas-loja-app" && a[2] === "paas-loja-app-previous")).toBe(true);
+    expect(has((a) => a[0] === "stop" && a[1] === "paas-loja-app-previous")).toBe(true);
+    expect(has((a) => a[1] === "prune")).toBe(false);
   });
 });
 

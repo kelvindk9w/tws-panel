@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
 import { CopyButton } from "@/components/CopyButton";
 import { ReconciliationNotice } from "@/components/restore/ReconciliationNotice";
+import { BackupProgressBar, isRunningBackup, useBackupProgressPoll, withLiveRecord } from "@/components/backups/BackupProgress";
 import {
   BackupTimezoneNote,
   Feedback,
@@ -26,6 +27,7 @@ import {
   PasswordSetup,
   RecordBadge,
   RestoreDialog,
+  ScopeBadge,
   TargetSettings,
   VerifyAllButton,
   downloadRecoveryKit,
@@ -557,6 +559,7 @@ function LastBackup({ target }: { target: BackupTargetStatus }) {
           <span>{t("backups.lastBackup.none")}</span>
         )}
       </div>
+      <BackupProgressBar record={last} />
       {last?.error && <p className="text-xs text-red-400">{last.error}</p>}
       {last?.remoteDetail && <p className="text-xs text-amber-400">{last.remoteDetail}</p>}
       {target.lastRemoteVerifiedAt && (
@@ -768,7 +771,14 @@ function ProjectsCard({ status }: { status: BackupsStatus }) {
               <li key={p.id} className="flex flex-wrap items-center gap-2 py-2">
                 <span className="min-w-0 flex-1 font-medium">{p.name}</span>
                 {!p.enabled && <Badge variant="secondary">{t("backups.projects.off")}</Badge>}
-                {p.lastBackup ? <RecordBadge record={p.lastBackup} /> : <span className="text-muted-foreground">{t("backups.projects.noBackup")}</span>}
+                {p.lastBackup ? (
+                  <>
+                    <ScopeBadge scope={p.lastBackup.scope} />
+                    <RecordBadge record={p.lastBackup} />
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">{t("backups.projects.noBackup")}</span>
+                )}
                 {p.restoreCheck?.enabled && p.restoreCheck.last && (
                   <Badge
                     data-testid="restore-check-seal"
@@ -780,6 +790,7 @@ function ProjectsCard({ status }: { status: BackupsStatus }) {
                 <Button asChild variant="outline" size="sm">
                   <Link to={`/projects/${p.id.slice("project:".length)}/backups`}>{t("backups.action.open")}</Link>
                 </Button>
+                <BackupProgressBar record={p.lastBackup} className="basis-full" />
               </li>
             ))}
           </ul>
@@ -991,13 +1002,27 @@ export function BackupSettings() {
 
   useEffect(load, [load]);
 
-  // Com algo rodando ou na fila, acompanha a cada 3 s.
+  // Backup rodando: a barra consulta só o registro dele a cada 1,5 s e, quando ele termina, recarrega a página uma vez.
+  const liveId = isRunningBackup(status?.running) ? status.running.id : null;
+  const onLive = useCallback((fresh: BackupRecord) => {
+    setStatus((s) =>
+      s && {
+        ...s,
+        running: withLiveRecord(s.running, fresh),
+        targets: s.targets.map((x) => ({ ...x, lastBackup: withLiveRecord(x.lastBackup, fresh) })),
+        history: s.history.map((r) => withLiveRecord(r, fresh)),
+      },
+    );
+  }, []);
+  const watchingLive = useBackupProgressPoll(liveId, onLive, load);
+
+  // Com outra coisa rodando (restauração, conferência, teste) ou na fila, acompanha a página inteira a cada 3 s.
   const busy = Boolean(status && (status.running || status.queued.length > 0));
   useEffect(() => {
-    if (!busy) return;
+    if (!busy || watchingLive) return;
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
-  }, [busy, load]);
+  }, [busy, watchingLive, load]);
 
   const panel = status?.targets.find((t) => t.id === "panel");
   const email = status?.targets.find((t) => t.id === "email");

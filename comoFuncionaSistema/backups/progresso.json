@@ -3,8 +3,8 @@
   "modulo": "backups",
   "metodo": "GET",
   "url": "/api/backups/records/:id",
-  "resumo": "Um backup ou restauração (etapas, avisos, erro).",
-  "arquivoFonte": "apps/server/src/routes/backups.ts:248, apps/server/src/services/backup-service.ts:992",
+  "resumo": "Um backup ou restauração (etapas, avisos, erro) e, no backup em andamento, o progresso por bytes da fase atual.",
+  "arquivoFonte": "apps/server/src/routes/backups.ts:389, apps/server/src/services/backup-service.ts:1847, apps/server/src/services/backup-progress.ts:45",
   "autenticacao": {
     "exigida": true,
     "tipo": "sessao",
@@ -26,7 +26,7 @@
   "respostas": [
     {
       "status": 200,
-      "corpo": "BackupRecord"
+      "corpo": "BackupRecord (com progress?: BackupProgress enquanto o backup roda)"
     }
   ],
   "erros": [
@@ -46,11 +46,21 @@
   ],
   "efeitosColaterais": [],
   "chamadoPor": [
-    "apps/web/src/pages/settings/BackupSettings.tsx"
+    "apps/web/src/pages/settings/BackupSettings.tsx",
+    "apps/web/src/components/backups/BackupProgress.tsx",
+    "apps/web/src/components/project/ProjectBackupsCard.tsx"
   ],
   "testes": [
+    "apps/server/tests/backup-progress.test.ts",
+    "apps/server/tests/backup-service.test.ts",
     "apps/server/tests/routes-backups.test.ts",
-    "apps/server/tests/backup-service.test.ts"
+    "apps/server/tests/token-alcance-rotas.test.ts",
+    "apps/web/tests/backup-progress.test.tsx (barra, formatação e consulta a cada 1,5 s)"
   ],
-  "observacoes": []
+  "observacoes": [
+    "Registro de backup traz scope ('full' ou 'database'). Registros anteriores à opção não têm o campo no arquivo de histórico; ao ler (GET /api/backups/records/:id, histórico da situação e da aba, lastBackup), o serviço preenche 'full'. targets[].lastSuccessAt e lastRemoteVerifiedAt só andam com backup completo.",
+    "progress (só backup em andamento; ausente quando não há medição, na fila, terminado, restauração, conferência ou teste de restauração): { phase: 'dump' | 'compress' | 'upload' | 'verify'; bytesDone: bytes feitos NA FASE (zera ao trocar de fase); bytesTotal: total da fase ou null (desconhecido); totalEstimated: true = o total é estimativa (dump) e pode ser ultrapassado; bytesPerSecond: taxa por média móvel exponencial (meia-vida 10 s) ou null no início da fase; etaSeconds: segundos que faltam ou null (menos de 5 s de amostra, total desconhecido, taxa zero ou estimativa já ultrapassada) }. Fração para a barra: backupProgressFraction (@paas/core), null com total desconhecido. Atualizado no máximo a cada 500 ms; consultar mais rápido que isso não traz número novo. A compactação roda duas vezes com cópia externa cifrada (a segunda do zero) e nunca volta dentro da fase (vale a maior porcentagem que o 7-Zip informou). O envio até 64 MB vai de uma vez: os bytes saltam de 0 ao total no fim.",
+    "Alcance: o progress sai só onde o registro já sai (esta rota, o lastBackup da situação e o histórico da aba do projeto). Token limitado a projetos continua recebendo 404 para registro de outro projeto ou do painel, sem nada do progress.",
+    "Tela (B3, 02/12/2026): BackupProgressBar (apps/web/src/components/backups/BackupProgress.tsx) mostra o progress do backup rodando: nome da fase ('Copiando bancos e arquivos', 'Compactando', 'Enviando para a cópia externa', 'Conferindo a cópia'; a compactação com record.remote = 'uploading' E record.remoteEncrypted = true (gravados juntos no começo de 'Cifrar e enviar') é a segunda, da cópia cifrada, e aparece como 'Cifrar e enviar: cifrando a cópia externa'; sem cifra, uma leitura de 'compress' com o envio já marcado (hash e listagem do destino) continua 'Compactando'), barra role=progressbar (aria-valuemin 0, aria-valuemax 100, aria-valuenow só com total conhecido; aria-valuetext com o texto legível), bytes ('1,2 GB de 3,4 GB', 'de cerca de' com totalEstimated, só os bytes com total null), taxa e 'faltam cerca de …' só com etaSeconds. Total null ou estimativa ultrapassada = barra indeterminada (a animação só com motion-safe; com prefers-reduced-motion a barra fica parada). Números e tempo por Intl no idioma da interface. Sem progress (sem medição) não há barra. Consulta: useBackupProgressPoll pede ESTA rota a cada 1,5 s pelo useAutoRefresh (nada com a aba oculta, consulta na hora ao voltar, nenhum temporizador depois de desmontar); resposta ainda rodando substitui o registro na tela; terminado ou 404 recarrega a tela UMA vez e para; outro erro (429, 5xx, servidor fora, rede) recua: o intervalo dobra a cada falha seguida (3 s, 6 s, 12 s, 24 s, no máximo 30 s) e volta a 1,5 s no primeiro sucesso; com 5 falhas seguidas a barra para de consultar esse registro e a tela volta à consulta dela de 3 s (que também traz o progress). Enquanto acompanha, a consulta da tela inteira a cada 3 s fica parada; se a recarga do fim ainda mostrar o mesmo backup rodando, o registro não é consultado de novo e a tela volta à consulta de 3 s até ver o fim."
+  ]
 }

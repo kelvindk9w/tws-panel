@@ -89,7 +89,10 @@ the detail on each part. The examples use placeholder values (`example.com`, `20
   version, checking health, switching traffic, shutting the previous one down. The **Zero-downtime switch** setting
   lives under General, per project: on for Next.js and static sites, off for Dockerfile (the panel cannot know what
   the process does: bots, queues and SQLite do not accept two copies). Off, the old behavior applies, with the
-  "Atualizando" notice. It switches itself off, without failing the deploy, when the current version publishes a
+  "Atualizando" notice; for Next.js and Dockerfile the previous version is not killed: it is stopped gracefully
+  (`docker stop`, which sends the normal shutdown signal and waits Docker's default grace period) and kept; if the
+  new one fails to start or fails the health check at the end of the deploy, the previous one is started again, and
+  on success it is deleted. It switches itself off, without failing the deploy, when the current version publishes a
   host port or uses a shared writable folder/volume. For a few moments two containers run (memory doubles); the
   panel does not check the VPS's free memory. If you changed the Port of a Next.js project, the switch is not used on that deploy (the proxy stays on the old port until the new one responds). Stopping, starting or removing the project during a deploy is refused until it finishes. Compose does not take part.
 - **Without the switch** (setting off, first deploy, compose) the site is down for a while. Visitors see
@@ -109,10 +112,10 @@ the detail on each part. The examples use placeholder values (`example.com`, `20
   container stopped outside the panel (for example a manual `docker stop`) makes each visit wait about
   20 seconds before the unavailable page. WebSocket connections survive proxy reloads for up to 5 minutes.
 - **"Deploy failed" email.** With the zero-downtime switch the previous version never leaves service before the new
-  one is healthy; the Next.js server also re-enables the previous version when a deploy fails in the old mode. The
-  email only says the previous version is still serving when that actually happened. For compose, or Dockerfile and
-  static sites with the switch off, the old container is removed before the new one starts: the email says the site
-  may be offline until a successful deploy.
+  one is healthy; the Next.js server and Dockerfile projects also re-enable the previous version when a deploy fails
+  in the old mode (when the container starts or at the health check). The email only says the previous version is
+  still serving when that actually happened. For compose, or static sites with the switch off, the old container is
+  removed before the new one starts: the email says the site may be offline until a successful deploy.
 
 **Day to day.** Each project has its own menu: Overview, Deploys, Domains, Git, Variables,
 Email, Sends, Logs, Resources, Backups and Settings.
@@ -405,6 +408,20 @@ In **Settings → Backups** and in each project's **Backups** tab.
 
 **When.** Once a day, every 12 hours or every 6 hours, starting at 03:00 in the VPS time zone, with
 the number of copies kept on the VPS and externally. **Back up now** at any time.
+
+**Progress.** While a backup runs, the project's tab and **Settings → Backups** show a bar with the
+phase (copying databases and files, compressing, uploading or checking the external copy), the bytes
+done ("1.2 GB of about 3.4 GB"), the speed and, when it can be predicted, how much time is left.
+
+**Database only.** In the project's **Backups** tab, next to **Back up now**, the **Database only**
+button makes a quick backup of just the selected databases, without volumes, files or code. Use it
+to save the database before changing it (a migration, a cleanup, an import) without waiting for the
+large volumes to be copied. The file has `-banco` in its name and the **Database only** badge in the
+history; it goes to external storage and is verified like the full backup, but it does not replace
+the scheduled full backup. The button only shows up with at least one database selected; if another
+backup is running, the request is queued. When restoring, the dialog comes with the most recent
+**full** backup selected; if you choose a **Database only** one, only the databases go back, and
+volumes, files and code stay as they are.
 
 **Test the backup restore in a disposable copy.** In the project's **Backups** tab, **on by
 default**, at most once a day. After the backup, the panel starts a **disposable container** with

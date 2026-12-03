@@ -46,12 +46,19 @@ import {
   DEFAULT_REMOTE_KEEP,
   MAX_BACKUP_KEEP,
   MAX_BACKUP_PASSWORD_LENGTH,
+  MAX_BACKUP_FILE_SEQ,
   MIN_BACKUP_PASSWORD_LENGTH,
+  backupFileName,
   backupFileStamp,
   backupFolderFor,
   backupPasswordStrength,
+  backupScopeFromFileName,
+  backupScopeOf,
   isValidBackupFileName,
+  orderBackupFiles,
   parseBackupFileStamp,
+  scopedRetentionVictims,
+  type BackupScope,
   type BackupApplyDefaultsResult,
   type BackupCatalog,
   type BackupDefaultsRequest,
@@ -135,6 +142,7 @@ import {
 } from "./backup-detect.js";
 import type { BackupDocker, ProjectContainer } from "./backup-docker.js";
 import { suggestPassphrase } from "./backup-passphrase.js";
+import { BackupProgressTracker, NO_PROGRESS, type BackupProgressTrackerOptions } from "./backup-progress.js";
 import { StorageError, type BackupStorage, type StoredObject } from "./backup-s3.js";
 import { currentSlot, isReminderDue, isRemoteStale, nextSlot, timezoneLabel } from "./backup-schedule.js";
 import { httpError } from "./http-error.js";
@@ -152,7 +160,8 @@ import { mailAuthError } from "./mail-auth-error.js";
 
 export interface Archiver {
   available(): Promise<boolean>;
-  create(archive: string, inputs: string[], opts: { password?: string | null }): Promise<void>;
+  /** `opts.onProgress`: porcentagem (0 a 100) da compactação, conforme o 7-Zip informa. */
+  create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }): Promise<void>;
   /** `signal`: interrompe na hora (o teste de restauração cancelado). Vale para os outros também. */
   test(archive: string, password: string | null, signal?: AbortSignal): Promise<void>;
   /** `only`: extrai só estes caminhos do arquivo. */
@@ -245,6 +254,11 @@ export interface BackupServiceOptions {
   tar?: LocalTar;
   /** Reinicia o painel (depois de restaurar o painel). */
   restartPanel?: () => void;
+  /**
+   * Progresso por bytes do backup em andamento (record.progress): intervalo mínimo entre atualizações (padrão
+   * 500 ms) e o cálculo da leitura (padrão nextBackupProgress do core; os testes trocam para simular erro).
+   */
+  progress?: Pick<BackupProgressTrackerOptions, "intervalMs" | "compute">;
   backupHour?: number;
   /** Prazo da consulta do roteiro ao armazenamento (backups de outro painel); padrão 5 s. Só ela: as operações de backup não mudam. */
   foreignCheckTimeoutMs?: number;
@@ -466,6 +480,11 @@ interface Manifest {
   projectId?: string;
   slug?: string;
   createdAt: string;
+  /**
+   * O que o backup leva: "full" (tudo o que está marcado) ou "database" (só os dumps dos bancos do projeto).
+   * Manifesto sem o campo (anterior a esta opção): completo; leia com backupScopeOf.
+   */
+  scope?: BackupScope;
   items: ManifestItem[];
 }
 
@@ -605,6 +624,13 @@ const REVEAL_WINDOW_MS = 15 * 60_000;
 const CHECK_FILE = `${BACKUP_ROOT_FOLDER}/_verificacao/senha.7z`;
 const MAX_EXTRA_FOLDERS = 20;
 
+/** O registro como vai para o disco: sem o progresso, que é só da memória. */
+function withoutProgress(r: BackupRecord): BackupRecord {
+  if (!("progress" in r)) return r;
+  const { progress: _progress, ...rest } = r;
+  return rest;
+}
+
 function formatBytes(n: number): string {
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1).replace(".", ",")} GB`;
   if (n >= 1024 ** 2) return `${Math.round(n / 1024 ** 2)} MB`;
@@ -623,31 +649,8 @@ async function sha256File(file: string): Promise<string> {
   return hash.digest("hex");
 }
 
-/**
- * O que a retenção apaga: as cópias além das `keep` mais novas (`files` em
- * ordem, da mais antiga para a mais nova) — menos a última cópia COMPLETA,
- * se nenhuma das que ficam for completa. Cópias incompletas seguidas nunca
- * levam embora a última completa.
- */
-export function retentionVictims(files: string[], keep: number, isComplete: (file: string) => boolean, protect?: string): string[] {
-  const victims = files.slice(0, Math.max(0, files.length - keep));
-  const candidates = (list: string[]): string[] => list.filter((f) => f !== protect);
-  if (files.slice(victims.length).some(isComplete)) return candidates(victims);
-  const lastComplete = [...victims].reverse().find(isComplete);
-  return candidates(lastComplete ? victims.filter((f) => f !== lastComplete) : victims);
-}
-
-/**
- * Do mais antigo ao mais novo. O nome tem a hora LOCAL (e muda com o fuso da
- * VPS) e o sufixo de colisão (`-2`) ordena ANTES do original como texto, então
- * o nome sozinho não serve: manda a data UTC que o painel registrou (`when`);
- * sem ela, a data do nome; no empate, o número do sufixo (sem sufixo = 1).
- */
-export function orderBackups(names: string[], when: (name: string) => number | null): string[] {
-  const time = (n: string): number => when(n) ?? parseBackupFileStamp(n)?.getTime() ?? 0;
-  const seq = (n: string): number => Number(/_\d{2}-\d{2}-(\d{1,3})\.7z$/.exec(n)?.[1] ?? 1);
-  return [...names].sort((a, b) => time(a) - time(b) || seq(a) - seq(b) || (a < b ? -1 : a > b ? 1 : 0));
-}
+// Retenção e ordem das cópias: scopedRetentionVictims e orderBackupFiles (@paas/core, backups.ts). Cada escopo
+// (completo e só do banco) conta à parte: um backup só do banco nunca faz apagar um completo.
 
 /** Temporários de gravação (atômica ou parcial): nunca entram no backup do painel. */
 const TEMP_FILE_RE = /\.(tmp|partial)$/;
@@ -660,7 +663,7 @@ const TEMP_FILE_RE = /\.(tmp|partial)$/;
  * copiar foi apagado de propósito (não faz parte do estado); arquivo que
  * existe e não pode ser lido faz o backup FALHAR, dizendo qual.
  */
-async function snapshotTree(src: string, dst: string, rel: string): Promise<void> {
+async function snapshotTree(src: string, dst: string, rel: string, onFile?: (bytes: number) => void): Promise<void> {
   let info;
   try {
     info = await lstat(src);
@@ -675,10 +678,11 @@ async function snapshotTree(src: string, dst: string, rel: string): Promise<void
       await mkdir(dst, { mode: info.mode & 0o777 });
       for (const name of await readdir(src)) {
         if (TEMP_FILE_RE.test(name)) continue;
-        await snapshotTree(path.join(src, name), path.join(dst, name), `${rel}/${name}`);
+        await snapshotTree(path.join(src, name), path.join(dst, name), `${rel}/${name}`, onFile);
       }
     } else if (info.isFile()) {
       await withFileLock(src, () => copyFile(src, dst));
+      onFile?.(info.size);
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -907,6 +911,7 @@ export class BackupService {
           r.finishedAt ??= new Date(this.now()).toISOString();
           interrupted = true;
         } else if (r.status === "running" || r.status === "queued") {
+          delete r.progress;
           r.status = "failed";
           r.error = "O painel reiniciou durante a operação. Faça de novo.";
           r.finishedAt ??= new Date(this.now()).toISOString();
@@ -993,7 +998,8 @@ export class BackupService {
     const run = this.writing.then(async () => {
       try {
         if (config) await this.writeJson(this.file, config);
-        if (history) await this.writeJson(this.historyFile, { entries: history });
+        // O progresso do backup em andamento é só da memória: nunca vai para o disco.
+        if (history) await this.writeJson(this.historyFile, { entries: history.map(withoutProgress) });
       } catch (err) {
         this.log(`Backups: não foi possível gravar no disco (${(err as Error).message}).`);
         throw err;
@@ -1220,7 +1226,7 @@ export class BackupService {
       frequencyHours: t.frequencyHours,
       localKeep: t.localKeep,
       remoteKeep: t.remoteKeep,
-      lastBackup: live ?? this.lastOf(id, (r) => r.operation === "backup"),
+      lastBackup: ((b) => (b ? BackupService.withScope(b) : null))(live ?? this.lastOf(id, (r) => r.operation === "backup")),
       lastSuccessAt: t.lastSuccessAt,
       lastRemoteVerifiedAt: t.lastRemoteVerifiedAt,
       nextRunAt: t.enabled && available && !pausedReason ? new Date(nextSlot(this.now(), t.frequencyHours, this.hour)).toISOString() : null,
@@ -1304,7 +1310,8 @@ export class BackupService {
     const settled = new Map<string, BackupRecord>();
     for (const r of [...this.history].reverse()) {
       // alvo que não existe mais (projeto apagado) nunca terá outro envio: o que ele deixou no histórico não conta
-      if (r.operation === "backup" && (r.remote === "verified" || r.remote === "failed") && r.target in this.config.targets && !settled.has(r.target)) settled.set(r.target, r);
+      // só o backup COMPLETO: um só do banco enviado com sucesso não esconde a falha de envio do completo
+      if (r.operation === "backup" && backupScopeOf(r) === "full" && (r.remote === "verified" || r.remote === "failed") && r.target in this.config.targets && !settled.has(r.target)) settled.set(r.target, r);
     }
     // o Map guarda os alvos do mais recente para o mais antigo: o primeiro que falhou é a falha mais recente
     // sem destino externo conectado, uma falha antiga não é mais "a última cópia externa falhou": a situação é "só na VPS"
@@ -1669,7 +1676,11 @@ export class BackupService {
         j &&
         j.record.target === record.target &&
         j.record.operation === record.operation &&
-        (record.operation === "backup" || record.operation === "restore_check" || (record.operation === "verify" && j.record.fileName === record.fileName)),
+        // backup: o mesmo escopo (um só do banco pedido com o completo na fila entra depois dele, e vice-versa:
+        // o agendado completo nunca se perde por causa de um só do banco)
+        ((record.operation === "backup" && backupScopeOf(j.record) === backupScopeOf(record)) ||
+          record.operation === "restore_check" ||
+          (record.operation === "verify" && j.record.fileName === record.fileName)),
     );
     if (dup) return dup.record;
     this.queue.push({ record, run });
@@ -1694,7 +1705,8 @@ export class BackupService {
       await job.run(r);
       if (r.status === "running") r.status = r.warnings.length > 0 || r.remote === "failed" || r.remote === "skipped" ? "warning" : "success";
     } catch (err) {
-      if (err instanceof NothingToBackup && r.trigger === "schedule") {
+      // Só o completo agendado desliga o automático: um só do banco sem banco para copiar é falha e não mexe na agenda.
+      if (err instanceof NothingToBackup && r.trigger === "schedule" && backupScopeOf(r) === "full") {
         // Agendado e sem nada para copiar: desliga o automático deste projeto,
         // avisa uma vez e registra como aviso (sem alarme de falha).
         r.status = "warning";
@@ -1709,10 +1721,17 @@ export class BackupService {
       }
     }
     for (const s of r.steps) if (s.status === "running") s.status = "done";
+    // Fim (com sucesso ou com falha): o progresso por bytes some do registro.
+    this.trackers.get(r)?.clear();
+    this.trackers.delete(r);
+    delete r.progress;
     r.finishedAt = new Date(this.now()).toISOString();
     if (r.status !== "failed" && r.trigger === "manual") {
       // Os dados do item voltaram (restauração) ou a pessoa fez o backup à mão: a agenda dele vale de novo.
-      if (r.operation === "restore" || r.operation === "backup") this.releaseHold(r.target);
+      // O backup só do banco (e a restauração dele) não solta a pausa: os volumes e as pastas não voltaram nem
+      // foram copiados, e soltar a agenda deixaria o completo automático rodar sobre eles.
+      const full = r.operation === "backup" ? backupScopeOf(r) === "full" : backupScopeFromFileName(r.fileName ?? "") !== "database";
+      if ((r.operation === "restore" || r.operation === "backup") && full) this.releaseHold(r.target);
     }
     if (r.operation === "backup" && r.status !== "failed" && r.target === "panel") delete this.target("panel").heldReason;
     if (r.operation === "backup" && (r.status === "failed" || r.remote === "failed")) {
@@ -1829,7 +1848,12 @@ export class BackupService {
     await this.ensureLoaded();
     const found = [this.running?.record, ...this.queue.map((j) => j.record), ...this.history].find((r) => r?.id === id);
     if (!found) throw httpError(404, "not_found", "Registro de backup não encontrado.");
-    return found;
+    return BackupService.withScope(found);
+  }
+
+  /** Registro de backup de antes da opção (sem `scope`): sai como completo. Os outros saem como estão. */
+  private static withScope(r: BackupRecord): BackupRecord {
+    return r.operation === "backup" && r.scope === undefined ? { ...r, scope: backupScopeOf(r) } : r;
   }
 
   /** Há algo DESTE item (`target`) rodando ou na fila, inclusive o teste de restauração que o backup enfileira. */
@@ -1920,20 +1944,60 @@ export class BackupService {
   // Pedidos de backup
   // -------------------------------------------------------------------------
 
-  /** "Fazer backup agora" (ou o agendador). */
-  async runNow(id: string, actor: string | null): Promise<BackupRecord> {
+  /**
+   * "Fazer backup agora" (ou o agendador). `scope` "database" = só os dumps dos bancos do projeto (sem volumes,
+   * pastas nem código): só para projetos com pelo menos um banco marcado. Ele não conta para a agenda nem para o
+   * aviso de atraso (ver finishArchive): o backup automático completo continua no horário dele.
+   */
+  async runNow(id: string, actor: string | null, scope: BackupScope = "full"): Promise<BackupRecord> {
     await this.ensureLoaded();
     const t = await this.resolveTarget(id);
+    if (scope === "database" && t.kind !== "project") {
+      throw httpError(400, "scope_not_supported", "O backup só do banco de dados existe só para projetos. O painel e o e-mail têm só o backup completo.");
+    }
     if (t.kind === "email" && !(await this.mailAvailable())) {
       throw httpError(409, "email_unavailable", "O servidor de e-mail ainda não foi criado nesta instalação.");
     }
     if (t.project && !t.project.lastDeployAt) {
       throw httpError(409, "not_deployed", "Faça o primeiro deploy do projeto antes do backup.");
     }
+    if (scope === "database") await this.requireDatabases(t.project!);
     const record = this.newRecord(id, t.name, "backup", actor ? "manual" : "schedule");
+    record.scope = scope;
     const queued = this.enqueue(record, (r) => this.runBackup(r, t.kind, t.folder, t.project));
-    if (actor && queued === record) this.audit("backups.run", `Backup de ${t.name} pedido (Fazer backup agora).`, actor, t.name);
+    if (actor && queued === record) {
+      this.audit("backups.run", `Backup ${scope === "database" ? "só do banco de dados " : ""}de ${t.name} pedido (Fazer backup agora).`, actor, t.name);
+    }
     return queued;
+  }
+
+  /**
+   * Backup só do banco: o projeto precisa ter pelo menos um banco marcado para o backup (a mesma escolha da aba
+   * Backups). Usa a última detecção guardada; sem nenhuma, com erro (o projeto estava parado quando ela rodou) ou
+   * sem banco nenhum, detecta agora. Detecção que falha: 409 `detection_failed` (nunca "sem banco"). Sem banco:
+   * 400 `no_databases`.
+   */
+  private async requireDatabases(project: Project): Promise<void> {
+    let detection: ProjectBackupDetection | undefined = this.config.detections[project.id];
+    if (!detection || detection.error || detection.databases.length === 0) {
+      detection = await this.detect(project).catch((err: unknown) => {
+        throw httpError(409, "detection_failed", reasonOf(err));
+      });
+      if (detection.error) throw httpError(409, "detection_failed", detection.error);
+      this.config.detections[project.id] = detection;
+    }
+    if (detection.databases.length === 0) {
+      throw httpError(400, "no_databases", "Este projeto não tem banco de dados que o painel reconheça: não há o que copiar num backup só do banco. Use o backup completo.");
+    }
+    if (this.chosenDatabases(project.id, detection).length === 0) {
+      throw httpError(400, "no_databases", "Nenhum banco de dados deste projeto está marcado para o backup. Marque pelo menos um na aba Backups do projeto ou use o backup completo.");
+    }
+  }
+
+  /** Bancos que entram no backup: a escolha da pessoa na aba Backups (ausente = o padrão de cada um). */
+  private chosenDatabases(projectId: string, detection: ProjectBackupDetection): ProjectBackupDetection["databases"] {
+    const t = this.target(projectTargetId(projectId));
+    return detection.databases.filter((d) => t.choices[d.id] ?? d.defaultSelected);
   }
 
   /**
@@ -1964,6 +2028,7 @@ export class BackupService {
     if (!(this.archiverOk ??= await this.opts.archiver.available())) {
       throw new BackupFailure("O 7-Zip não está instalado no container do painel. Atualize o painel (a imagem nova já traz o 7-Zip).");
     }
+    this.trackers.set(r, new BackupProgressTracker(r, { now: this.now, log: this.log, ...this.opts.progress }));
     const staging = await this.tempDir(kind);
     try {
       const content = path.join(staging, "conteudo");
@@ -1977,7 +2042,7 @@ export class BackupService {
         const hold: HoldRef = {};
         try {
           await this.holdProjectDuring(r, project!, hold, "Backup em andamento");
-          ({ inputs, manifest } = await this.collectProject(r, project!, content));
+          ({ inputs, manifest } = await this.collectProject(r, project!, content, backupScopeOf(r)));
         } finally {
           hold.release?.();
         }
@@ -1986,6 +2051,7 @@ export class BackupService {
         ({ inputs, manifest } = await this.collectPanel(r, staging));
         encryptedOnly = await this.collectCaddy(r, staging);
       }
+      manifest.scope = backupScopeOf(r);
       await writeFile(path.join(content, "manifesto.json"), JSON.stringify(manifest, null, 2) + "\n");
       await writeFile(path.join(content, "LEIA-ME.txt"), readme(manifest));
       inputs.push(path.join(content, "manifesto.json"), path.join(content, "LEIA-ME.txt"));
@@ -2081,26 +2147,37 @@ export class BackupService {
     });
   }
 
-  private async collectProject(r: BackupRecord, project: Project, content: string): Promise<{ inputs: string[]; manifest: Manifest }> {
+  /**
+   * Junta o que entra no backup do projeto. `scope` "database": SÓ os dumps dos bancos marcados; volumes, pastas
+   * adicionadas e código ficam de fora (o resto do caminho — compactar, cifrar, enviar, conferir — é o mesmo).
+   */
+  private async collectProject(r: BackupRecord, project: Project, content: string, scope: BackupScope = "full"): Promise<{ inputs: string[]; manifest: Manifest }> {
     const docker = this.opts.docker;
     const id = projectTargetId(project.id);
     const t = this.target(id);
-    this.step(r, "Conferir o que entra no backup");
+    const onlyDatabases = scope === "database";
+    this.step(r, onlyDatabases ? "Conferir os bancos de dados (backup só do banco)" : "Conferir o que entra no backup");
     const detection = await this.detect(project);
     this.config.detections[project.id] = detection;
     if (detection.error) throw new BackupFailure(detection.error);
     const chosen = (itemId: string, def: boolean) => t.choices[itemId] ?? def;
-    const dbs = detection.databases.filter((d) => chosen(d.id, d.defaultSelected));
-    const mounts = detection.mounts.filter((m) => !m.coveredByDump && chosen(m.id, m.defaultSelected));
+    const dbs = this.chosenDatabases(project.id, detection);
+    const chosenMounts = detection.mounts.filter((m) => !m.coveredByDump && chosen(m.id, m.defaultSelected));
+    const mounts = onlyDatabases ? [] : chosenMounts;
     // Pasta de dados de banco que o painel não reconheceu: copiar a quente não é backup de banco.
-    for (const m of mounts.filter((x) => x.suspectedDatabase)) {
+    for (const m of chosenMounts.filter((x) => x.suspectedDatabase)) {
       r.warnings.push(
-        `${m.service}: "${m.destination}" parece a pasta de dados de um banco ${BACKUP_ENGINE_LABELS[m.suspectedDatabase!]} que o painel não reconheceu. Ela foi copiada com o banco ligado, o que NÃO é um backup confiável do banco (a cópia pode não abrir). Este backup ficou incompleto e não substitui as cópias completas anteriores. Use uma imagem de banco reconhecida ou defina as variáveis do banco para o painel fazer o dump.`,
+        onlyDatabases
+          ? `${m.service}: "${m.destination}" parece a pasta de dados de um banco ${BACKUP_ENGINE_LABELS[m.suspectedDatabase!]} que o painel não reconheceu. Sem um dump, ela não entra no backup só do banco: este backup ficou incompleto. Use uma imagem de banco reconhecida ou defina as variáveis do banco para o painel fazer o dump.`
+          : `${m.service}: "${m.destination}" parece a pasta de dados de um banco ${BACKUP_ENGINE_LABELS[m.suspectedDatabase!]} que o painel não reconheceu. Ela foi copiada com o banco ligado, o que NÃO é um backup confiável do banco (a cópia pode não abrir). Este backup ficou incompleto e não substitui as cópias completas anteriores. Use uma imagem de banco reconhecida ou defina as variáveis do banco para o painel fazer o dump.`,
       );
       this.incomplete.add(r);
     }
-    const extras = t.extraFolders;
-    const withSource = detection.sourceFolder !== null && chosen("src", true);
+    const extras = onlyDatabases ? [] : t.extraFolders;
+    const withSource = !onlyDatabases && detection.sourceFolder !== null && chosen("src", true);
+    if (onlyDatabases && dbs.length === 0) {
+      throw new NothingToBackup("Nenhum banco de dados deste projeto está marcado para o backup: não há o que copiar no backup só do banco. Marque um banco na aba Backups do projeto ou use o backup completo.");
+    }
     if (dbs.length + mounts.length + extras.length + (withSource ? 1 : 0) === 0) {
       throw new NothingToBackup("Nada marcado para o backup. Marque pelo menos um item na aba Backups do projeto ou desligue o backup automático deste projeto.");
     }
@@ -2121,6 +2198,11 @@ export class BackupService {
       mounts.reduce((s, m) => s + (m.sizeBytes ?? 0), 0) +
       (withSource ? (detection.sourceFolder!.sizeBytes ?? 0) : 0);
     await this.ensureSpace(estimate, this.remoteFactor());
+    // Dump e cópias: o total é a estimativa da detecção (tamanho dos volumes dos bancos e dos marcados); o dump
+    // de um banco tem outro tamanho que o volume dele, então pode passar (totalEstimated). Zero = desconhecido.
+    const progress = this.progressOf(r);
+    progress.begin("dump", estimate, true);
+    const counted = { onBytes: (n: number) => progress.add(n) };
 
     const items: ManifestItem[] = [];
     // Nomes de arquivo dentro do .7z: a troca de caracteres ("a b" e "a/b"
@@ -2174,7 +2256,7 @@ export class BackupService {
             this.incomplete.add(r);
           }
           const file = unique("bancos", `${base}-redis`, ".tar");
-          await docker.copyOut(c.id, "/data", path.join(content, file));
+          await docker.copyOut(c.id, "/data", path.join(content, file), counted);
           items.push({ type: "database", service: db.service, engine: "redis", file, destination: "/data" });
         }
       }
@@ -2185,14 +2267,14 @@ export class BackupService {
         const c = need(m.service);
         const file = unique("volumes", itemFileName(m.service, m.destination), ".tar");
         await mkdir(path.join(content, "volumes"), { recursive: true });
-        await docker.copyOut(c.id, m.destination, path.join(content, file));
+        await docker.copyOut(c.id, m.destination, path.join(content, file), counted);
         items.push({ type: "mount", service: m.service, destination: m.destination, mountType: m.type, source: m.source, isFile: m.isFile, file });
       }
       for (const x of extras) {
         const c = need(x.service);
         const file = unique("pastas", itemFileName(x.service, x.path), ".tar");
         await mkdir(path.join(content, "pastas"), { recursive: true });
-        await docker.copyOut(c.id, x.path, path.join(content, file));
+        await docker.copyOut(c.id, x.path, path.join(content, file), counted);
         items.push({ type: "extra", service: x.service, destination: x.path, file });
       }
     }
@@ -2201,12 +2283,18 @@ export class BackupService {
       const src = detection.sourceFolder!.path;
       await mkdir(path.join(content, "codigo"), { recursive: true });
       await this.tar.create(path.dirname(src), path.basename(src), path.join(content, "codigo", "codigo.tar"));
+      // O tar do código roda fora do painel (sem fluxo para contar): os bytes entram de uma vez, no fim.
+      try {
+        progress.add((await stat(path.join(content, "codigo", "codigo.tar"))).size);
+      } catch {
+        /* sem o tamanho, o código não soma no progresso; o backup segue */
+      }
       items.push({ type: "source", destination: src, file: "codigo/codigo.tar" });
     }
     const inputs = ["bancos", "volumes", "pastas", "codigo"].map((d) => path.join(content, d)).filter((p) => existsSync(p));
     return {
       inputs,
-      manifest: { version: 1, kind: "project", name: project.name, projectId: project.id, slug: project.slug, createdAt: new Date(this.now()).toISOString(), items },
+      manifest: { version: 1, kind: "project", name: project.name, projectId: project.id, slug: project.slug, createdAt: new Date(this.now()).toISOString(), scope, items },
     };
   }
 
@@ -2231,14 +2319,14 @@ export class BackupService {
       namer.reserve(`bancos/${base}/_papeis.sql`);
       const item: ManifestItem = { type: "database", service: db.service, engine: "postgres", databases: [] };
       try {
-        await docker.execToFile(container, globals!.script, [], path.join(dir, "_papeis.sql"));
+        await docker.execToFile(container, globals!.script, [], path.join(dir, "_papeis.sql"), this.countBytes(r));
         item.globalsFile = `bancos/${base}/_papeis.sql`;
       } catch {
         r.warnings.push(`${db.service}: os papéis (usuários) do Postgres não foram copiados; os bancos foram.`);
       }
       for (const name of names) {
         const file = namer.unique(`bancos/${base}`, name.replace(/[^A-Za-z0-9._-]+/g, "_"), ".sql");
-        await this.dumpTo(container, one!.script, [name], path.join(content, file), db.service);
+        await this.dumpTo(r, container, one!.script, [name], path.join(content, file), db.service);
         item.databases!.push({ name, file });
       }
       return item;
@@ -2246,13 +2334,19 @@ export class BackupService {
     const [all] = dumpPlan(db.engine);
     const file = namer.unique("bancos", base, all!.ext ?? "");
     await mkdir(path.join(content, "bancos"), { recursive: true });
-    await this.dumpTo(container, all!.script, [], path.join(content, file), db.service);
+    await this.dumpTo(r, container, all!.script, [], path.join(content, file), db.service);
     return { type: "database", service: db.service, engine: db.engine, file };
   }
 
-  private async dumpTo(container: string, script: string, args: string[], out: string, service: string): Promise<void> {
+  /** Os bytes de um fluxo do backup somam no progresso dele (a cópia de segurança da restauração não mede). */
+  private countBytes(r: BackupRecord): { onBytes: (n: number) => void } {
+    const progress = this.progressOf(r);
+    return { onBytes: (n) => progress.add(n) };
+  }
+
+  private async dumpTo(r: BackupRecord, container: string, script: string, args: string[], out: string, service: string): Promise<void> {
     try {
-      await this.opts.docker.execToFile(container, script, args, out);
+      await this.opts.docker.execToFile(container, script, args, out, this.countBytes(r));
     } catch (err) {
       throw new BackupFailure(`O dump do banco "${service}" falhou: ${reasonOf(err)}`);
     }
@@ -2266,6 +2360,9 @@ export class BackupService {
     this.step(r, "Conferir o espaço em disco");
     const { sizes } = await docker.sizes([{ id: "mail", kind: "volume", source: mail.volume }]);
     await this.ensureSpace(sizes.mail ?? 0, this.remoteFactor());
+    // Total: o volume de dados do e-mail (a configuração e o webmail somam por cima: estimativa).
+    this.progressOf(r).begin("dump", sizes.mail ?? null, true);
+    const counted = this.countBytes(r);
     await mkdir(path.join(content, "email"), { recursive: true });
     const items: ManifestItem[] = [];
     // Cópia consistente: o Stalwart fica parado só durante a cópia (quem
@@ -2273,9 +2370,9 @@ export class BackupService {
     this.step(r, "Parar o e-mail por alguns segundos e copiar");
     if (state.running) await docker.stop(mail.container);
     try {
-      await docker.copyOut(mail.container, mail.dataPath, path.join(content, "email", "stalwart-data.tar"));
+      await docker.copyOut(mail.container, mail.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
       items.push({ type: "email", part: "stalwart-data", file: "email/stalwart-data.tar" });
-      await docker.copyOut(mail.container, mail.etcPath, path.join(content, "email", "stalwart-etc.tar"));
+      await docker.copyOut(mail.container, mail.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
       items.push({ type: "email", part: "stalwart-etc", file: "email/stalwart-etc.tar" });
     } finally {
       if (state.running) await docker.start(mail.container);
@@ -2283,7 +2380,7 @@ export class BackupService {
     const webmail = await docker.state(mail.webmailContainer);
     if (webmail.exists) {
       this.step(r, "Copiar o webmail");
-      await docker.copyOut(mail.webmailContainer, mail.webmailPath, path.join(content, "email", "webmail.tar"));
+      await docker.copyOut(mail.webmailContainer, mail.webmailPath, path.join(content, "email", "webmail.tar"), counted);
       items.push({ type: "email", part: "webmail", file: "email/webmail.tar" });
     }
     return {
@@ -2310,6 +2407,9 @@ export class BackupService {
     }
     await this.ensureSpace(size, this.remoteFactor());
     this.step(r, "Copiar o diretório de dados do painel");
+    // Total: o tamanho medido agora (os arquivos podem mudar até a cópia; os certificados do Caddy somam por cima).
+    const progress = this.progressOf(r);
+    progress.begin("dump", size, true);
     // O 7-Zip compacta uma cópia: com os arquivos em uso, um que some ou muda
     // no meio sai do .7z sem aviso (código 1 do 7-Zip, achado 3 da revisão).
     const copy = path.join(staging, "painel");
@@ -2317,7 +2417,7 @@ export class BackupService {
     const inputs: string[] = [];
     for (const p of live) {
       const name = path.basename(p);
-      await snapshotTree(p, path.join(copy, name), name);
+      await snapshotTree(p, path.join(copy, name), name, (n) => progress.add(n));
       // o que sumiu entre listar e copiar não entra (foi apagado de propósito)
       if (await lstat(path.join(copy, name)).catch(() => null)) inputs.push(path.join(copy, name));
     }
@@ -2354,7 +2454,7 @@ export class BackupService {
     const dir = path.join(staging, CADDY_ARCHIVE_DIR);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     try {
-      await this.opts.docker.copyOut(caddy.container, caddy.dataPath, path.join(dir, CADDY_ARCHIVE_FILE));
+      await this.opts.docker.copyOut(caddy.container, caddy.dataPath, path.join(dir, CADDY_ARCHIVE_FILE), this.countBytes(r));
     } catch (err) {
       await rm(dir, { recursive: true, force: true });
       r.warnings.push(
@@ -2374,6 +2474,31 @@ export class BackupService {
   /** Backups em andamento que ficaram incompletos (ver StoredCopyInfo.incomplete). */
   private readonly incomplete = new WeakSet<BackupRecord>();
 
+  /** Medidor de bytes de cada backup em andamento (record.progress). */
+  private readonly trackers = new WeakMap<BackupRecord, BackupProgressTracker>();
+
+  /** O medidor do registro; restauração, conferência e teste de restauração não medem (NO_PROGRESS). */
+  private progressOf(r: BackupRecord): Pick<BackupProgressTracker, "begin" | "add" | "set" | "clear"> {
+    return this.trackers.get(r) ?? NO_PROGRESS;
+  }
+
+  /**
+   * Tamanho das entradas do 7-Zip (o total da compactação). 0 = não deu para medir (o medidor trata como
+   * desconhecido): um arquivo que some no meio da medição nunca derruba o backup.
+   */
+  private async inputsSize(inputs: string[]): Promise<number> {
+    let total = 0;
+    try {
+      for (const p of inputs) {
+        const s = await lstat(p);
+        total += s.isDirectory() ? await dirSize(p) : s.size;
+      }
+    } catch {
+      return 0;
+    }
+    return total;
+  }
+
   /**
    * Nome que NENHUMA cópia conhecida usa: nem a pasta da VPS, nem o
    * armazenamento externo, nem o histórico deste alvo (M5). Sem isso, depois que
@@ -2381,7 +2506,7 @@ export class BackupService {
    * nome e o envio sobrescrevia a cópia externa antiga. Se o armazenamento não
    * responder à listagem, vale o resto — e o envio ainda confere antes de gravar.
    */
-  private async uniqueName(dir: string, folder: string, target: string): Promise<string> {
+  private async uniqueName(dir: string, folder: string, target: string, scope: BackupScope = "full"): Promise<string> {
     const used = new Set<string>();
     for (const f of await this.localFiles(folder)) used.add(f);
     for (const h of this.history) if (h.target === target && h.fileName) used.add(h.fileName);
@@ -2396,10 +2521,13 @@ export class BackupService {
         /* sem listagem: a conferência antes do envio ainda protege a cópia externa */
       }
     }
+    // AAAA-MM-DD_HH-MM[-N][-banco].7z (backupFileName, @paas/core): cada escopo tem a sua sequência de colisão.
     const stamp = backupFileStamp(new Date(this.now()));
-    let name = `${stamp}.7z`;
-    for (let i = 2; used.has(name) || existsSync(path.join(dir, name)); i++) name = `${stamp}-${i}.7z`;
-    return name;
+    for (let seq = 1; seq <= MAX_BACKUP_FILE_SEQ; seq++) {
+      const name = backupFileName(stamp, scope, seq);
+      if (!used.has(name) && !existsSync(path.join(dir, name))) return name;
+    }
+    throw new BackupFailure(`Já existem ${MAX_BACKUP_FILE_SEQ} backups deste item neste minuto. Tente de novo no próximo minuto.`);
   }
 
   /** Cópias da VPS do mais antigo ao mais novo (data registrada; sem ela, a do arquivo; sem ela, a do nome). */
@@ -2411,7 +2539,7 @@ export class BackupService {
       const at = recorded ? Date.parse(recorded) : (await stat(path.join(this.backupsDir, folder, n)).then((s) => s.mtimeMs).catch(() => NaN));
       if (!Number.isNaN(at)) when.set(n, at);
     }
-    return orderBackups(names, (n) => when.get(n) ?? null);
+    return orderBackupFiles(names, (n) => when.get(n) ?? null);
   }
 
   private async localFiles(folder: string): Promise<string[]> {
@@ -2426,12 +2554,31 @@ export class BackupService {
     const t = this.target(r.target);
     const complete = !this.incomplete.has(r);
     const mark: StoredCopyInfo = complete ? {} : { incomplete: true };
+    const scope = backupScopeOf(r);
+    // Só o backup COMPLETO conta para a agenda e para os avisos (último sucesso, última cópia externa conferida e
+    // enviada, aviso de atraso): o só do banco não adia o completo automático nem cala o backup_stale.
+    const counts = scope === "full";
     this.step(r, "Compactar (.7z)");
     const localDir = path.join(this.backupsDir, folder);
     await mkdir(localDir, { recursive: true });
-    const name = await this.uniqueName(localDir, folder, r.target);
+    const name = await this.uniqueName(localDir, folder, r.target, scope);
     const plain = path.join(staging, "local.7z");
-    await this.opts.archiver.create(plain, inputs, {});
+    const progress = this.progressOf(r);
+    // Compactação: o 7-Zip diz a porcentagem dos bytes de entrada; o total é o tamanho das entradas.
+    const compress = async (archive: string, from: string[], password: string | null): Promise<void> => {
+      const total = await this.inputsSize(from);
+      progress.begin("compress", total, false);
+      // A maior porcentagem vista na fase: uma leitura menor (o 7-Zip reescrevendo a linha) nunca faz a barra voltar.
+      let best = 0;
+      await this.opts.archiver.create(archive, from, {
+        ...(password ? { password } : {}),
+        onProgress: (percent) => {
+          best = Math.max(best, percent);
+          progress.set(Math.round((total * best) / 100));
+        },
+      });
+    };
+    await compress(plain, inputs, null);
     const localPath = path.join(localDir, name);
     await rename(plain, localPath);
     r.fileName = name;
@@ -2440,11 +2587,11 @@ export class BackupService {
     // Hash e tamanho guardados: o "Conferir" compara com eles depois.
     const createdAt = new Date(this.now()).toISOString();
     this.copyInfo(folder, name, "local", { createdAt, sha256: await sha256File(localPath), size: r.sizeBytes, ...mark });
-    if (complete) t.lastSuccessAt = new Date(this.now()).toISOString();
-    // Cópias na VPS além das N mais recentes (nunca a última completa).
-    // (nunca a recém-criada, qualquer que seja a ordem dos nomes)
+    if (complete && counts) t.lastSuccessAt = new Date(this.now()).toISOString();
+    // Cópias na VPS além das N mais recentes DE CADA ESCOPO (nunca a última completa; um só do banco nunca apaga
+    // um completo). Nunca a recém-criada, qualquer que seja a ordem dos nomes.
     const local = await this.orderedLocalFiles(folder);
-    for (const old of retentionVictims(local, t.localKeep, (f) => !this.config.checks[BackupService.checkKey(folder, f)]?.local?.incomplete, name)) {
+    for (const old of scopedRetentionVictims(local, t.localKeep, (f) => !this.config.checks[BackupService.checkKey(folder, f)]?.local?.incomplete, name)) {
       await rm(path.join(localDir, old), { force: true });
       this.dropCopy(folder, old, "local");
     }
@@ -2467,7 +2614,7 @@ export class BackupService {
       if (encrypt) {
         // A cópia externa é um SEGUNDO .7z, cifrado (nomes inclusive): a da VPS fica sem senha.
         upload = path.join(staging, "externo.7z");
-        await this.opts.archiver.create(upload, [...inputs, ...encryptedOnly], { password: pw });
+        await compress(upload, [...inputs, ...encryptedOnly], pw);
       }
       const hash = await sha256File(upload);
       const uploadSize = (await stat(upload)).size;
@@ -2475,12 +2622,15 @@ export class BackupService {
       if ((await storage.list(key)).some((o) => o.key === key)) {
         throw new BackupFailure(`Já existe uma cópia externa com o nome ${name}. O envio foi recusado para não sobrescrevê-la.`);
       }
-      await storage.upload(key, upload);
+      progress.begin("upload", uploadSize, false);
+      await storage.upload(key, upload, { onBytes: (sent) => progress.set(sent) });
       this.copyInfo(folder, name, "remote", { createdAt, sha256: hash, size: uploadSize, encrypted: encrypt, ...mark });
       r.remote = "uploaded";
       this.step(r, "Conferir a cópia externa (baixar e abrir)");
       const back = path.join(staging, "conferencia.7z");
-      await storage.download(key, back);
+      // Conferência: os bytes baixados de volta (o hash e o teste do 7-Zip que vêm depois não têm contagem).
+      progress.begin("verify", uploadSize, false);
+      await storage.download(key, back, { onBytes: (n) => progress.add(n) });
       if ((await sha256File(back)) !== hash) {
         throw new BackupFailure("A cópia baixada de volta não bate com a enviada (hash diferente). Nada foi apagado.");
       }
@@ -2488,16 +2638,19 @@ export class BackupService {
       await rm(back, { force: true });
       if (encrypt) await rm(upload, { force: true });
       r.remote = "verified";
-      t.lastRemoteVerifiedAt = new Date(this.now()).toISOString();
-      if (complete) t.lastRemoteSentAt = t.lastRemoteVerifiedAt;
+      const verifiedAt = new Date(this.now()).toISOString();
+      if (counts) {
+        t.lastRemoteVerifiedAt = verifiedAt;
+        if (complete) t.lastRemoteSentAt = verifiedAt;
+        t.lastStaleNoticeAt = null;
+      }
       // A conferência automática depois do envio também conta como "conferido em".
-      this.copyInfo(folder, name, "remote", { check: { status: "ok", at: t.lastRemoteVerifiedAt, reason: null } });
-      t.lastStaleNoticeAt = null;
+      this.copyInfo(folder, name, "remote", { check: { status: "ok", at: verifiedAt, reason: null } });
       this.step(r, "Apagar os backups externos mais antigos");
       const prefix = `${BACKUP_ROOT_FOLDER}/${folder}/`;
       const listed = (await storage.list(prefix)).filter((o) => isValidBackupFileName(o.key.slice(prefix.length)));
       const modified = new Map(listed.map((o) => [o.key.slice(prefix.length), o.lastModified ? Date.parse(o.lastModified) : NaN]));
-      const remote = orderBackups(
+      const remote = orderBackupFiles(
         listed.map((o) => o.key.slice(prefix.length)),
         (f) => {
           const recorded = this.config.checks[BackupService.checkKey(folder, f)]?.remote?.createdAt;
@@ -2505,7 +2658,7 @@ export class BackupService {
           return Number.isNaN(at) ? null : at;
         },
       );
-      for (const old of retentionVictims(remote, t.remoteKeep, (f) => !this.config.checks[BackupService.checkKey(folder, f)]?.remote?.incomplete, name)) {
+      for (const old of scopedRetentionVictims(remote, t.remoteKeep, (f) => !this.config.checks[BackupService.checkKey(folder, f)]?.remote?.incomplete, name)) {
         await storage.remove(`${prefix}${old}`);
         this.dropCopy(folder, old, "remote");
       }
@@ -2550,12 +2703,15 @@ export class BackupService {
   /** Histórico com a situação de cada cópia (existe na VPS? última conferência). */
   private decorate(records: BackupRecord[], projects: Project[]): BackupRecord[] {
     return records.map((r) => {
-      if (r.operation !== "backup" || !r.fileName) return r;
+      if (r.operation !== "backup") return r;
+      // Registro de antes da opção (sem o campo): completo.
+      const scoped = BackupService.withScope(r);
+      if (!r.fileName) return scoped;
       const folder = this.folderOf(r.target, projects);
-      if (!folder) return r;
+      if (!folder) return scoped;
       const entry = this.config.checks[BackupService.checkKey(folder, r.fileName)];
       return {
-        ...r,
+        ...scoped,
         localExists: r.local && existsSync(path.join(this.backupsDir, folder, r.fileName)),
         localCheck: entry?.local?.check ?? null,
         remoteCheck: entry?.remote?.check ?? null,
@@ -2777,11 +2933,30 @@ export class BackupService {
     return this.pointsFor(folder);
   }
 
+  /** Um ponto de restauração: a data e o escopo saem do nome (`-banco` = só o banco; sem o sufixo = completo). */
+  private static point(name: string, sizeBytes: number | null, local: boolean): BackupPoint {
+    return { fileName: name, at: parseBackupFileStamp(name)!.toISOString(), sizeBytes, local, remote: !local, scope: backupScopeFromFileName(name) ?? "full" };
+  }
+
+  /** Pontos do mais novo ao mais antigo (data registrada; sem ela, a do nome; no empate, o número de colisão). */
+  private sortPoints(folder: string, points: BackupPoint[]): BackupPoint[] {
+    const when = (n: string): number | null => {
+      const entry = this.config.checks[BackupService.checkKey(folder, n)];
+      const recorded = entry?.local?.createdAt ?? entry?.remote?.createdAt;
+      const at = recorded ? Date.parse(recorded) : NaN;
+      return Number.isNaN(at) ? null : at;
+    };
+    const byName = new Map(points.map((p) => [p.fileName, p]));
+    return orderBackupFiles([...byName.keys()], when)
+      .reverse()
+      .map((n) => byName.get(n)!);
+  }
+
   private async pointsFor(folder: string): Promise<BackupPoint[]> {
     const map = new Map<string, BackupPoint>();
     for (const name of await this.localFiles(folder)) {
       const s = await stat(path.join(this.backupsDir, folder, name));
-      map.set(name, { fileName: name, at: parseBackupFileStamp(name)!.toISOString(), sizeBytes: s.size, local: true, remote: false });
+      map.set(name, BackupService.point(name, s.size, true));
     }
     const storage = this.storage();
     if (storage) {
@@ -2797,10 +2972,10 @@ export class BackupService {
         if (!isValidBackupFileName(name)) continue;
         const cur = map.get(name);
         if (cur) cur.remote = true;
-        else map.set(name, { fileName: name, at: parseBackupFileStamp(name)!.toISOString(), sizeBytes: o.size, local: false, remote: true });
+        else map.set(name, BackupService.point(name, o.size, false));
       }
     }
-    return [...map.values()].sort((a, b) => b.fileName.localeCompare(a.fileName));
+    return this.sortPoints(folder, [...map.values()]);
   }
 
   /** "Restaurar de outro servidor": o que existe no armazenamento conectado. */
@@ -3120,6 +3295,18 @@ export class BackupService {
 
   private async restoreProject(r: BackupRecord, project: Project, manifest: Manifest, content: string, redeploy: boolean, hold: HoldRef = {}): Promise<void> {
     const docker = this.opts.docker;
+    // Backup só do banco (pelo manifesto OU pelo nome `-banco`): restaura SÓ os bancos. Volumes, pastas e código
+    // nunca são tocados, mesmo que o manifesto (que está dentro do arquivo e pode ter sido trocado) cite algum.
+    if (backupScopeOf(manifest) === "database" || backupScopeFromFileName(r.fileName ?? "") === "database") {
+      const other = manifest.items.filter((i) => i.type !== "database");
+      if (other.length > 0) {
+        r.warnings.push(
+          `Backup só do banco de dados: ${other.length} item(ns) que não são banco (${other.map((i) => i.file ?? i.type).join(", ").slice(0, 200)}) foram ignorados. Volumes, pastas e código não foram tocados.`,
+        );
+      }
+      manifest = { ...manifest, items: manifest.items.filter((i) => i.type === "database") };
+      this.step(r, "Backup só do banco: restaurar só os bancos de dados (volumes, pastas e código ficam como estão)");
+    }
     let containers = await docker.projectContainers(project.slug);
     let sourceFirst = false;
     if (containers.length === 0) {
@@ -3961,9 +4148,9 @@ export class BackupService {
     } catch {
       const local: BackupPoint[] = [];
       for (const name of await this.localFiles(folder)) {
-        local.push({ fileName: name, at: parseBackupFileStamp(name)!.toISOString(), sizeBytes: (await stat(path.join(this.backupsDir, folder, name))).size, local: true, remote: false });
+        local.push(BackupService.point(name, (await stat(path.join(this.backupsDir, folder, name))).size, true));
       }
-      points = local.sort((a, b) => b.fileName.localeCompare(a.fileName));
+      points = this.sortPoints(folder, local);
     }
     for (const p of points) {
       const entry = this.config.checks[BackupService.checkKey(folder, p.fileName)];
@@ -4495,6 +4682,13 @@ function readme(m: Manifest): string {
       "Restaurar sem o painel: pare o container paas-stalwart e extraia stalwart-data.tar no volume paas_stalwart_data.",
     );
   } else {
+    if (backupScopeOf(m) === "database") {
+      lines.push(
+        "Backup SÓ DO BANCO DE DADOS: este arquivo tem só os dumps dos bancos do projeto. Volumes, pastas adicionadas",
+        "e código ficaram de fora (estão nos backups completos, os arquivos sem -banco no nome).",
+        "",
+      );
+    }
     lines.push("Conteúdo:");
     for (const i of m.items) {
       if (i.type === "database" && i.engine === "postgres") {

@@ -66,6 +66,7 @@ variável (ele não chama nem `docker info` para decidir). No servidor, o arquiv
 | `apps/server/tests/terminal-service-pty.docker-real.test.ts` | o terminal com PTY de verdade (`docker exec` com Tty) |
 | `packages/deploy/tests/compose-hostil.docker-real.test.ts` | compose hostis pelo `docker compose config` |
 | `packages/deploy/tests/compose-override.docker-real.test.ts` | o `paas.override.yml` aceito pelo `docker compose config` |
+| `packages/deploy/tests/troca-sem-queda.docker-real.test.ts` | a troca sem queda medida com Caddy e app reais (~20 req/s pelo Caddy): 0 falhas em 4 reloads seguidos e no `performSwap` do v1 para o v2, com versões que só avançam; a linha de base sem troca (para e sobe) tem de mostrar a página "Atualizando", e toda falha dela tem de ser essa página (503). Imprime os números de cada cenário. O cliente repete UMA vez, numa conexão nova, a requisição cuja conexão keep-alive reaproveitada caiu antes da resposta (o reload do Caddy fecha as conexões paradas), como um navegador ([Node.js `request.reusedSocket`](https://nodejs.org/api/http.html#requestreusedsocket), [RFC 9112 §9.3.1](https://www.rfc-editor.org/rfc/rfc9112#section-9.3.1), [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)); as repetições são contadas à parte, e uma repetição que falha, ou um erro numa conexão nova, é falha |
 | `packages/security/tests/phase*.docker-real.test.ts` | as fases do hardening num Ubuntu 24.04 em container |
 | `packages/mailer/tests/sender-policy.docker-real.test.ts` | a regra do remetente (From/Sender igual ao `MAIL FROM`) num Stalwart real com o `config.toml` do painel: o script compila e cada resposta SMTP |
 
@@ -84,8 +85,9 @@ pnpm test:docker-real    # cada pacote roda só os *.docker-real.test.ts, com PA
 O job `ci` roda a suíte com a barreira (`pnpm test:coverage`, com `PAAS_TEST_DOCKER_LOG` definido) e reprova se o
 registro não terminar vazio (o passo lista cada tentativa e o teste que a fez). Depois, num passo separado, baixa o
 `postgres:16-alpine` (a validação do backup nunca baixa imagem), a imagem do Stalwart (lida de `STALWART_IMAGE_REF` em
-`packages/core/src/images.ts`) e a `node:22-alpine` (a regra do remetente sobe um Stalwart real) e roda
-`pnpm test:docker-real`. O CI
+`packages/core/src/images.ts`) e a `node:22-alpine` (a regra do remetente sobe um Stalwart real), e as imagens do Caddy
+(`CADDY_IMAGE`) e do Node padrão fixado por digest (`NODE_SERVER_IMAGES`) que a medição da troca sem queda usa, também
+lidas de `packages/core/src/images.ts`; então roda `pnpm test:docker-real`. O CI
 pode ligar a variável porque cada job do GitHub Actions roda numa máquina virtual nova
 ([About GitHub-hosted runners](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners): "each
 GitHub-hosted runner is a new virtual machine (VM) hosted by GitHub"), sem dado de ninguém, e a imagem

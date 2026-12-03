@@ -145,7 +145,40 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   publicada e conflito com as portas 80/443); na linha 203, a frase sobre o token precisa da
   ressalva "fora da instalação"; em `SECURITY.md:214`, a linha ficou longa.
 
+### Tarefas despachadas e integradas em 2026-12-02 (continuação)
+
+- **A3 concluída:** `feat/backup-so-banco-tela` integrada na `dev` em 2026-12-02 (aprovada em `a09487f6`, ciclo 2; merge `4c31262c7e84128bde29e52c85bb6694ef5f5c4e`); fora da `sandbox` e da `main`. A **A4** (docs do site) está coberta pela própria A3, que atualizou o guia de funcionalidades e o "Restaurar de outro servidor", em pt-br e en. **Parte B:** B1 + B2 concluídas (ver abaixo); a B3 (tela da barra de progresso) foi despachada.
+- `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público) em andamento.
+- `test/troca-sem-queda-docker-real`: integrada na `dev` (aprovada em `21e58192`, ciclo 3; merge
+  `1abf905f7a1a39653aec4c4b49ee7963486dc514`); fora da `sandbox` e da `main`. Medição: com a troca ligada, 0 falhas e no máximo cerca de
+  60 a 140 ms sem resposta; sem a troca, de 6 a 14 s de "Atualizando".
+- `chore/medidor-de-queda`: integrada na `dev` (aprovada em `77e1fb66`, ciclo 3; merge `0faa70ebef68ffdaac0841811f9fe12991381d56`). O medidor está pronto para a validação na sandbox.
+
+- **B1 + B2 concluídas:** `feat/backup-progresso-servico` integrada na `dev` em 2026-12-02 (aprovada
+  em `f2db9f5e`, ciclo 2; merge `b5c1f385f6953e27fc29e864917c192f51c99770`); fora da `sandbox` e da `main`. **B3 concluída:** `feat/backup-progresso-tela` integrada na `dev` em 2026-12-03 (aprovada em
+  `3cd292d2`, ciclo 2; merge `54a84ed973661bc905ed987118cbc67eadf6db66`). **Parte B (progresso do backup) fechada na `dev`**; fora da
+  `sandbox` e da `main`.
+
 ### Tarefas pequenas pendentes
+
+- **B3, pendências pequenas:** (1) levar para `apps/web/tests/backup-progress.test.tsx` o caso "backup
+  novo começa com o contador de falhas zerado"; (2) no servidor, zerar o medidor ao entrar em "Cifrar
+  e enviar", para não mostrar por instantes os 100% da primeira compactação; (3) avaliar se os bytes
+  em base 1024 devem aparecer como MiB/GiB, para ficar coerente com o resto do painel; (4) olhar a
+  barra num navegador real na sandbox.
+
+- **Cobertura do server:** a cobertura de funções do `apps/server` está em 98,05%, só 0,05 ponto
+  acima do mínimo de 98%; avisar as próximas tarefas do server (adicionar testes ao tocar em código).
+
+- **A3, sugestões do revisor:** (1) o `setTimeout` do `CopyButton` (e do `mail/CopyButton.tsx`, se for
+  igual) não é cancelado quando o componente sai da tela, o que causa a instabilidade do
+  `project-proxy-card.test.tsx`; (2) em `ProjectBackupsCard.tsx:205-209`, o comentário de `runBackup`
+  está em cima de `detectFromRun`; (3) o aviso "Detecção atualizada." pode aparecer nos dois lugares.
+
+- **Medidor de queda (`scripts/processo/medir-queda.sh`):** (1) quando a requisição pendente no fim
+  fica abaixo do limite de travado, o tempo desde a última 2xx não entra no maior intervalo do
+  resumo; mostrar esse trecho como "em andamento no fim". (2) Dar mais folga ao `-d` do teste do
+  `--limite-travado 0.5`, por exemplo 3,4 s.
 
 - **`-p` nos comandos de túnel:** em `scripts/show-token.sh` e em `apps/web/src/lib/terminal-info.ts`,
   reaproveitando a escolha de porta do instalador. Junto, duas sugestões do revisor: (a) em
@@ -163,6 +196,17 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   `init: true` no compose; o `NODE_BUILD_IMAGE` está com o digest antigo.
 - **Nota do CHANGELOG da v0.2.0:** a imagem não traz mais npm, npx, corepack, pnpm nem yarn.
 
+- **A2 concluída:** `feat/backup-so-banco-servico` integrada na `dev` em 2026-12-02 (reprovada no ciclo 1, aprovada no ciclo 2 em `d6d6f63d`; merge `910d9127c5e72b1f09c29ffd4112ef9e879169cb`); fora da `sandbox` e da `main`. 
+- **Dockerfile com a Porta trocada** (`fix/dockerfile-guarda-anterior`): integrada na `dev` em
+  2026-12-02 (aprovada em `3df4ff49`, ciclo 2; merge `eeb04f26ddf99fd54bd36aa96fa3cf5d0f59578e`). Pendência que ficou: se o deploy
+  reprova, a versão anterior volta na porta antiga, mas o Caddy aponta para a nova, e o aviso "segue
+  no ar" fica falso.
+- **Restauração com manifesto forjado** (item `database` com motor `redis`): grava em `/data` de um
+  serviço que não foi conferido na detecção. É anterior à A2.
+- **A3:** mostrar o botão só quando a detecção guardada tiver banco; em "Restaurar de outro servidor", não deixar um `-banco` como escolha padrão. A tela deve preferir um backup completo em "Restaurar de outro servidor" (`points[0]` pode
+  ser `-banco`).
+- **Teste `env-clear-import` ("mais de 1000 variáveis"):** dar um prazo próprio ou deixá-lo mais leve
+  (estoura o tempo com a máquina carregada).
 - **Pendência do A2:** trocar a leitura do número de colisão em `backup-service.ts` (~648), que não
   reconhece `-2-banco`, e atualizar `comoFuncionaSistema/backups/index.json` (~128).
 
