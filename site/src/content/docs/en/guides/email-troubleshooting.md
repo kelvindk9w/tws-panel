@@ -142,8 +142,11 @@ cannot go on.
 
 If the switch cannot be done, the page shows the reason and what to do. Without disk space, or when the new version
 cannot be downloaded, the server stays on the previous version, working, and the panel tries again later. If the copy
-or the container swap fails before the old server is removed, the partial copy is discarded and the old server runs
-again. The mail backup keeps working while the server is on the previous version. The panel never deletes the copy;
+fails, the partial copy is discarded and the old server runs again. If the copy finished and what failed was the
+container swap (before the old server was removed), the complete copy is kept and the old server runs again. With the
+server stopped, **Start server** always leaves it running: if the switch cannot be done, it starts on the previous
+version and the page says the update is still pending, with the reason. The mail backup keeps working while the
+server is on the previous version. The panel never deletes the copy;
 after a few days with mail working, you can remove it to free space:
 
 ```bash

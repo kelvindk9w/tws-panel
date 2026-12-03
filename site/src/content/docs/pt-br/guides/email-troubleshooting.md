@@ -143,9 +143,12 @@ Se o painel ou a VPS reiniciar no meio, o painel continua a troca sozinho na sin
 versão anterior se ela não puder seguir.
 
 Se a troca não puder ser feita, a página diz o motivo e o que fazer. Sem espaço em disco ou sem conseguir baixar a
-versão nova, o servidor continua na versão anterior, funcionando, e o painel tenta de novo depois. Se a cópia ou a
-troca do container falhar antes de remover o servidor antigo, a cópia parcial é descartada e o servidor antigo volta a
-rodar. O backup do e-mail continua funcionando enquanto o servidor estiver na versão anterior. A cópia nunca é apagada
+versão nova, o servidor continua na versão anterior, funcionando, e o painel tenta de novo depois. Se a cópia falhar,
+a cópia parcial é descartada e o servidor antigo volta a rodar. Se a cópia ficou pronta e o que falhou foi a troca do
+container (antes de remover o servidor antigo), a cópia completa fica guardada e o servidor antigo volta a rodar. Com
+o servidor parado, **Iniciar servidor** sempre o deixa ligado: se a troca não puder ser feita, ele sobe na versão
+anterior e a página diz que a atualização segue pendente, com o motivo. O backup do e-mail continua funcionando
+enquanto o servidor estiver na versão anterior. A cópia nunca é apagada
 pelo painel; depois de alguns dias com o e-mail funcionando, você pode removê-la para liberar espaço:
 
 ```bash
