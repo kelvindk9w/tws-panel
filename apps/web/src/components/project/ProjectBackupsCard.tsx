@@ -31,6 +31,7 @@ import {
 } from "@/components/backups/backup-ui";
 import { cn } from "@/lib/utils";
 import { UploadRestoreDialog } from "@/components/backups/UploadRestoreDialog";
+import { BackupProgressBar, isRunningBackup, useBackupProgressPoll, withLiveRecord } from "@/components/backups/BackupProgress";
 import { RestoreCheckCard } from "@/components/project/RestoreCheckCard";
 import { AlertTriangle, Database, FolderPlus, HardDrive, Loader2, Mail, RefreshCw, RotateCcw, Trash2, Upload } from "lucide-react";
 
@@ -141,11 +142,25 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
   const running = last !== null && (last.status === "running" || last.status === "queued");
   // conferências também entram na fila: acompanha enquanto houver algo andando
   const active = running || Boolean(view?.history.some((r) => r.status === "running" || r.status === "queued")) || view?.restoreCheck?.last?.status === "running";
+  // Backup rodando: a barra consulta só o registro dele a cada 1,5 s e, quando ele termina, recarrega a aba uma vez.
+  const liveId = (isRunningBackup(last) ? last : view?.history.find(isRunningBackup))?.id ?? null;
+  const onLive = useCallback((fresh: BackupRecord) => {
+    setView((v) =>
+      v && {
+        ...v,
+        target: { ...v.target, lastBackup: withLiveRecord(v.target.lastBackup, fresh) },
+        history: v.history.map((r) => withLiveRecord(r, fresh)),
+      },
+    );
+  }, []);
+  useBackupProgressPoll(liveId, onLive, load);
+  // O resto (fila, conferência, teste de restauração) segue a consulta da aba inteira a cada 3 s.
+  const watchingLive = liveId !== null;
   useEffect(() => {
-    if (!active) return;
+    if (!active || watchingLive) return;
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
-  }, [active, load]);
+  }, [active, watchingLive, load]);
 
   if (loadError) {
     return (
@@ -599,6 +614,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
             )}
             {view.target.lastRemoteVerifiedAt && <Badge variant="success">{t("backups.project.remoteVerifiedAt", { when: when(view.target.lastRemoteVerifiedAt) })}</Badge>}
           </div>
+          <BackupProgressBar record={last} className="-mt-1" />
           {lastIsDatabase && (
             <p data-testid="project-last-full" className="-mt-2 text-muted-foreground">
               {fullAt ? t("backups.project.lastFull", { when: when(fullAt) }) : t("backups.project.lastFullNone")}
