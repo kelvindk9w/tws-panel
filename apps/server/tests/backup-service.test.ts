@@ -5614,6 +5614,26 @@ describe("escolher os bancos de cada servidor", () => {
       expect(points[0]).toMatchObject({ fileName: r2.fileName, excludedDatabases: [{ service: "db", names: ["dados_publicos"] }] });
     });
 
+    it("espaço em disco: o banco desmarcado não conta na conta de espaço (só os que entram)", async () => {
+      // o volume de dados do Postgres tem 11 GB (quase tudo do dados_publicos); a VPS tem 20 GB livres de 100 GB
+      docker.sizes = async (items: Array<{ id: string }>) => ({
+        sizes: Object.fromEntries(items.map((i) => [i.id, i.id === "mnt:db:/var/lib/postgresql/data" ? 11 * GB : 1000])),
+        files: new Set<string>(),
+      });
+      free = 20 * GB;
+      const sem = await scheduled();
+      expect(sem.status).toBe("failed");
+      expect(sem.error).toMatch(/espaço/i);
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      now += 24 * H;
+      const com = await scheduled();
+      expect(com.status).toBe("success");
+      // tamanho desconhecido de algum banco: volta à conta pelo volume inteiro (como antes)
+      docker.pgDatabases = [{ name: "app", size: null }, { name: "dados_publicos", size: 11 * GB }];
+      now += 24 * H;
+      expect((await scheduled()).status).toBe("failed");
+    });
+
     it("um banco criado depois de salva a escolha entra sozinho", async () => {
       await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
       docker.pgDatabases = ["app", "dados_publicos", "relatorios"];
@@ -5749,6 +5769,28 @@ describe("escolher os bancos de cada servidor", () => {
       expect(dumpedDatabases()).toEqual(["app"]);
       expect(done.steps.map((s) => s.label)).toContain("Este backup não tem db/dados_publicos (ficaram de fora por escolha quando ele foi feito): esses bancos não são tocados");
       expect(done.excludedDatabases).toEqual([{ service: "db", names: ["dados_publicos"] }]);
+    });
+
+    it("espaço da cópia de segurança: conta só os bancos que o backup traz (o de fora não é copiado)", async () => {
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": ["dados_publicos"] } }, "admin");
+      const b = await scheduled();
+      docker.sizes = async (items: Array<{ id: string }>) => ({
+        sizes: Object.fromEntries(items.map((i) => [i.id, i.id === "mnt:db:/var/lib/postgresql/data" ? 11 * GB : 1000])),
+        files: new Set<string>(),
+      });
+      free = 12 * GB;
+      const r = await service.restore(P1, { fileName: b.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r.id)).status).toBe("success");
+      // backup com o servidor inteiro: a conta é pelo volume (11 GB), e 12 GB livres de 100 GB não bastam
+      await service.updateTarget(P1, { excludedDatabases: { "db:db": [] } }, "admin");
+      now += 24 * H;
+      free = 50 * GB;
+      const inteiro = await scheduled();
+      free = 12 * GB;
+      const r2 = await service.restore(P1, { fileName: inteiro.fileName!, source: "local", confirm: "Loja" }, "admin");
+      await service.idle();
+      expect((await service.record(r2.id)).error).toMatch(/A restauração NÃO começou[\s\S]*Espaço em disco insuficiente/);
     });
 
     it("backup de outro servidor (a cópia externa sem registro aqui) também avisa ao ler o manifesto", async () => {

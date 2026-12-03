@@ -709,6 +709,11 @@ function restoredDatabaseNames(manifest: Manifest, service: string): Set<string>
   return items.length > 0 ? names : null;
 }
 
+/** O backup deixou bancos de fora por escolha (a cópia de segurança vai levar só uma parte de algum servidor). */
+function restoresSubset(manifest: Manifest): boolean {
+  return Array.isArray(manifest.excludedDatabases) && manifest.excludedDatabases.length > 0;
+}
+
 function formatBytes(n: number): string {
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1).replace(".", ",")} GB`;
   if (n >= 1024 ** 2) return `${Math.round(n / 1024 ** 2)} MB`;
@@ -2352,8 +2357,16 @@ export class BackupService {
     this.step(r, "Conferir o espaço em disco");
     const coveredSize = (service: string) =>
       detection.mounts.filter((m) => m.service === service && m.coveredByDump).reduce((s, m) => s + (m.sizeBytes ?? 0), 0);
+    // Servidor com banco desmarcado e tamanho de cada banco conhecido: conta só os que entram (um banco enorme fora
+    // do backup não pode fazer o backup falhar por falta de espaço). Sem isso, o volume de dados inteiro, como antes.
+    const dbSize = (d: DetectedDatabase): number => {
+      const list = allowsDatabaseChoice(d.engine) && Array.isArray(d.databases) ? d.databases : null;
+      const out = new Set(exclusions[d.id] ?? []);
+      if (!list || !list.some((x) => out.has(x.name)) || list.some((x) => x.sizeBytes === null)) return coveredSize(d.service);
+      return list.filter((x) => !out.has(x.name)).reduce((sum, x) => sum + (x.sizeBytes ?? 0), 0);
+    };
     const estimate =
-      dbs.reduce((s, d) => s + coveredSize(d.service), 0) +
+      dbs.reduce((s, d) => s + dbSize(d), 0) +
       mounts.reduce((s, m) => s + (m.sizeBytes ?? 0), 0) +
       (withSource ? (detection.sourceFolder!.sizeBytes ?? 0) : 0);
     await this.ensureSpace(estimate, this.remoteFactor());
@@ -3572,8 +3585,9 @@ export class BackupService {
     const byService = new Map<string, ProjectContainer>();
     for (const c of containers) if (!byService.has(c.service)) byService.set(c.service, c);
     // Os destinos vêm do projeto de agora (detecção e pastas cadastradas),
-    // nunca do manifesto: ele está dentro do arquivo e pode ter sido trocado.
-    const detection = await this.detect(project);
+    // nunca do manifesto: ele está dentro do arquivo e pode ter sido trocado. A lista de bancos (com o tamanho) só
+    // serve para medir o espaço da cópia de segurança quando o backup não traz todos os bancos do servidor.
+    const detection = await this.detect(project, restoresSubset(manifest));
     const key = (service: string, dest: string) => `${service}\0${dest}`;
     const allowedMounts = new Set(detection.mounts.map((m) => key(m.service, m.destination)));
     const allowedExtras = new Set(this.target(projectTargetId(project.id)).extraFolders.map((x) => key(x.service, x.path)));
@@ -3596,7 +3610,7 @@ export class BackupService {
         const c = item.service && item.type === "database" && item.engine === "postgres" ? byService.get(item.service) : undefined;
         if (c) await this.sweepLeftoverDatabases(c.id, item.service!, (m) => r.warnings.push(m));
       }
-      safety = await this.safetyCopyBeforeRestore(r, project, manifest, byService, wasRunning, detection.mounts);
+      safety = await this.safetyCopyBeforeRestore(r, project, manifest, byService, wasRunning, detection.mounts, detection.databases);
 
       for (const item of manifest.items) {
         const c = item.service ? byService.get(item.service) : undefined;
@@ -3676,13 +3690,22 @@ export class BackupService {
     byService: Map<string, ProjectContainer>,
     wasRunning: Set<string>,
     mounts: DetectedMount[],
+    databases: DetectedDatabase[] = [],
   ): Promise<SafetyCopy | null> {
     const dbItems = manifest.items.filter((i) => i.type === "database" && i.engine !== "redis" && i.service && byService.has(i.service));
     if (dbItems.length === 0) return null;
     this.step(r, "Cópia de segurança do banco atual (antes de sobrescrever)");
     await this.pruneSafetyCopies();
     const services = new Set(dbItems.map((i) => i.service!));
-    const estimate = mounts.filter((m) => m.coveredByDump && services.has(m.service)).reduce((sum, m) => sum + (m.sizeBytes ?? 0), 0);
+    // Espaço: o volume de dados de cada servidor; quando a cópia leva só alguns bancos e o tamanho de cada um é
+    // conhecido, só a soma deles (um banco enorme que o backup não tem não é copiado nem conta).
+    const volumeOf = (service: string) => mounts.filter((m) => m.coveredByDump && m.service === service).reduce((sum, m) => sum + (m.sizeBytes ?? 0), 0);
+    const estimate = [...services].reduce((sum, service) => {
+      const only = restoredDatabaseNames(manifest, service);
+      const list = databases.find((d) => d.service === service)?.databases;
+      if (!only || !Array.isArray(list) || list.some((x) => x.sizeBytes === null)) return sum + volumeOf(service);
+      return sum + list.filter((x) => only.has(x.name)).reduce((n, x) => n + (x.sizeBytes ?? 0), 0);
+    }, 0);
     const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, "-");
     const dir = path.join(this.backupsDir, SAFETY_DIR, project.slug, stamp);
     const items = new Map<string, ManifestItem | null>();
