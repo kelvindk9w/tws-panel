@@ -355,9 +355,13 @@ describe("a versão nova não subiu", () => {
     expect(msg).toContain("não subiu");
     expect(msg).toContain("atualizar-servidor.json");
 
+    // o antigo foi removido e o novo não nasceu: não há container de outra versão para trocar; nada tenta sozinho
+    needed = null;
+    running = false;
     order.length = 0;
     await make().syncTls();
     expect(order).not.toContain("upgradeIfNeeded");
+    expect(order).not.toContain("start");
   });
 
   it("API não respondeu no prazo: start_failed com o motivo e a cópia; depois, quando responde, termina", async () => {
@@ -541,6 +545,19 @@ describe("painel que caiu no meio da troca: a sincronização seguinte retoma ou
     expect(upgradeCalls[0]!.resume).toBe(true);
     expect(status.message).toBeNull();
     expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+  });
+
+  it("depois do roteiro de volta (container de novo na v0.11 com o registro da troca anterior): a sincronização tenta de novo", async () => {
+    for (const state of ["start_failed", "done"]) {
+      await seed({ stalwartUpgrade: { state, at: new Date(NOW).toISOString(), detail: "x", backupVolume: "v", displayNames: { "velha@exemplo.com": "Velha" } } });
+      upgradeCalls.length = 0;
+      await make().syncTls();
+      expect(upgradeCalls).toHaveLength(1);
+      // os nomes daquela troca não valem para esta: só os lidos agora
+      expect((upgradeCalls[0]!.stored as { displayNames: Record<string, string> }).displayNames).not.toHaveProperty("velha@exemplo.com");
+      expect((await stored()).stalwartUpgrade).toMatchObject({ state: "done" });
+      needed = { image: LEGACY, legacy: true };
+    }
   });
 
   it("container trocado por fora entre a conferência e a troca: volta o estado de antes, sem 'em andamento' preso", async () => {

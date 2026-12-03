@@ -825,11 +825,14 @@ export class MailService {
       });
       return "pending";
     }
-    const previous = this.data.stalwartUpgrade;
+    const recorded = this.data.stalwartUpgrade;
     // troca que o painel começou e não terminou (caiu no meio): continua, mesmo com o servidor parado por ela
-    const resuming = previous?.state === "in_progress";
+    const resuming = recorded?.state === "in_progress";
     // container já na versão nova (ou removido entre a remoção do antigo e a criação do novo): só falta ligar e terminar
     if (!needed) return resuming ? this.resumeUpgrade() : "none";
+    // container de outra versão com uma troca já feita (done) ou com o novo já criado (start_failed): alguém seguiu o
+    // roteiro de volta para a versão anterior. Aquele registro é de outra troca e não segura esta
+    const previous = recorded?.state === "done" || recorded?.state === "start_failed" ? undefined : recorded;
     if (!shouldAttemptUpgrade(previous, this.now(), forced)) return "pending";
     const running = (await this.manager().status()).running;
     // servidor parado de propósito: a sincronização não o liga; a troca fica para o próximo "Iniciar"
