@@ -147,8 +147,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 
 ### Tarefas despachadas e integradas em 2026-12-02 (continuação)
 
-- A3 `feat/backup-so-banco-tela` despachada: tela do "Só o banco" (botão, selos, escolha padrão do
-  completo na restauração e textos).
+- **A3 concluída:** `feat/backup-so-banco-tela` integrada na `dev` em 2026-12-02 (aprovada em `a09487f6`, ciclo 2; merge `4c31262c7e84128bde29e52c85bb6694ef5f5c4e`); fora da `sandbox` e da `main`. A **A4** (docs do site) está coberta pela própria A3, que atualizou o guia de funcionalidades e o "Restaurar de outro servidor", em pt-br e en. **Próxima: parte B** (progresso do backup); a B1 (medição de bytes no serviço) foi despachada.
 - `fix/stalwart-0-15` (0.11.8 para 0.15.5, com aviso público) em andamento.
 - `test/troca-sem-queda-docker-real`: integrada na `dev` (aprovada em `21e58192`, ciclo 3; merge
   `1abf905f7a1a39653aec4c4b49ee7963486dc514`); fora da `sandbox` e da `main`. Medição: com a troca ligada, 0 falhas e no máximo cerca de
@@ -156,6 +155,11 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - `chore/medidor-de-queda`: integrada na `dev` (aprovada em `77e1fb66`, ciclo 3; merge `0faa70ebef68ffdaac0841811f9fe12991381d56`). O medidor está pronto para a validação na sandbox.
 
 ### Tarefas pequenas pendentes
+
+- **A3, sugestões do revisor:** (1) o `setTimeout` do `CopyButton` (e do `mail/CopyButton.tsx`, se for
+  igual) não é cancelado quando o componente sai da tela, o que causa a instabilidade do
+  `project-proxy-card.test.tsx`; (2) em `ProjectBackupsCard.tsx:205-209`, o comentário de `runBackup`
+  está em cima de `detectFromRun`; (3) o aviso "Detecção atualizada." pode aparecer nos dois lugares.
 
 - **Medidor de queda (`scripts/processo/medir-queda.sh`):** (1) quando a requisição pendente no fim
   fica abaixo do limite de travado, o tempo desde a última 2xx não entra no maior intervalo do
@@ -178,7 +182,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   `init: true` no compose; o `NODE_BUILD_IMAGE` está com o digest antigo.
 - **Nota do CHANGELOG da v0.2.0:** a imagem não traz mais npm, npx, corepack, pnpm nem yarn.
 
-- **A2 concluída:** `feat/backup-so-banco-servico` integrada na `dev` em 2026-12-02 (reprovada no ciclo 1, aprovada no ciclo 2 em `d6d6f63d`; merge `910d9127c5e72b1f09c29ffd4112ef9e879169cb`); fora da `sandbox` e da `main`. **Próxima: A3** (tela "Só o banco").
+- **A2 concluída:** `feat/backup-so-banco-servico` integrada na `dev` em 2026-12-02 (reprovada no ciclo 1, aprovada no ciclo 2 em `d6d6f63d`; merge `910d9127c5e72b1f09c29ffd4112ef9e879169cb`); fora da `sandbox` e da `main`. 
 - **Dockerfile com a Porta trocada** (`fix/dockerfile-guarda-anterior`): integrada na `dev` em
   2026-12-02 (aprovada em `3df4ff49`, ciclo 2; merge `eeb04f26ddf99fd54bd36aa96fa3cf5d0f59578e`). Pendência que ficou: se o deploy
   reprova, a versão anterior volta na porta antiga, mas o Caddy aponta para a nova, e o aviso "segue

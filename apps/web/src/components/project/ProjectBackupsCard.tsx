@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { BACKUP_ENGINE_LABELS, type BackupRecord, type BackupsStatus, type ProjectBackupView, type ProjectEmailResponse } from "@paas/core";
+import {
+  BACKUP_ENGINE_LABELS,
+  backupScopeOf,
+  type BackupRecord,
+  type BackupScope,
+  type BackupsStatus,
+  type ProjectBackupDetection,
+  type ProjectBackupView,
+  type ProjectEmailResponse,
+} from "@paas/core";
 import { Trans, useI18n } from "@/i18n";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, ApiRequestError } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,6 +22,7 @@ import {
   HistoryList,
   RecordBadge,
   RestoreDialog,
+  ScopeBadge,
   TargetSettings,
   VerifyAllButton,
   errorText,
@@ -40,6 +50,31 @@ const EMAIL_NOTE = {
   unknown: "backups.project.email.noteUnknown",
 } as const;
 
+/** Por que o "Só o banco" não está disponível (null = disponível). */
+type DbOnlyBlock = "noDetection" | "detectionError" | "noDatabases" | "noneMarked";
+const DB_ONLY_BLOCK = {
+  noDetection: "backups.project.dbOnly.unavailable.noDetection",
+  detectionError: "backups.project.dbOnly.unavailable.detectionError",
+  noDatabases: "backups.project.dbOnly.unavailable.noDatabases",
+  noneMarked: "backups.project.dbOnly.unavailable.noneMarked",
+} as const;
+
+/**
+ * O backup só do banco usa a detecção e as escolhas GUARDADAS (as mesmas que o
+ * servidor confere): precisa de pelo menos um banco marcado.
+ */
+export function dbOnlyBlock(detection: ProjectBackupDetection | null, savedChoices: Record<string, boolean>): DbOnlyBlock | null {
+  if (!detection) return "noDetection";
+  if (detection.databases.length === 0) return detection.error ? "detectionError" : "noDatabases";
+  return detection.databases.some((db) => savedChoices[db.id] ?? db.defaultSelected) ? null : "noneMarked";
+}
+
+/** Backup deste escopo esperando ou rodando (o registro vivo ou o histórico). */
+function scopeBusy(records: Array<BackupRecord | null | undefined>, scope: BackupScope): boolean {
+  return records.some((r) => r && r.operation === "backup" && (r.status === "running" || r.status === "queued") && backupScopeOf(r) === scope);
+}
+
+
 /**
  * Aba Backups do projeto: o que o painel encontrou depois do deploy (bancos,
  * volumes e pastas, com tamanho e o motivo de vir marcado ou não), as pastas
@@ -58,6 +93,9 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // "Fazer backup agora" e "Só o banco": avisos próprios, perto dos botões
+  const [runError, setRunError] = useState<{ text: string; detail?: string } | null>(null);
+  const [runNotice, setRunNotice] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [uploading, setUploading] = useState(false);
   // O e-mail do projeto está ligado? (o backup dele é o do servidor de e-mail, não o deste projeto)
@@ -153,6 +191,72 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
       setError(errorText(err));
     } finally {
       setBusy(null);
+    }
+  }
+
+  const fullBusy = scopeBusy([last, ...view.history], "full");
+  const dbBusy = scopeBusy([last, ...view.history], "database");
+  const dbBlock = dbOnlyBlock(d, view.choices);
+  const lastIsDatabase = last !== null && backupScopeOf(last) === "database";
+  // Último completo de verdade: o lastSuccessAt do item. O servidor só o atualiza com um completo íntegro (nunca
+  // com um "concluído com avisos" incompleto, um agendado sem nada a copiar ou um só do banco); o histórico não basta.
+  const fullAt = lastIsDatabase ? view.target.lastSuccessAt : null;
+
+  /**
+   * Fazer backup agora (completo) ou Só o banco. Com outro backup rodando, o
+   * pedido entra na fila (o servidor devolve o registro "Na fila").
+   */
+  /** "Detectar de novo" do atalho perto dos botões: o retorno aparece ali mesmo. */
+  async function detectFromRun() {
+    setBusy("detect");
+    setRunError(null);
+    setRunNotice(null);
+    try {
+      await apiFetch(`/api/backups/projects/${projectId}/detect`, { method: "POST" });
+      setRunNotice(t("backups.project.detectionUpdated"));
+    } catch (err) {
+      setRunError({ text: errorText(err) });
+    } finally {
+      setBusy(null);
+      load();
+    }
+  }
+
+  async function runBackup(scope: BackupScope) {
+    const key = scope === "database" ? "runDb" : "run";
+    setBusy(key);
+    setRunError(null);
+    setRunNotice(null);
+    try {
+      const record = await apiFetch<BackupRecord>(`/api/backups/targets/project:${projectId}/run`, {
+        method: "POST",
+        ...(scope === "database" ? { body: JSON.stringify({ scope }) } : {}),
+      });
+      const queuedBehind = record?.status === "queued";
+      setRunNotice(
+        t(
+          scope === "database"
+            ? queuedBehind
+              ? "backups.project.dbOnly.queued"
+              : "backups.project.dbOnly.started"
+            : queuedBehind
+              ? "backups.project.queuedBehind"
+              : "backups.project.queued",
+        ),
+      );
+    } catch (err) {
+      const code = err instanceof ApiRequestError ? err.code : null;
+      if (scope === "database" && code === "detection_failed") {
+        setRunError({ text: t("backups.project.dbOnly.detectionFailed"), detail: err instanceof Error && err.message ? err.message : undefined });
+      } else if (scope === "database" && code === "no_databases") {
+        setRunError({ text: t("backups.project.dbOnly.noDatabases") });
+      } else {
+        setRunError({ text: errorText(err) });
+      }
+    } finally {
+      setBusy(null);
+      // o servidor pode ter detectado de novo (só do banco): a aba mostra o que ele encontrou
+      load();
     }
   }
 
@@ -487,6 +591,7 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
             <span className="text-muted-foreground">{t("backups.lastBackup.label")}</span>
             {last ? (
               <>
+                <ScopeBadge scope={last.scope} />
                 <RecordBadge record={last} /> <span>{when(last.finishedAt ?? last.queuedAt)}</span>
               </>
             ) : (
@@ -494,16 +599,25 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
             )}
             {view.target.lastRemoteVerifiedAt && <Badge variant="success">{t("backups.project.remoteVerifiedAt", { when: when(view.target.lastRemoteVerifiedAt) })}</Badge>}
           </div>
+          {lastIsDatabase && (
+            <p data-testid="project-last-full" className="-mt-2 text-muted-foreground">
+              {fullAt ? t("backups.project.lastFull", { when: when(fullAt) }) : t("backups.project.lastFullNone")}
+            </p>
+          )}
           <div className="flex flex-wrap gap-2">
-            <Button
-              variant="info"
-              disabled={busy !== null || running || !status.archiverAvailable}
-              onClick={() =>
-                void act("run", () => apiFetch<BackupRecord>(`/api/backups/targets/project:${projectId}/run`, { method: "POST" }), t("backups.project.queued"))
-              }
-            >
-              {busy === "run" || running ? <Loader2 className="h-4 w-4 animate-spin" /> : <HardDrive className="h-4 w-4" />} {t("backups.action.backupNow")}
+            <Button variant="info" disabled={busy !== null || fullBusy || !status.archiverAvailable} onClick={() => void runBackup("full")}>
+              {busy === "run" || fullBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <HardDrive className="h-4 w-4" />} {t("backups.action.backupNow")}
             </Button>
+            {dbBlock === null && (
+              <Button
+                variant="outline"
+                data-testid="db-only-run"
+                disabled={busy !== null || dbBusy || !status.archiverAvailable}
+                onClick={() => void runBackup("database")}
+              >
+                {busy === "runDb" || dbBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />} {t("backups.project.dbOnly.button")}
+              </Button>
+            )}
             <Button variant="outline" onClick={() => setRestoring(true)}>
               <RotateCcw className="h-4 w-4" /> {t("backups.action.restore")}
             </Button>
@@ -512,6 +626,37 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
             </Button>
             <VerifyAllButton target={`project:${projectId}`} onQueued={load} disabled={!status.archiverAvailable || !last} />
           </div>
+          {runNotice && (
+            <p role="status" data-testid="project-run-notice" className="text-emerald-400">
+              {runNotice}
+            </p>
+          )}
+          {runError && (
+            <div role="alert" data-testid="project-run-error" className="flex flex-col gap-0.5 text-destructive">
+              <span>{runError.text}</span>
+              {runError.detail && <span className="text-xs text-muted-foreground">{t("backups.project.dbOnly.detectionFailedDetail", { reason: runError.detail })}</span>}
+            </div>
+          )}
+          {dbBlock === null ? (
+            <p className="text-xs text-muted-foreground" data-testid="db-only-hint">
+              {t("backups.project.dbOnly.hint")}
+            </p>
+          ) : (
+            <div data-testid="db-only-unavailable" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span>{t(DB_ONLY_BLOCK[dbBlock])}</span>
+              {dbBlock !== "noneMarked" && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy !== null}
+                  data-testid="db-only-detect"
+                  onClick={() => void detectFromRun()}
+                >
+                  {busy === "detect" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} {t("backups.project.detectAgain")}
+                </Button>
+              )}
+            </div>
+          )}
           <BackupTimezoneNote status={status} />
         </CardContent>
       </Card>

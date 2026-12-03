@@ -26,6 +26,7 @@ import {
   PasswordSetup,
   RecordBadge,
   RestoreDialog,
+  ScopeBadge,
   TargetSettings,
   VerifyAllButton,
   downloadRecoveryKit,
@@ -768,7 +769,14 @@ function ProjectsCard({ status }: { status: BackupsStatus }) {
               <li key={p.id} className="flex flex-wrap items-center gap-2 py-2">
                 <span className="min-w-0 flex-1 font-medium">{p.name}</span>
                 {!p.enabled && <Badge variant="secondary">{t("backups.projects.off")}</Badge>}
-                {p.lastBackup ? <RecordBadge record={p.lastBackup} /> : <span className="text-muted-foreground">{t("backups.projects.noBackup")}</span>}
+                {p.lastBackup ? (
+                  <>
+                    <ScopeBadge scope={p.lastBackup.scope} />
+                    <RecordBadge record={p.lastBackup} />
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">{t("backups.projects.noBackup")}</span>
+                )}
                 {p.restoreCheck?.enabled && p.restoreCheck.last && (
                   <Badge
                     data-testid="restore-check-seal"
