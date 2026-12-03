@@ -1014,11 +1014,10 @@ export function BackupSettings() {
       },
     );
   }, []);
-  useBackupProgressPoll(liveId, onLive, load);
+  const watchingLive = useBackupProgressPoll(liveId, onLive, load);
 
   // Com outra coisa rodando (restauração, conferência, teste) ou na fila, acompanha a página inteira a cada 3 s.
   const busy = Boolean(status && (status.running || status.queued.length > 0));
-  const watchingLive = liveId !== null;
   useEffect(() => {
     if (!busy || watchingLive) return;
     const t = setInterval(load, 3000);

@@ -152,13 +152,15 @@ const POLL_SCHEDULE: readonly RefreshPhase[] = [{ untilMs: Infinity, everyMs: BA
  * mostrar), uma consulta por vez e nenhum temporizador depois de desmontar.
  * Cada resposta ainda rodando vai para `onRecord`; quando o backup termina
  * (ou o registro sumiu, 404), chama `onFinished` UMA vez e para de consultar.
+ * Devolve se está acompanhando: quando não está, a tela volta à consulta dela
+ * (ex.: a recarga do fim ainda mostrou o backup rodando).
  */
 export function useBackupProgressPoll(
   recordId: string | null,
   onRecord: (record: BackupRecord) => void,
   onFinished: () => void,
   schedule: readonly RefreshPhase[] = POLL_SCHEDULE,
-): void {
+): boolean {
   const [finishedId, setFinishedId] = useState<string | null>(null);
   const idRef = useRef(recordId);
   idRef.current = recordId;
@@ -194,7 +196,9 @@ export function useBackupProgressPoll(
     else finish();
   }, []);
 
-  useAutoRefresh(recordId !== null && recordId !== finishedId, refresh, schedule);
+  const watching = recordId !== null && recordId !== finishedId;
+  useAutoRefresh(watching, refresh, schedule);
+  return watching;
 }
 
 /** Troca, numa lista, o registro de mesmo id pelo que acabou de chegar (mantém o que a lista já tinha a mais). */

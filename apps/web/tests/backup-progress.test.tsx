@@ -436,16 +436,26 @@ describe("aba Backups do projeto: consulta a cada 1,5 s", () => {
     expect(count("GET /api/backups/projects/p1")).toBe(2);
   });
 
-  it("recarrega uma vez mesmo se a aba ainda não souber do fim, e não volta a consultar o mesmo registro", async () => {
+  it("se a recarga do fim ainda mostra o backup rodando, não consulta o registro de novo: volta à consulta da aba a cada 3 s", async () => {
     recordReplies = [record({ status: "failed", error: "falhou", finishedAt: "2026-12-02T12:10:00Z" })];
     renderProject();
     await flush();
     await flush(BACKUP_PROGRESS_POLL_MS);
-    // a aba recarregada ainda diz "rodando" (cache do servidor): não entra em laço de recargas
+    // a aba recarregada ainda diz "rodando": nada de laço de recargas a cada 1,5 s
     expect(count("GET /api/backups/projects/p1")).toBe(2);
-    await flush(BACKUP_PROGRESS_POLL_MS * 5);
+    await flush(2999);
+    expect(count("GET /api/backups/projects/p1")).toBe(2);
+    await flush(1);
+    expect(count("GET /api/backups/projects/p1")).toBe(3);
     expect(count("GET /api/backups/records/r1")).toBe(1);
-    expect(count("GET /api/backups/projects/p1")).toBe(2);
+    // a consulta da aba vê o fim
+    view = projectView(record({ status: "failed", error: "falhou", finishedAt: "2026-12-02T12:10:00Z" }));
+    await flush(3000);
+    expect(count("GET /api/backups/projects/p1")).toBe(4);
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    await flush(3000 * 3);
+    expect(count("GET /api/backups/projects/p1")).toBe(4);
+    expect(count("GET /api/backups/records/r1")).toBe(1);
   });
 
   it("registro que sumiu (404): recarrega a aba uma vez", async () => {

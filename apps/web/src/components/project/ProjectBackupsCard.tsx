@@ -153,9 +153,8 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
       },
     );
   }, []);
-  useBackupProgressPoll(liveId, onLive, load);
+  const watchingLive = useBackupProgressPoll(liveId, onLive, load);
   // O resto (fila, conferência, teste de restauração) segue a consulta da aba inteira a cada 3 s.
-  const watchingLive = liveId !== null;
   useEffect(() => {
     if (!active || watchingLive) return;
     const t = setInterval(load, 3000);
