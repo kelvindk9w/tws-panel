@@ -1055,39 +1055,6 @@ function spamFilterKeys(): string[] {
 }
 
 /**
- * Tamanho máximo de cada cache em memória do Stalwart (v0.15.5, crates/common/src/config/inner.rs → Caches::parse,
- * chave `cache.<nome>.size`, em bytes). Os valores são os padrões do código, escritos aqui para não mudarem sozinhos
- * numa versão nova: somam 125 MiB, dentro do teto de memória do container (1 GiB, memory-limit.ts). Medido num
- * Stalwart v0.15.5 real logo depois da migração: cerca de 160 MiB em uso.
- */
-export const STALWART_CACHE_SIZES_MIB: Readonly<Record<string, number>> = {
-  "access-token": 10,
-  "http-auth": 1,
-  permission: 5,
-  message: 50,
-  files: 10,
-  events: 10,
-  contacts: 10,
-  scheduling: 1,
-  "dns.txt": 5,
-  "dns.mx": 5,
-  "dns.ptr": 1,
-  "dns.ipv4": 5,
-  "dns.ipv6": 5,
-  "dns.tlsa": 1,
-  "dns.mta-sts": 1,
-  "dns.rbl": 5,
-};
-
-function cacheSection(): string[] {
-  return [
-    "[cache]",
-    ...Object.entries(STALWART_CACHE_SIZES_MIB).map(([name, mib]) => `${name}.size = ${mib * 1024 * 1024}`),
-    "",
-  ];
-}
-
-/**
  * Impressão digital da configuração que o Stalwart lê ao iniciar (sem o
  * segredo do administrador, que não muda). O painel guarda a da última vez
  * que reiniciou o servidor: se a versão nova do painel gerar outra (chave
@@ -1158,7 +1125,6 @@ export function renderConfigToml(
     `secret = "${adminSecret}"`,
     "",
     ...outboundRoute(),
-    ...cacheSection(),
     "[storage]",
     'data = "rocksdb"',
     'fts = "rocksdb"',

@@ -311,17 +311,11 @@ describe("renderConfigToml — entregabilidade (chaves conferidas no Stalwart v0
     expect(toml).not.toContain("releases/latest");
   });
 
-  it("caches em memória com tamanho fixo, somando bem menos que o teto de memória do container", async () => {
-    const { renderConfigToml, STALWART_CACHE_SIZES_MIB } = await import("../src/server.js");
-    const { MAIL_MEMORY_LIMIT_DEFAULT_MB } = await import("../src/memory-limit.js");
+  it("sem seção [cache]: os caches seguem os padrões da versão (cache.* é chave de banco e no arquivo só gera avisos a cada partida)", async () => {
+    const { renderConfigToml } = await import("../src/server.js");
     const toml = renderConfigToml("mail.exemplo.com", "s");
-    const section = toml.slice(toml.indexOf("[cache]"), toml.indexOf("[storage]"));
-    const sizes = [...section.matchAll(/^([a-z0-9.-]+)\.size = (\d+)$/gm)].map((m) => [m[1], Number(m[2])] as const);
-    expect(sizes.map(([name]) => name)).toEqual(Object.keys(STALWART_CACHE_SIZES_MIB));
-    expect(sizes.find(([name]) => name === "message")![1]).toBe(50 * 1024 * 1024);
-    const totalMib = sizes.reduce((s, [, bytes]) => s + bytes, 0) / (1024 * 1024);
-    expect(totalMib).toBe(125);
-    expect(totalMib).toBeLessThan(MAIL_MEMORY_LIMIT_DEFAULT_MB / 4);
+    expect(toml).not.toContain("[cache]");
+    expect(toml).not.toMatch(/^[a-z0-9.-]+\.size = /m);
   });
 
   it("os dados ficam no volume montado na pasta nova da imagem (/opt/stalwart/data)", async () => {
