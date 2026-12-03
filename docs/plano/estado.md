@@ -155,10 +155,17 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - `chore/medidor-de-queda`: integrada na `dev` (aprovada em `77e1fb66`, ciclo 3; merge `0faa70ebef68ffdaac0841811f9fe12991381d56`). O medidor está pronto para a validação na sandbox.
 
 - **B1 + B2 concluídas:** `feat/backup-progresso-servico` integrada na `dev` em 2026-12-02 (aprovada
-  em `f2db9f5e`, ciclo 2; merge `b5c1f385f6953e27fc29e864917c192f51c99770`); fora da `sandbox` e da `main`. B3 (tela da barra de
-  progresso) despachada.
+  em `f2db9f5e`, ciclo 2; merge `b5c1f385f6953e27fc29e864917c192f51c99770`); fora da `sandbox` e da `main`. **B3 concluída:** `feat/backup-progresso-tela` integrada na `dev` em 2026-12-03 (aprovada em
+  `3cd292d2`, ciclo 2; merge `54a84ed973661bc905ed987118cbc67eadf6db66`). **Parte B (progresso do backup) fechada na `dev`**; fora da
+  `sandbox` e da `main`.
 
 ### Tarefas pequenas pendentes
+
+- **B3, pendências pequenas:** (1) levar para `apps/web/tests/backup-progress.test.tsx` o caso "backup
+  novo começa com o contador de falhas zerado"; (2) no servidor, zerar o medidor ao entrar em "Cifrar
+  e enviar", para não mostrar por instantes os 100% da primeira compactação; (3) avaliar se os bytes
+  em base 1024 devem aparecer como MiB/GiB, para ficar coerente com o resto do painel; (4) olhar a
+  barra num navegador real na sandbox.
 
 - **Cobertura do server:** a cobertura de funções do `apps/server` está em 98,05%, só 0,05 ponto
   acima do mínimo de 98%; avisar as próximas tarefas do server (adicionar testes ao tocar em código).
