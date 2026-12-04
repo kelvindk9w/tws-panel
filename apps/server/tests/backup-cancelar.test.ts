@@ -383,7 +383,7 @@ async function tempLeft(): Promise<string[]> {
 async function startAndReach(pred: (op: string) => boolean, target = P1): Promise<BackupRecord> {
   gate.arm(pred);
   gate.log = []; // só os passos deste backup (conectar o armazenamento e a senha também passam por aqui)
-  const r = await service.runNow(target, "kelvin");
+  const r = await service.runNow(target, "operador");
   // terminou sem passar pelo passo esperado: o erro mostra onde parou (em vez de esperar o prazo do teste)
   const first = await Promise.race([gate.reached.then(() => "reached"), service.idle().then(() => "idle")]);
   if (first === "idle") {
@@ -396,7 +396,7 @@ async function startAndReach(pred: (op: string) => boolean, target = P1): Promis
 /** Cancela, espera a fila esvaziar e devolve o registro final. */
 async function cancelAndFinish(id: string): Promise<{ answer: BackupRecord; done: BackupRecord }> {
   // a resposta como sairia na rota (o objeto em memória continua mudando até o backup parar)
-  const answer = structuredClone(await service.cancel(id, "kelvin"));
+  const answer = structuredClone(await service.cancel(id, "operador"));
   await service.idle();
   return { answer, done: await service.record(id) };
 }
@@ -410,10 +410,10 @@ async function expectCleanCancel(done: BackupRecord): Promise<void> {
   expect(done.stage).toBeUndefined();
   expect(notices.filter((n) => n.kind === "backup_failed")).toEqual([]);
   expect(audits.filter((a) => a.action === "backups.cancel")).toHaveLength(1);
-  expect(audits.find((a) => a.action === "backups.cancel")!.actor).toBe("kelvin");
+  expect(audits.find((a) => a.action === "backups.cancel")!.actor).toBe("operador");
   expect(await tempLeft()).toEqual([]);
   expect(gate.unsignalled).toEqual([]);
-  expect(done.steps.at(-1)?.label).toMatch(/^Cancelado por kelvin: /);
+  expect(done.steps.at(-1)?.label).toMatch(/^Cancelado por operador: /);
 }
 
 // ---------------------------------------------------------------------------
@@ -423,13 +423,13 @@ async function expectCleanCancel(done: BackupRecord): Promise<void> {
 describe("cancelar na fila", () => {
   it("o backup na fila sai dela (nada feito); o que está rodando segue e termina", async () => {
     gate.arm((op) => op.startsWith("dump c-db app"), "manual");
-    const running = await service.runNow(P1, "kelvin");
+    const running = await service.runNow(P1, "operador");
     await gate.reached;
-    const queued = await service.runNow("panel", "kelvin");
+    const queued = await service.runNow("panel", "operador");
     expect(queued.status).toBe("queued");
     expect(backupCancellable(queued)).toBe(true);
-    const answer = await service.cancel(queued.id, "kelvin");
-    expect(answer).toMatchObject({ status: "cancelled", cancel: { stage: "queued", by: "kelvin", localKept: false } });
+    const answer = await service.cancel(queued.id, "operador");
+    expect(answer).toMatchObject({ status: "cancelled", cancel: { stage: "queued", by: "operador", localKept: false } });
     expect(answer.finishedAt).not.toBeNull();
     expect((await service.status()).queued).toEqual([]);
     // o que rodava não foi tocado: segue e termina bem
@@ -445,11 +445,11 @@ describe("cancelar na fila", () => {
 
   it("cancelado na fila, o próximo da fila começa e termina (a fila anda)", async () => {
     gate.arm((op) => op.startsWith("dump c-db app"), "manual");
-    const first = await service.runNow(P1, "kelvin");
+    const first = await service.runNow(P1, "operador");
     await gate.reached;
-    const panel = await service.runNow("panel", "kelvin");
-    const email = await service.runNow("email", "kelvin");
-    await service.cancel(panel.id, "kelvin");
+    const panel = await service.runNow("panel", "operador");
+    const email = await service.runNow("email", "operador");
+    await service.cancel(panel.id, "operador");
     gate.free();
     await service.idle();
     expect((await service.record(first.id)).status).toBe("success");
@@ -462,7 +462,7 @@ describe("cancelar na fila", () => {
 describe("cancelar em cada etapa", () => {
   it("esperando o deploy: para de esperar, a reserva do projeto nunca é feita e nada é copiado", async () => {
     holdBusy = true;
-    const r = await service.runNow(P1, "kelvin");
+    const r = await service.runNow(P1, "operador");
     // espera a primeira tentativa de reserva virar "esperando o deploy"
     for (let i = 0; i < 200 && (await service.record(r.id)).stage !== "waiting_deploy"; i++) await new Promise((res) => setTimeout(res, 2));
     expect((await service.record(r.id)).stage).toBe("waiting_deploy");
@@ -486,10 +486,10 @@ describe("cancelar em cada etapa", () => {
         },
       });
     });
-    const r = await service.runNow(P1, "kelvin");
+    const r = await service.runNow(P1, "operador");
     await reachedSpace;
     expect((await service.record(r.id)).stage).toBe("checks");
-    const answer = await service.cancel(r.id, "kelvin");
+    const answer = await service.cancel(r.id, "operador");
     freeSpace();
     await service.idle();
     const done = await service.record(r.id);
@@ -518,7 +518,7 @@ describe("cancelar em cada etapa", () => {
     expect(remoteOf("loja")).toEqual([]);
     expect(done.local).toBe(false);
     expect(released).toBe(1);
-    expect(done.steps.at(-1)!.label).toBe("Cancelado por kelvin: nada novo foi gravado; as cópias anteriores continuam");
+    expect(done.steps.at(-1)!.label).toBe("Cancelado por operador: nada novo foi gravado; as cópias anteriores continuam");
     expect(done.steps.some((s) => s.status === "skipped" && s.label === "Copiar os bancos de dados")).toBe(true);
   });
 
@@ -600,9 +600,9 @@ describe("cancelar em cada etapa", () => {
 
   it("e-mail parando: o stop termina, a cópia nem começa e o servidor é religado", async () => {
     gate.arm((op) => op === "stop paas-stalwart", "manual");
-    const r = await service.runNow("email", "kelvin");
+    const r = await service.runNow("email", "operador");
     await gate.reached;
-    await service.cancel(r.id, "kelvin");
+    await service.cancel(r.id, "operador");
     gate.free();
     await service.idle();
     await expectCleanCancel(await service.record(r.id));
@@ -628,13 +628,13 @@ describe("cancelar em cada etapa", () => {
           // o primeiro arquivo copiado: pede o cancelamento (a cópia segue até ver o sinal)
           if (!asked && id && sample.phase === "dump" && sample.bytesDone > 0) {
             asked = true;
-            void service.cancel(id, "kelvin");
+            void service.cancel(id, "operador");
           }
           return nextBackupProgress(meter, sample);
         },
       },
     });
-    id = (await service.runNow("panel", "kelvin")).id;
+    id = (await service.runNow("panel", "operador")).id;
     await service.idle();
     const done = await service.record(id);
     await expectCleanCancel(done);
@@ -675,7 +675,7 @@ describe("cancelar em cada etapa", () => {
     await expectCleanCancel(done);
     expect(done).toMatchObject({ local: true, remote: "cancelled", remoteDetail: "A cópia externa foi cancelada; a cópia da VPS foi salva." });
     expect(done.cancel!.localKept).toBe(true);
-    expect(done.steps.at(-1)!.label).toBe("Cancelado por kelvin: a cópia da VPS foi salva; a externa foi cancelada");
+    expect(done.steps.at(-1)!.label).toBe("Cancelado por operador: a cópia da VPS foi salva; a externa foi cancelada");
     expect(await localCopies()).toEqual([done.fileName]);
     expect(remoteOf("loja")).toEqual([]);
     expect(gate.log).not.toContain(`upload ${done.fileName}`);
@@ -722,7 +722,7 @@ describe("cancelar em cada etapa", () => {
     await expectCleanCancel(done);
     expect(done.remote).toBe("uploaded");
     expect(done.remoteDetail).toMatch(/enviada, mas não foi conferida/);
-    expect(done.steps.at(-1)!.label).toBe("Cancelado por kelvin: a cópia da VPS foi salva; a externa foi enviada, mas não foi conferida");
+    expect(done.steps.at(-1)!.label).toBe("Cancelado por operador: a cópia da VPS foi salva; a externa foi enviada, mas não foi conferida");
     const key = `${BACKUP_ROOT_FOLDER}/loja/${done.fileName}`;
     expect(storage.objects.has(key)).toBe(true);
     expect(storage.objects.has(old)).toBe(true);
@@ -747,12 +747,12 @@ describe("cancelar em cada etapa", () => {
     storage.objects.set(old, Buffer.from("antigo"));
     await service.updateTarget(P1, { remoteKeep: 1 }, "admin");
     gate.arm((op) => op.startsWith("remove "), "manual");
-    const r = await service.runNow(P1, "kelvin");
+    const r = await service.runNow(P1, "operador");
     await gate.reached;
     const now1 = await service.record(r.id);
     expect(now1.stage).toBe("remote_cleanup");
     expect(backupCancellable(now1)).toBe(false);
-    await expect(service.cancel(r.id, "kelvin")).rejects.toMatchObject({ statusCode: 409, code: "cancel_too_late" });
+    await expect(service.cancel(r.id, "operador")).rejects.toMatchObject({ statusCode: 409, code: "cancel_too_late" });
     gate.free();
     await service.idle();
     const done = await service.record(r.id);
@@ -776,9 +776,9 @@ describe("cancelar em cada etapa", () => {
       }),
     });
     gate.arm((op) => op === "test-manual", "manual");
-    const r = await service.runNow(P1, "kelvin");
+    const r = await service.runNow(P1, "operador");
     await gate.reached;
-    await service.cancel(r.id, "kelvin");
+    await service.cancel(r.id, "operador");
     gate.free();
     await service.idle();
     const done = await service.record(r.id);
@@ -793,7 +793,7 @@ describe("cancelar em cada etapa", () => {
 describe("depois de cancelar", () => {
   it("a fila anda: o próximo backup começa e termina; não sobra pasta temporária", async () => {
     const r = await startAndReach((op) => op.startsWith("dump c-db app"));
-    const next = await service.runNow("panel", "kelvin");
+    const next = await service.runNow("panel", "operador");
     const { done } = await cancelAndFinish(r.id);
     expect(done.status).toBe("cancelled");
     expect((await service.record(next.id)).status).toBe("success");
@@ -812,7 +812,7 @@ describe("depois de cancelar", () => {
     const st = await service.status();
     const running = st.running!;
     expect(running).toMatchObject({ target: P1, trigger: "schedule" });
-    await service.cancel(running.id, "kelvin");
+    await service.cancel(running.id, "operador");
     await service.idle();
     const before = (await service.status()).history.length;
     now += 60_000;
@@ -841,14 +841,14 @@ describe("depois de cancelar", () => {
     await service.flush();
     const saved = JSON.parse(await readFile(path.join(dir, "backups-history.json"), "utf8")) as { entries: BackupRecord[] };
     const entry = saved.entries.find((e) => e.id === r.id)!;
-    expect(entry).toMatchObject({ status: "cancelled", cancel: { by: "kelvin", stage: "dump", localKept: false } });
+    expect(entry).toMatchObject({ status: "cancelled", cancel: { by: "operador", stage: "dump", localKept: false } });
     expect("stage" in entry).toBe(false);
     expect("progress" in entry).toBe(false);
   });
 
   it("o painel reiniciou com o cancelamento já pedido: o registro fica cancelado (não 'falhou')", async () => {
     const entries = [
-      { id: "aaaaaaaaaaaa", target: P1, targetName: "Loja", operation: "backup", trigger: "manual", status: "running", queuedAt: "x", startedAt: "x", finishedAt: null, fileName: null, sizeBytes: null, local: false, remote: "none", remoteEncrypted: false, remoteDetail: null, steps: [], warnings: [], error: null, stage: "dump", cancel: { at: "x", by: "kelvin", stage: "dump", localKept: false } },
+      { id: "aaaaaaaaaaaa", target: P1, targetName: "Loja", operation: "backup", trigger: "manual", status: "running", queuedAt: "x", startedAt: "x", finishedAt: null, fileName: null, sizeBytes: null, local: false, remote: "none", remoteEncrypted: false, remoteDetail: null, steps: [], warnings: [], error: null, stage: "dump", cancel: { at: "x", by: "operador", stage: "dump", localKept: false } },
       { id: "bbbbbbbbbbbb", target: P1, targetName: "Loja", operation: "backup", trigger: "manual", status: "running", queuedAt: "x", startedAt: "x", finishedAt: null, fileName: null, sizeBytes: null, local: false, remote: "none", remoteEncrypted: false, remoteDetail: null, steps: [], warnings: [], error: null, stage: "dump" },
     ];
     await writeFile(path.join(dir, "backups-history.json"), JSON.stringify({ entries }));
@@ -861,11 +861,11 @@ describe("depois de cancelar", () => {
 
 describe("pedidos que não cancelam nada", () => {
   it("backup que já terminou: 409 com a situação, nada muda", async () => {
-    const r = await service.runNow("panel", "kelvin");
+    const r = await service.runNow("panel", "operador");
     await service.idle();
     const before = await service.record(r.id);
     expect(before.status).toBe("success");
-    await expect(service.cancel(r.id, "kelvin")).rejects.toMatchObject({ statusCode: 409, code: "backup_not_running", message: expect.stringMatching(/já terminou \(concluído\)/) });
+    await expect(service.cancel(r.id, "operador")).rejects.toMatchObject({ statusCode: 409, code: "backup_not_running", message: expect.stringMatching(/já terminou \(concluído\)/) });
     expect(await service.record(r.id)).toEqual(before);
     expect(audits.filter((a) => a.action === "backups.cancel")).toEqual([]);
   });
@@ -873,21 +873,21 @@ describe("pedidos que não cancelam nada", () => {
   it("cancelado de novo: 409 'já terminou (cancelado)'", async () => {
     const r = await startAndReach((op) => op.startsWith("dump c-db app"));
     await cancelAndFinish(r.id);
-    await expect(service.cancel(r.id, "kelvin")).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/cancelado/) });
+    await expect(service.cancel(r.id, "operador")).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/cancelado/) });
   });
 
   it("falhou: 409 'já terminou (falhou)'", async () => {
     docker.execToFile = async () => {
       throw new Error("pg_dump: conexão recusada");
     };
-    const r = await service.runNow(P1, "kelvin");
+    const r = await service.runNow(P1, "operador");
     await service.idle();
-    await expect(service.cancel(r.id, "kelvin")).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/falhou/) });
+    await expect(service.cancel(r.id, "operador")).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/falhou/) });
   });
 
   it("dois pedidos para o mesmo backup rodando: o segundo devolve o mesmo, sem auditar de novo", async () => {
     const r = await startAndReach((op) => op.startsWith("dump c-db app"));
-    const first = await service.cancel(r.id, "kelvin");
+    const first = await service.cancel(r.id, "operador");
     const second = await service.cancel(r.id, "outra-pessoa");
     expect(second.cancel).toEqual(first.cancel);
     await service.idle();
@@ -895,19 +895,19 @@ describe("pedidos que não cancelam nada", () => {
   });
 
   it("restauração, conferência e teste de restauração: 409 not_cancellable", async () => {
-    await service.runNow("panel", "kelvin");
+    await service.runNow("panel", "operador");
     await service.idle();
     const file = (await localCopies("_painel"))[0]!;
     gate.arm((op) => op === "test", "manual");
-    const verify = await service.verify("panel", { fileName: file, where: "local" }, "kelvin");
+    const verify = await service.verify("panel", { fileName: file, where: "local" }, "operador");
     await gate.reached;
-    await expect(service.cancel(verify.id, "kelvin")).rejects.toMatchObject({ statusCode: 409, code: "not_cancellable" });
+    await expect(service.cancel(verify.id, "operador")).rejects.toMatchObject({ statusCode: 409, code: "not_cancellable" });
     gate.free();
   });
 
   it("registro inexistente ou fora do alcance: 404 igual", async () => {
-    await expect(service.cancel("nao-existe", "kelvin")).rejects.toMatchObject({ statusCode: 404, code: "not_found" });
-    const r = await service.runNow("panel", "kelvin");
+    await expect(service.cancel("nao-existe", "operador")).rejects.toMatchObject({ statusCode: 404, code: "not_found" });
+    const r = await service.runNow("panel", "operador");
     await expect(service.cancel(r.id, "token-x", () => false)).rejects.toMatchObject({ statusCode: 404, code: "not_found" });
     await service.idle();
     expect((await service.record(r.id)).status).toBe("success");
