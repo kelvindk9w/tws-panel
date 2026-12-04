@@ -387,6 +387,96 @@ describe("S3Storage", () => {
   });
 });
 
+describe("envio cancelado (\"Cancelar backup\")", () => {
+  /** O servidor recebe o pedido que bate e nunca responde (um envio longo no meio). */
+  function stall(match: (req: IncomingMessage) => boolean): void {
+    const original = fake.server.listeners("request")[0] as (req: IncomingMessage, res: ServerResponse) => void;
+    fake.server.removeAllListeners("request");
+    fake.server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+      if (match(req)) {
+        fake.requests.push(`${req.method} ${req.url} (segurado)`);
+        req.resume();
+        return;
+      }
+      original(req, res);
+    });
+  }
+
+  it("de uma vez só: interrompido no meio, sem tentar de novo (um pedido só) e com o erro 'cancelled'", async () => {
+    const file = path.join(dir, "a.7z");
+    await writeFile(file, Buffer.from("conteudo do backup"));
+    stall((req) => req.method === "PUT");
+    const ctl = new AbortController();
+    const p = storage().upload("TWS Panel Backups/x/2026-10-14_03-00.7z", file, { signal: ctl.signal });
+    setTimeout(() => ctl.abort(), 100);
+    const err = await p.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageError);
+    expect((err as StorageError).code).toBe("cancelled");
+    expect(fake.requests.filter((r) => r.startsWith("PUT"))).toHaveLength(1);
+    expect(fake.objects.size).toBe(0);
+  });
+
+  it("em partes: parada na segunda parte, o envio aberto é abortado no armazenamento (DELETE uploadId) e nada fica", async () => {
+    const file = path.join(dir, "grande.7z");
+    await writeFile(file, Buffer.alloc(2_500_000, 3));
+    stall((req) => req.url?.includes("partNumber=2") === true);
+    const ctl = new AbortController();
+    const sent: number[] = [];
+    const p = storage({ partSize: 1_000_000, multipartThreshold: 1_500_000 }).upload("TWS Panel Backups/x/2026-10-14_03-00.7z", file, {
+      signal: ctl.signal,
+      onBytes: (n) => sent.push(n),
+    });
+    setTimeout(() => ctl.abort(), 150);
+    const err = await p.catch((e: unknown) => e);
+    expect((err as StorageError).code).toBe("cancelled");
+    expect(sent).toEqual([1_000_000]);
+    // a parte 2 foi pedida uma vez só (sem nova tentativa), e o envio aberto foi abortado
+    expect(fake.requests.filter((r) => r.includes("partNumber=2"))).toHaveLength(1);
+    expect(fake.requests.some((r) => r.startsWith("DELETE") && r.includes("uploadId="))).toBe(true);
+    expect(fake.uploads.size).toBe(0);
+    expect(fake.objects.size).toBe(0);
+  });
+
+  it("em partes: cancelado entre uma parte e outra, a próxima nem sai e o envio é abortado", async () => {
+    const file = path.join(dir, "grande.7z");
+    await writeFile(file, Buffer.alloc(2_500_000, 3));
+    const ctl = new AbortController();
+    const p = storage({ partSize: 1_000_000, multipartThreshold: 1_500_000 }).upload("TWS Panel Backups/x/2026-10-14_03-00.7z", file, {
+      signal: ctl.signal,
+      onBytes: () => ctl.abort(), // a primeira parte aceita: o cancelamento chega
+    });
+    expect(((await p.catch((e: unknown) => e)) as StorageError).code).toBe("cancelled");
+    expect(fake.requests.filter((r) => r.includes("partNumber"))).toHaveLength(1);
+    expect(fake.uploads.size).toBe(0);
+    expect(fake.objects.size).toBe(0);
+  });
+
+  it("já cancelado antes de começar: nenhum pedido sai", async () => {
+    const file = path.join(dir, "a.7z");
+    await writeFile(file, Buffer.from("x"));
+    const ctl = new AbortController();
+    ctl.abort();
+    expect(((await storage().upload("k", file, { signal: ctl.signal }).catch((e: unknown) => e)) as StorageError).code).toBe("cancelled");
+    expect(fake.requests).toEqual([]);
+  });
+
+  it("servidor com erro 500 e o cancelamento no meio das tentativas: para de tentar", async () => {
+    const file = path.join(dir, "a.7z");
+    await writeFile(file, Buffer.from("x"));
+    const ctl = new AbortController();
+    fake.server.removeAllListeners("request");
+    fake.server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+      fake.requests.push(`${req.method} ${req.url}`);
+      req.resume();
+      ctl.abort(); // o cancelamento chega junto com a primeira resposta de erro
+      req.on("end", () => xmlError(res, 500, "InternalError"));
+    });
+    const err = await storage().upload("k", file, { signal: ctl.signal }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageError);
+    expect(fake.requests).toHaveLength(1);
+  });
+});
+
 describe("bytes do envio e do download (progresso do backup)", () => {
   it("envio em partes: os bytes aceitos chegam acumulados a cada parte, até o tamanho do arquivo", async () => {
     const file = path.join(dir, "grande.7z");
