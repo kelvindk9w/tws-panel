@@ -15,6 +15,13 @@
  *    (`--volumes-from` ou `-v volume:/v`, imagem PAAS_HOST_HELPER_IMAGE) que
  *    esvazia a pasta e extrai o .tar;
  *  - tamanho: o mesmo auxiliar roda `du -sk` em cada montagem;
+ *  - cancelamento ("Cancelar backup"): o dump roda com `docker exec -e
+ *    TWS_BACKUP_JOB=<id do backup>`. Matar o cliente `docker exec` não mata o
+ *    processo dentro do container (moby#9098): ao cancelar, o cliente é
+ *    encerrado e outro `docker exec` varre /proc/<pid>/environ no container e
+ *    manda TERM (e, se ainda houver, KILL) a quem tem essa marca. Funciona sem
+ *    procps (Debian e Alpine). O `docker cp` não cria processo no container (o
+ *    daemon lê o arquivo): encerrar o cliente basta;
  *  - teste de restauração: um container DESCARTÁVEL da imagem do banco
  *    (`docker run -d --network none`, sem volumes do projeto, com limite de
  *    memória, CPU e processos, sem baixar imagem), sempre com o rótulo
@@ -34,6 +41,45 @@ export interface ProjectContainer {
   service: string;
   running: boolean;
 }
+
+/** Variável que marca os processos de um backup dentro do container do banco (o valor é o id do backup). */
+export const BACKUP_JOB_ENV = "TWS_BACKUP_JOB";
+
+/** Id de backup aceito na marca: o mesmo formato das rotas (letras, números, `_` e `-`, até 64). Nada de shell. */
+const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidJobId(id: string): boolean {
+  return JOB_ID_RE.test(id);
+}
+
+/**
+ * Encerra, dentro do container, os processos com `TWS_BACKUP_JOB=$1` no ambiente: TERM, espera até 5 s e manda KILL
+ * a quem sobrou. Só usa sh, tr, grep, kill e sleep (busybox ou coreutils); /proc/<pid>/environ é lido do próprio
+ * container. O id chega como argumento ($1) e a comparação é de texto fixo da linha inteira (`grep -qxF`): nem
+ * expressão regular, nem prefixo de outro id. O próprio script roda sem a marca, então nunca se encerra.
+ */
+export const KILL_JOB_SCRIPT = [
+  'want="TWS_BACKUP_JOB=$1"',
+  "marked() {",
+  "  for d in /proc/[0-9]*; do",
+  '    p="${d#/proc/}"',
+  '    [ "$p" = "$$" ] && continue',
+  '    if tr \'\\000\' \'\\n\' < "$d/environ" 2>/dev/null | grep -qxF "$want"; then echo "$p"; fi',
+  "  done",
+  "}",
+  'pids="$(marked)"',
+  '[ -n "$pids" ] || exit 0',
+  "kill -TERM $pids 2>/dev/null",
+  "i=0",
+  'while [ "$i" -lt 5 ]; do',
+  "  sleep 1",
+  '  pids="$(marked)"',
+  '  [ -n "$pids" ] || exit 0',
+  "  i=$((i + 1))",
+  "done",
+  "kill -KILL $pids 2>/dev/null",
+  "exit 0",
+].join("\n");
 
 /** Rótulo de todo container descartável do teste de restauração: só um container com ele é removido. */
 export const SANDBOX_LABEL = RESTORE_CHECK_LABEL;
@@ -129,11 +175,18 @@ export interface BackupDocker {
 /** Quem acompanha os bytes de um comando que grava num arquivo (o progresso do backup). */
 export interface ByteCounter {
   onBytes?: (bytes: number) => void;
+  /** "Cancelar backup": encerra o comando na hora (e o que ele rodava no container, ver `job`). */
+  signal?: AbortSignal;
 }
 
 /** A saída de um dump: contada (sem compressão) e, se pedido, comprimida no caminho. */
 export interface DumpOutput extends ByteCounter {
   compress?: DumpCompression;
+  /**
+   * Id do backup: o dump roda com `TWS_BACKUP_JOB=<id>` no ambiente e, se `signal` interromper, os processos com essa
+   * marca são encerrados dentro do container. Só letras, números, `_` e `-` (até 64); outro valor é recusado.
+   */
+  job?: string;
 }
 
 export interface DockerCliOptions {
@@ -151,6 +204,9 @@ interface RunOptions {
   /** Cada pedaço da saída padrão que vai para `stdoutFile` (contagem de bytes; um erro nela é ignorado). */
   onStdoutBytes?: (bytes: number) => void;
   timeoutMs?: number;
+  /** Interrompe o comando (e o compressor); com `job`, encerra também os processos marcados no container. */
+  signal?: AbortSignal;
+  job?: { container: string; id: string };
 }
 
 const RESTORE_PATH_SCRIPT = [
@@ -245,7 +301,20 @@ export class DockerCli implements BackupDocker {
 
   private run(args: string[], o: RunOptions = {}): Promise<{ stdout: string; stderr: string; rawBytes: number }> {
     return new Promise((resolve, reject) => {
+      // cancelado antes de começar: nada roda
+      if (o.signal?.aborted) return reject(new Error("interrompido: o backup foi cancelado"));
       const child = spawn("docker", args, { env: this.env, stdio: ["pipe", "pipe", "pipe"] });
+      // "Cancelar backup": encerra o cliente e, com `job`, os processos marcados dentro do container (o cliente
+      // morto não leva junto o que roda lá dentro, moby#9098). A promessa só termina depois da varredura.
+      let aborted = false;
+      let killing: Promise<void> = Promise.resolve();
+      const onAbort = (): void => {
+        if (aborted) return;
+        aborted = true;
+        child.kill("SIGKILL");
+        if (o.job) killing = this.killJob(o.job.container, o.job.id);
+      };
+      o.signal?.addEventListener("abort", onAbort, { once: true });
       const input = o.stdinFile ? (typeof o.stdinFile === "string" ? createReadStream(o.stdinFile) : o.stdinFile) : null;
       let stdout = "";
       let stderr = "";
@@ -268,7 +337,7 @@ export class DockerCli implements BackupDocker {
       let sinkDone: Promise<void> = Promise.resolve();
       if (o.stdoutFile && o.compress) {
         // Docker → zstd → arquivo: o compressor grava o arquivo; a falha dele (ausente, disco cheio) encerra o docker.
-        const compressor = compressToFile(o.stdoutFile, { timeoutMs: o.timeoutMs ?? this.timeoutMs });
+        const compressor = compressToFile(o.stdoutFile, { timeoutMs: o.timeoutMs ?? this.timeoutMs, ...(o.signal ? { signal: o.signal } : {}) });
         sink = compressor.input;
         const out = sink;
         sinkDone = compressor.done.catch((err: Error) => {
@@ -308,6 +377,7 @@ export class DockerCli implements BackupDocker {
       });
       child.on("error", (err) => {
         clearTimeout(timer);
+        o.signal?.removeEventListener("abort", onAbort);
         // nada vai sair do docker: o compressor recebe o fim (e termina) e a entrada é encerrada
         sink?.end();
         input?.destroy();
@@ -315,10 +385,12 @@ export class DockerCli implements BackupDocker {
       });
       child.on("close", (code) => {
         clearTimeout(timer);
+        o.signal?.removeEventListener("abort", onAbort);
         // Entrada que não chegou ao fim (o docker saiu antes): encerra o fluxo, para o zstd que o alimenta não ficar
         // parado esperando quem leia.
         if (input && !input.readableEnded) input.destroy();
-        void sinkDone.then(() => {
+        void Promise.all([sinkDone, killing]).then(() => {
+          if (aborted) return reject(new Error("interrompido: o backup foi cancelado"));
           if (fileError) return reject(fileError);
           if (timedOut) return reject(new Error("o comando passou do prazo e foi interrompido"));
           // `stderr` fica no erro: quem restaura de um arquivo mostra o final dele (até 20 mil caracteres) como saída da falha.
@@ -392,12 +464,30 @@ export class DockerCli implements BackupDocker {
   }
 
   async execToFile(container: string, script: string, args: string[], outFile: string, opts?: DumpOutput): Promise<{ stderr: string; rawBytes: number }> {
-    const { stderr, rawBytes } = await this.run(["exec", container, "sh", "-c", script, "sh", ...args], {
+    const job = opts?.job;
+    // o id vira argumento do docker (sem shell) e do script de varredura ($1): mesmo assim, só o formato esperado
+    if (job !== undefined && !isValidJobId(job)) throw new Error("identificador do backup inválido para marcar o dump");
+    const { stderr, rawBytes } = await this.run(["exec", ...(job ? ["-e", `${BACKUP_JOB_ENV}=${job}`] : []), container, "sh", "-c", script, "sh", ...args], {
       stdoutFile: outFile,
       onStdoutBytes: opts?.onBytes,
       compress: opts?.compress,
+      signal: opts?.signal,
+      ...(job ? { job: { container, id: job } } : {}),
     });
     return { stderr, rawBytes };
+  }
+
+  /**
+   * Encerra, dentro do container, os processos do backup `id` (marcados com TWS_BACKUP_JOB). Sem o container (parado,
+   * apagado) ou sem resposta do Docker, não há o que encerrar: segue sem erro.
+   */
+  async killJob(container: string, id: string): Promise<void> {
+    if (!isValidJobId(id)) return;
+    try {
+      await this.run(["exec", container, "sh", "-c", KILL_JOB_SCRIPT, "sh", id], { timeoutMs: 30_000 });
+    } catch {
+      /* container parado ou sumido: nada sobrou rodando nele */
+    }
   }
 
   async execCapture(container: string, script: string, args: string[]): Promise<string> {
@@ -409,7 +499,8 @@ export class DockerCli implements BackupDocker {
   }
 
   async copyOut(container: string, path: string, outFile: string, opts?: ByteCounter): Promise<void> {
-    await this.run(["cp", `${container}:${path}`, "-"], { stdoutFile: outFile, onStdoutBytes: opts?.onBytes });
+    // o docker cp é feito pelo daemon (nenhum processo no container): cancelar encerra o cliente e basta
+    await this.run(["cp", `${container}:${path}`, "-"], { stdoutFile: outFile, onStdoutBytes: opts?.onBytes, signal: opts?.signal });
   }
 
   async copyIn(container: string, parentPath: string, tarFile: string): Promise<void> {
