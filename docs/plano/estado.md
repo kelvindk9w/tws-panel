@@ -1,6 +1,6 @@
 # Estado do trabalho — TWS Panel
 
-Atualizado em: 2026-12-03
+Atualizado em: 2026-12-04
 
 Este arquivo cobre **só o trabalho do painel** (este repositório público) e só o que é **de longa
 duração**: itens parados, pendências, ideias, decisões e uma lista curta do que entrou por último. A
@@ -279,7 +279,17 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   5. Recuo e linhas em branco em `ProjectBackupsCard.tsx`.
   6. Segurança, anterior a esta tarefa: `apps/server/src/services/database-sql.ts:65` passa o nome do banco solto em `psql -d "$1"`; aplicar a conninfo entre aspas.
 - **Validação na sandbox (Docker real):** listagem dos bancos com tamanho no Postgres e no MySQL 8/MariaDB (`ONLY_FULL_GROUP_BY`); `pg_dump` com nome com espaço, aspas e acento; usuário não-superusuário (imagem Bitnami); `--` no `mysqldump`/`mariadb-dump`; restauração com um banco de fora conferindo que ficou intacto nos dois motores; restauração que falha no meio; backup MySQL antigo; "Restaurar de outro servidor"; e um banco de alguns GB medindo o tempo.
-- **Próxima tarefa do backup, depois da pequena:** compactação rápida dos dumps e botão de cancelar (projeto em preparação).
+- **Próxima tarefa do backup:** a compactação rápida já foi integrada (abaixo); falta o botão de cancelar (C2).
+
+### Backup: compactação rápida (2026-12-04)
+
+- C1 `fix/backup-compactacao-rapida` integrada na `dev` em 2026-12-04 (aprovada em `9dfe100f`, ciclo 2; reprovada no ciclo 1 em `df8b223a`; merge `1a5c6602ee700bf37dcb5758ac3e6589c9c878ed`); **fora da `sandbox` e da `main`**.
+- **O que muda, pelo comportamento:** os dumps passam a ser comprimidos com zstd -3 no próprio painel (`.sql.zst`); o `.7z` é feito em duas etapas (o resto em LZMA2 -mx=1, os dumps só guardados, sem recomprimir); a cópia externa cifrada usa nomes cifrados; o `7zz` e o `zstd` rodam com nice 10; na restauração, cada `.zst` é conferido com `zstd -t` antes de parar o projeto; backups antigos (`.sql`) continuam restaurando.
+- **Medição local de referência (1 GB, 2 vCPU):** 7-Zip -mx=5 a 0,7 MB/s contra zstd -3 a cerca de 186 MB/s; o arquivo fica cerca de 35% maior.
+- **Nota para o CHANGELOG e as notas da v0.2.0:** os dumps passam a `.zst`; para abrir à mão, 7-Zip 24.01 ou mais novo e `zstd -dc ... | psql`; um painel ANTIGO não restaura backups novos.
+- **Próximas:** C2 `feat/backup-cancelar` e C3 `feat/backup-sem-progresso` (plano pronto; os números da C3 estão por decidir com o Kelvin).
+- **Pendências do revisor (pequenas):** (1) `compressedFiles` trata `compression: null` como comprimido, diferente de `dumpCompressionOf`; usar `dumpCompressionOf(...) !== null`; (2) teste `*.docker-real` com dump `.zst` usando o zstd do runner do CI; (3) registrar onde rodar o teste com `7zz` real (`PAAS_TEST_7Z`), que o CI não roda.
+- **Validação na sandbox (acrescentar à lista acima):** `zstd` e `7zz` presentes na imagem; Postgres 17 e um antigo (12/13) com 3 a 5 GB (tempo por fase, tamanho, nice com `medir-queda.sh`, tempo do `zstd -t`); restaurar local e externo cifrado, teste de restauração, "Restaurar de outro servidor" e "Restaurar de um arquivo"; restaurar um backup ANTIGO da `main`; MySQL 8, MariaDB 11 com bancos desmarcados e Mongo 7; abrir à mão; `.7z` com o `.zst` cortado de propósito (recusado sem parar o projeto); `ps -o pid,ni,cmd` mostrando NI 10; espaço em disco no acréscimo ao `.7z`.
 
 ### Lacunas de segurança triadas
 
