@@ -603,8 +603,66 @@ export interface BackupEncryptionInfo {
   lastTestOk: boolean | null;
 }
 
-export type BackupRunStatus = "queued" | "running" | "success" | "warning" | "failed";
-export type BackupRemoteState = "none" | "uploading" | "uploaded" | "verified" | "failed" | "skipped";
+/**
+ * `cancelled` = alguém pediu "Cancelar backup" (na fila ou rodando). Não é falha: não dispara `backup_failed`, não
+ * entra nas contagens de falha e não faz a agenda rodar de novo na hora.
+ */
+export type BackupRunStatus = "queued" | "running" | "success" | "warning" | "failed" | "cancelled";
+/** `cancelled` = a cópia externa foi cancelada junto com o backup (a da VPS, se já tinha sido salva, ficou). */
+export type BackupRemoteState = "none" | "uploading" | "uploaded" | "verified" | "failed" | "skipped" | "cancelled";
+
+/**
+ * Em que etapa está um backup (o que o "Cancelar backup" interrompe e o que acontece com o que já foi feito):
+ *  - queued: na fila (sai da fila; nada foi feito);
+ *  - waiting_deploy: esperando o deploy do projeto terminar (para de esperar);
+ *  - checks: conferências e espaço em disco (para entre um passo e outro);
+ *  - dump: dump dos bancos (o processo no container também é interrompido; o banco não muda);
+ *  - files: cópia de volumes, pastas, código ou do diretório do painel;
+ *  - email_stopped: cópia do e-mail com o servidor parado (a cópia para; ele é religado sempre);
+ *  - compress_local: montando a cópia da VPS (nada novo entra na VPS; as cópias antigas ficam);
+ *  - local_saved: a cópia da VPS já foi salva (ela fica; a externa não é feita);
+ *  - compress_remote: montando a cópia externa cifrada (ela é apagada; a da VPS fica);
+ *  - upload: enviando ao armazenamento externo (o envio é interrompido e descartado; a da VPS fica);
+ *  - remote_verify: conferindo a cópia externa (ela fica como "enviada, não conferida"; a da VPS fica);
+ *  - remote_cleanup: apagando as cópias externas antigas: ponto sem volta, o cancelamento é ignorado.
+ */
+export const BACKUP_STAGES = [
+  "queued",
+  "waiting_deploy",
+  "checks",
+  "dump",
+  "files",
+  "email_stopped",
+  "compress_local",
+  "local_saved",
+  "compress_remote",
+  "upload",
+  "remote_verify",
+  "remote_cleanup",
+] as const;
+export type BackupStage = (typeof BACKUP_STAGES)[number];
+
+/** Um backup cancelado (ou com o cancelamento pedido e ainda parando). */
+export interface BackupCancelInfo {
+  /** Quando foi pedido. */
+  at: string;
+  /** Quem pediu (usuário da sessão ou nome do token). */
+  by: string;
+  /** Etapa em que estava quando o pedido chegou. */
+  stage: BackupStage;
+  /** A cópia da VPS já tinha sido salva e ficou (cancelou só a externa). */
+  localKept: boolean;
+}
+
+/**
+ * Dá para cancelar este registro agora? Só backup (não restauração, conferência nem teste de restauração), na fila ou
+ * rodando, sem um cancelamento já pedido e fora do ponto sem volta (apagar as cópias externas antigas).
+ */
+export function backupCancellable(record: Pick<BackupRecord, "operation" | "status" | "stage" | "cancel">): boolean {
+  if (record.operation !== "backup" || record.cancel) return false;
+  if (record.status === "queued") return true;
+  return record.status === "running" && record.stage !== "remote_cleanup";
+}
 
 export interface BackupRunStep {
   label: string;
@@ -695,6 +753,10 @@ export interface BackupRecord {
   scope?: BackupScope;
   /** Backup em andamento: progresso por bytes da fase atual (ausente/null = sem medição). */
   progress?: BackupProgress | null;
+  /** Backup na fila ou rodando: a etapa atual (o "Cancelar backup" diz o que acontece nela). Some no fim. */
+  stage?: BackupStage | null;
+  /** Backup com "Cancelar backup" pedido: quem, quando, em que etapa e se a cópia da VPS ficou. */
+  cancel?: BackupCancelInfo | null;
   /**
    * Backup: bancos que ficaram de fora POR ESCOLHA (desmarcados). Não é backup incompleto: não alerta e não muda a
    * retenção. Ausente = nenhum (ou registro anterior a esta opção).

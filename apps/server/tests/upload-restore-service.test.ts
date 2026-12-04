@@ -715,6 +715,14 @@ describe("backup completo antes", () => {
     expect(execs).toEqual([]);
   });
 
+  it("backup cancelado (\"Cancelar backup\") também aborta, dizendo que foi cancelado", async () => {
+    backupRecord = record({ status: "cancelled", fileName: null });
+    const { job } = await restoreWith(PG_SQL, { backup: "full" });
+    expect(job.error).toMatchObject({ code: "backup_failed" });
+    expect(job.error?.message).toContain("o backup foi cancelado");
+    expect(execs).toEqual([]);
+  });
+
   it("backup que não consegue começar aborta", async () => {
     runNowError = new Error("7-Zip ausente");
     const { job } = await restoreWith(PG_SQL, { backup: "full" });

@@ -418,6 +418,22 @@ o número de cópias que ficam na VPS e fora. **Fazer backup agora** a qualquer 
 barra com a fase (copiando bancos e arquivos, compactando, enviando ou conferindo a cópia externa), os
 bytes feitos ("1,2 GB de cerca de 3,4 GB"), a velocidade e, quando dá para prever, quanto tempo falta.
 
+**Cancelar backup.** Junto da barra (e de um backup ainda na fila), o botão **Cancelar backup** pede
+confirmação e diz o que acontece na etapa em que o backup está:
+
+- **Na fila:** ele sai da fila; nada foi feito.
+- **Copiando os bancos ou os arquivos:** a cópia para (o dump é encerrado dentro do container); o banco e
+  os arquivos não mudam, nada novo é gravado e as cópias anteriores continuam.
+- **Copiando o e-mail:** a cópia para e o servidor de e-mail é religado antes de o backup terminar.
+- **Montando a cópia da VPS:** o arquivo pela metade é apagado; as cópias anteriores continuam.
+- **Depois de salvar a cópia da VPS:** ela fica (é um backup de verdade). Só a cópia externa é
+  cancelada: o envio é interrompido e a parte já enviada é apagada; se ela já tinha sido enviada e
+  estava sendo conferida, fica no armazenamento como "enviada, não conferida".
+- **Apagando as cópias externas antigas:** é o fim; não dá mais para cancelar.
+
+Cancelado não é falha: não chega aviso de falha e a agenda segue no próximo horário. O histórico
+mostra o selo **Cancelado**, quem cancelou e o que ficou.
+
 **Só o banco.** Na aba **Backups** do projeto, ao lado de **Fazer backup agora**, o botão **Só o
 banco** faz um backup rápido só dos bancos de dados marcados, sem volumes, arquivos e código. Serve
 para guardar o banco antes de mexer nele (uma migração, uma limpeza, uma importação) sem esperar a

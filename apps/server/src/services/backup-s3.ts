@@ -38,9 +38,10 @@ export interface BackupStorage {
   test(): Promise<void>;
   /**
    * `opts.onBytes`: bytes já aceitos pelo armazenamento (acumulado), a cada parte do envio em partes; no
-   * envio de uma vez só (até o limite do envio em partes), uma vez, no fim.
+   * envio de uma vez só (até o limite do envio em partes), uma vez, no fim. `opts.signal`: "Cancelar backup"
+   * interrompe o envio na hora, sem tentar de novo; no envio em partes, o envio aberto é abortado no armazenamento.
    */
-  upload(key: string, filePath: string, opts?: { onBytes?: (sent: number) => void }): Promise<void>;
+  upload(key: string, filePath: string, opts?: { onBytes?: (sent: number) => void; signal?: AbortSignal }): Promise<void>;
   /** `opts.signal`: interrompe o download (o teste de restauração cancelado). `opts.onBytes`: cada pedaço recebido. */
   download(key: string, filePath: string, opts?: { signal?: AbortSignal; onBytes?: (bytes: number) => void }): Promise<void>;
   /** Arquivos com o prefixo (sem as "subpastas"). */
@@ -55,7 +56,7 @@ export interface BackupStorage {
 export class StorageError extends Error {
   constructor(
     message: string,
-    readonly code: "unreachable" | "invalid_credentials" | "access_denied" | "no_such_bucket" | "not_found" | "server_error",
+    readonly code: "unreachable" | "invalid_credentials" | "access_denied" | "no_such_bucket" | "not_found" | "server_error" | "cancelled",
   ) {
     super(message);
     this.name = "StorageError";
@@ -127,6 +128,11 @@ export function signV4(input: SignInput): string {
 // ---------------------------------------------------------------------------
 // Cliente
 // ---------------------------------------------------------------------------
+
+/** Envio ou download interrompido por "Cancelar backup" (ou "Cancelar teste"). */
+function cancelledError(): StorageError {
+  return new StorageError("Interrompido: o backup foi cancelado.", "cancelled");
+}
 
 export interface S3StorageOptions {
   endpoint: string;
@@ -219,6 +225,8 @@ export class S3Storage implements BackupStorage {
         signal: input.signal ? AbortSignal.any([AbortSignal.timeout(this.opts.timeoutMs), input.signal]) : AbortSignal.timeout(this.opts.timeoutMs),
       });
     } catch {
+      // interrompido por quem pediu (cancelado): não é falha de rede e não se tenta de novo
+      if (input.signal?.aborted) throw cancelledError();
       throw new StorageError(
         `Não foi possível falar com ${this.base.host}. Confira o endereço (endpoint) e a internet da VPS.`,
         "unreachable",
@@ -252,16 +260,17 @@ export class S3Storage implements BackupStorage {
     return new StorageError(`O armazenamento respondeu com erro ${status}${code ? ` (${code})` : ""}. Tente de novo em instantes.`, "server_error");
   }
 
-  /** Repete o envio em erro do servidor ou de rede (até 3 tentativas). */
-  private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  /** Repete o envio em erro do servidor ou de rede (até 3 tentativas); cancelado (`signal`), não repete. */
+  private async withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     let last: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (signal?.aborted) throw cancelledError();
       try {
         return await fn();
       } catch (err) {
         last = err;
         const retriable = err instanceof StorageError && (err.code === "server_error" || err.code === "unreachable");
-        if (!retriable) throw err;
+        if (!retriable || signal?.aborted) throw err;
       }
     }
     throw last;
@@ -276,7 +285,9 @@ export class S3Storage implements BackupStorage {
     await this.request({ method: "DELETE", key });
   }
 
-  async upload(key: string, filePath: string, opts?: { onBytes?: (sent: number) => void }): Promise<void> {
+  async upload(key: string, filePath: string, opts?: { onBytes?: (sent: number) => void; signal?: AbortSignal }): Promise<void> {
+    const signal = opts?.signal;
+    if (signal?.aborted) throw cancelledError();
     const report = (sent: number): void => {
       try {
         opts?.onBytes?.(sent);
@@ -290,22 +301,21 @@ export class S3Storage implements BackupStorage {
       if (size <= this.opts.multipartThreshold) {
         const body = Buffer.alloc(size);
         await handle.read(body, 0, size, 0);
-        await this.withRetry(() => this.request({ method: "PUT", key, body }));
+        await this.withRetry(() => this.request({ method: "PUT", key, body, signal }), signal);
         report(size);
         return;
       }
-      const init = await this.request({ method: "POST", key, query: { uploads: "" } });
+      const init = await this.request({ method: "POST", key, query: { uploads: "" }, signal });
       const uploadId = xmlValues(await init.text(), "UploadId")[0];
       if (!uploadId) throw new StorageError("O armazenamento não abriu o envio em partes.", "server_error");
       const etags: string[] = [];
       try {
         for (let offset = 0, n = 1; offset < size; offset += this.opts.partSize, n++) {
+          if (signal?.aborted) throw cancelledError();
           const length = Math.min(this.opts.partSize, size - offset);
           const body = Buffer.alloc(length);
           await handle.read(body, 0, length, offset);
-          const res = await this.withRetry(() =>
-            this.request({ method: "PUT", key, query: { partNumber: String(n), uploadId }, body }),
-          );
+          const res = await this.withRetry(() => this.request({ method: "PUT", key, query: { partNumber: String(n), uploadId }, body, signal }), signal);
           etags.push(res.headers.get("etag") ?? "");
           report(offset + length);
         }
@@ -313,8 +323,11 @@ export class S3Storage implements BackupStorage {
           "<CompleteMultipartUpload>" +
           etags.map((etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${etag}</ETag></Part>`).join("") +
           "</CompleteMultipartUpload>";
-        await this.request({ method: "POST", key, query: { uploadId }, body: Buffer.from(xml) });
+        if (signal?.aborted) throw cancelledError();
+        await this.request({ method: "POST", key, query: { uploadId }, body: Buffer.from(xml), signal });
       } catch (err) {
+        // Aborta o envio aberto (as partes já enviadas somem do armazenamento). Pedido novo, sem o sinal do
+        // cancelamento e sem tentar de novo: uma falha aqui não muda o resultado.
         await this.request({ method: "DELETE", key, query: { uploadId } }).catch(() => undefined);
         throw err;
       }

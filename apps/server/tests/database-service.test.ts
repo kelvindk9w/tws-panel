@@ -991,6 +991,14 @@ describe("backup antes da ação", () => {
     expect(audits[0]!.detail).toContain("Backup antes: completo");
   });
 
+  it("backup cancelado (\"Cancelar backup\"): a ação NÃO roda e o detalhe diz que foi cancelado", async () => {
+    backupSeq = [record("cancelled")];
+    const { final } = await run(make(), truncate, "full");
+    expect(final.status).toBe("failed");
+    expect(final.error).toMatchObject({ code: "backup_failed", detail: "o backup foi cancelado" });
+    expect(calls.some((c) => c.stdin?.includes("TRUNCATE"))).toBe(false);
+  });
+
   it("backup que falha: a ação NÃO roda e a mensagem diz que nada foi alterado", async () => {
     backupSeq = [record("failed", { error: "sem espaço em disco" })];
     const { final } = await run(make(), truncate, "full");

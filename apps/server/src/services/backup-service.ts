@@ -66,6 +66,7 @@ import {
   type BackupExcludedDatabases,
   type ExcludedDatabasesOfService,
   type BackupScope,
+  type BackupStage,
   type BackupApplyDefaultsResult,
   type BackupCatalog,
   type BackupDefaultsRequest,
@@ -151,7 +152,7 @@ import {
   restoreScript,
   serviceOf,
 } from "./backup-detect.js";
-import type { BackupDocker, ProjectContainer } from "./backup-docker.js";
+import type { BackupDocker, DumpOutput, ProjectContainer } from "./backup-docker.js";
 import { suggestPassphrase } from "./backup-passphrase.js";
 import { BackupProgressTracker, NO_PROGRESS, type BackupProgressTrackerOptions } from "./backup-progress.js";
 import { StorageError, type BackupStorage, type StoredObject } from "./backup-s3.js";
@@ -218,7 +219,8 @@ export interface BackupProjects {
 
 /** tar local (pasta do código dos projetos que não vêm do GitHub). */
 export interface LocalTar {
-  create(parent: string, name: string, outFile: string): Promise<void>;
+  /** `signal`: "Cancelar backup" encerra o tar na hora. */
+  create(parent: string, name: string, outFile: string, signal?: AbortSignal): Promise<void>;
   extract(file: string, parent: string): Promise<void>;
 }
 
@@ -611,6 +613,23 @@ function uniqueNamer(): { unique: (dir: string, base: string, ext: string) => st
  */
 class NothingToBackup extends BackupFailure {}
 
+/** "Cancelar backup": o backup parou entre um passo e outro (ou o passo foi interrompido). */
+class BackupCancelled extends BackupFailure {
+  constructor() {
+    super("Backup cancelado.");
+  }
+}
+
+/** Um backup rodando e o seu cancelamento ("Cancelar backup"). */
+interface BackupRun {
+  /** Interrompe o passo em andamento (dump, cópia, tar, 7-Zip, zstd, envio, download, hash). */
+  abort: AbortController;
+  /** Pedido de cancelamento (null = ninguém pediu). */
+  cancel: { at: string; by: string; stage: BackupStage } | null;
+  /** Ponto sem volta (apagar as cópias externas antigas): o pedido que chegar não para mais nada (409). */
+  pastReturn: boolean;
+}
+
 /** O backup está cifrado com uma senha que o painel não tem. */
 class NoPassword extends BackupFailure {}
 
@@ -771,9 +790,24 @@ function reasonOf(err: unknown): string {
   return raw.slice(0, 300);
 }
 
-async function sha256File(file: string): Promise<string> {
+/** Espera `ms`; com `signal` disparado, volta na hora (quem chama confere o cancelamento). */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** SHA-256 de um arquivo. `signal`: "Cancelar backup" interrompe a leitura (AbortError). */
+async function sha256File(file: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  for await (const chunk of createReadStream(file, { signal })) hash.update(chunk as Buffer);
   return hash.digest("hex");
 }
 
@@ -791,7 +825,9 @@ const TEMP_FILE_RE = /\.(tmp|partial)$/;
  * copiar foi apagado de propósito (não faz parte do estado); arquivo que
  * existe e não pode ser lido faz o backup FALHAR, dizendo qual.
  */
-async function snapshotTree(src: string, dst: string, rel: string, onFile?: (bytes: number) => void): Promise<void> {
+async function snapshotTree(src: string, dst: string, rel: string, onFile?: (bytes: number) => void, signal?: AbortSignal): Promise<void> {
+  // "Cancelar backup": para antes do próximo arquivo
+  if (signal?.aborted) throw new BackupCancelled();
   let info;
   try {
     info = await lstat(src);
@@ -806,7 +842,7 @@ async function snapshotTree(src: string, dst: string, rel: string, onFile?: (byt
       await mkdir(dst, { mode: info.mode & 0o777 });
       for (const name of await readdir(src)) {
         if (TEMP_FILE_RE.test(name)) continue;
-        await snapshotTree(path.join(src, name), path.join(dst, name), `${rel}/${name}`, onFile);
+        await snapshotTree(path.join(src, name), path.join(dst, name), `${rel}/${name}`, onFile, signal);
       }
     } else if (info.isFile()) {
       await withFileLock(src, () => copyFile(src, dst));
@@ -839,9 +875,10 @@ async function dirSize(dir: string, skip: (name: string) => boolean = () => fals
   return total;
 }
 
-function runTar(args: string[]): Promise<void> {
+function runTar(args: string[], signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("tar", args, { stdio: ["ignore", "ignore", "pipe"] });
+    // com `signal`, o Node encerra o tar quando ele dispara (e o "error" abaixo rejeita)
+    const child = spawn("tar", args, { stdio: ["ignore", "ignore", "pipe"], ...(signal ? { signal } : {}) });
     let err = "";
     child.stderr.on("data", (c: Buffer) => (err = (err + c.toString()).slice(-2000)));
     child.on("error", (e) => reject(e));
@@ -850,7 +887,7 @@ function runTar(args: string[]): Promise<void> {
 }
 
 const defaultTar: LocalTar = {
-  create: (parent, name, outFile) => runTar(["-cf", outFile, "-C", parent, name]),
+  create: (parent, name, outFile, signal) => runTar(["-cf", outFile, "-C", parent, name], signal),
   extract: (file, parent) => runTar(["-xf", file, "-C", parent]),
 };
 
@@ -1042,8 +1079,19 @@ export class BackupService {
           interrupted = true;
         } else if (r.status === "running" || r.status === "queued") {
           delete r.progress;
-          r.status = "failed";
-          r.error = "O painel reiniciou durante a operação. Faça de novo.";
+          delete r.stage;
+          if (r.cancel) {
+            // o cancelamento tinha sido pedido (e gravado na hora): o reinício só terminou o que ele já ia parar.
+            // A cópia da VPS pode ter sido salva depois do pedido: vale o que o registro diz agora.
+            if (r.remote === "uploading") {
+              r.remote = "cancelled";
+              r.remoteDetail = "A cópia externa foi cancelada (o painel reiniciou durante o envio).";
+            }
+            BackupService.closeCancelled(r, r.cancel.by, r.cancel.at, r.cancel.stage);
+          } else {
+            r.status = "failed";
+            r.error = "O painel reiniciou durante a operação. Faça de novo.";
+          }
           r.finishedAt ??= new Date(this.now()).toISOString();
           interrupted = true;
         }
@@ -1847,12 +1895,23 @@ export class BackupService {
     const r = job.record;
     r.status = "running";
     r.startedAt = new Date(this.now()).toISOString();
+    // Backup: pode ser cancelado ("Cancelar backup"). Restauração, conferência e teste de restauração, não por aqui.
+    const run: BackupRun | null = r.operation === "backup" ? { abort: new AbortController(), cancel: null, pastReturn: false } : null;
+    if (run) {
+      this.runs.set(r, run);
+      r.stage = "checks";
+    }
     try {
       await job.run(r);
-      if (r.status === "running") r.status = r.warnings.length > 0 || r.remote === "failed" || r.remote === "skipped" ? "warning" : "success";
+      if (run && this.isCancelled(run)) this.markCancelled(r, run);
+      else if (r.status === "running") r.status = r.warnings.length > 0 || r.remote === "failed" || r.remote === "skipped" ? "warning" : "success";
     } catch (err) {
+      // Cancelado: o erro é o do passo interrompido (o processo morto, o envio abortado), não uma falha.
+      if (run && this.isCancelled(run)) {
+        this.markCancelled(r, run);
+      }
       // Só o completo agendado desliga o automático: um só do banco sem banco para copiar é falha e não mexe na agenda.
-      if (err instanceof NothingToBackup && r.trigger === "schedule" && backupScopeOf(r) === "full") {
+      else if (err instanceof NothingToBackup && r.trigger === "schedule" && backupScopeOf(r) === "full") {
         // Agendado e sem nada para copiar: desliga o automático deste projeto,
         // avisa uma vez e registra como aviso (sem alarme de falha).
         r.status = "warning";
@@ -1867,19 +1926,25 @@ export class BackupService {
       }
     }
     for (const s of r.steps) if (s.status === "running") s.status = "done";
-    // Fim (com sucesso ou com falha): o progresso por bytes some do registro.
+    // Fim (com sucesso, falha ou cancelado): o progresso por bytes e a etapa somem do registro.
     this.trackers.get(r)?.clear();
     this.trackers.delete(r);
+    this.runs.delete(r);
     delete r.progress;
+    delete r.stage;
     r.finishedAt = new Date(this.now()).toISOString();
-    if (r.status !== "failed" && r.trigger === "manual") {
+    // Cancelado não conta como nada: nem falha (sem aviso, sem contagem), nem backup feito à mão que solta a agenda.
+    // (markCancelled muda a situação por dentro: o tipo é relido aqui, sem o estreitamento de antes)
+    const final = r.status as BackupRecord["status"];
+    const settled = final !== "failed" && final !== "cancelled";
+    if (settled && r.trigger === "manual") {
       // Os dados do item voltaram (restauração) ou a pessoa fez o backup à mão: a agenda dele vale de novo.
       // O backup só do banco (e a restauração dele) não solta a pausa: os volumes e as pastas não voltaram nem
       // foram copiados, e soltar a agenda deixaria o completo automático rodar sobre eles.
       const full = r.operation === "backup" ? backupScopeOf(r) === "full" : backupScopeFromFileName(r.fileName ?? "") !== "database";
       if ((r.operation === "restore" || r.operation === "backup") && full) this.releaseHold(r.target);
     }
-    if (r.operation === "backup" && r.status !== "failed" && r.target === "panel") delete this.target("panel").heldReason;
+    if (r.operation === "backup" && settled && r.target === "panel") delete this.target("panel").heldReason;
     if (r.operation === "backup" && (r.status === "failed" || r.remote === "failed")) {
       this.opts.notify?.({
         kind: "backup_failed",
@@ -1889,7 +1954,7 @@ export class BackupService {
         path: r.target.startsWith("project:") ? `/projects/${r.target.slice(8)}/backups` : "/settings/backups",
       });
     }
-    if (r.operation === "backup" && r.status !== "failed" && r.local && r.target.startsWith("project:")) {
+    if (r.operation === "backup" && settled && r.local && r.target.startsWith("project:")) {
       await this.queueAutoRestoreCheck(r).catch((err: unknown) => this.log(`Backups: teste de restauração de ${r.targetName} não entrou na fila (${reasonOf(err)}).`));
     }
     await this.persistQuiet({ config: true, history: true });
@@ -1995,6 +2060,120 @@ export class BackupService {
     const found = [this.running?.record, ...this.queue.map((j) => j.record), ...this.history].find((r) => r?.id === id);
     if (!found) throw httpError(404, "not_found", "Registro de backup não encontrado.");
     return BackupService.withScope(found);
+  }
+
+  // -------------------------------------------------------------------------
+  // "Cancelar backup"
+  // -------------------------------------------------------------------------
+
+  /** Backups rodando que podem ser cancelados (o controle de cada um). */
+  private readonly runs = new WeakMap<BackupRecord, BackupRun>();
+
+  /**
+   * "Cancelar backup" (POST /api/backups/records/:id/cancel). Na fila: sai da fila, nada foi feito. Rodando: o passo em
+   * andamento é interrompido (o dump também dentro do container), o que já foi copiado é apagado e a fila anda; o que
+   * acontece em cada etapa está em BACKUP_STAGES (@paas/core). Restauração, conferência e teste de restauração não
+   * são canceláveis aqui (o teste tem "Cancelar teste"). Terminado, ou no ponto sem volta: 409, nada muda.
+   * `canSee`: o alcance de quem pede (token limitado a projetos); fora dele, 404 como inexistente.
+   */
+  async cancel(id: string, actor: string, canSee: (r: BackupRecord) => boolean = () => true): Promise<BackupRecord> {
+    await this.ensureLoaded();
+    const found = [this.running?.record, ...this.queue.map((j) => j.record), ...this.history].find((r) => r?.id === id);
+    if (!found || !canSee(found)) throw httpError(404, "not_found", "Registro de backup não encontrado.");
+    if (found.operation !== "backup") {
+      throw httpError(409, "not_cancellable", "Só um backup pode ser cancelado aqui. A restauração e a conferência não param pela metade; o teste de restauração tem o botão \"Cancelar teste\".");
+    }
+    const at = new Date(this.now()).toISOString();
+    const qi = this.queue.findIndex((j) => j.record === found);
+    if (qi >= 0) {
+      // Na fila: sai dela; nada foi feito.
+      this.queue.splice(qi, 1);
+      this.runExclusions.delete(found);
+      found.status = "cancelled";
+      found.cancel = { at, by: actor, stage: "queued", localKept: false };
+      found.finishedAt = at;
+      delete found.stage;
+      this.audit("backups.cancel", `Backup ${backupScopeOf(found) === "database" ? "só do banco de dados " : ""}de ${found.targetName} cancelado na fila.`, actor, found.targetName);
+      await this.persistQuiet({ history: true });
+      void this.pump(); // fila vazia agora: acorda quem espera o fim (idle)
+      return BackupService.withScope(found);
+    }
+    const run = this.running?.record === found ? this.runs.get(found) : undefined;
+    if (!run || found.status !== "running") {
+      throw httpError(409, "backup_not_running", `Este backup já terminou (${found.status === "cancelled" ? "cancelado" : found.status === "failed" ? "falhou" : "concluído"}). Nada foi alterado.`);
+    }
+    if (run.cancel) return BackupService.withScope(found); // já pedido: o mesmo resultado, sem repetir
+    if (run.pastReturn) {
+      throw httpError(409, "cancel_too_late", "O backup já está no fim (apagando as cópias externas antigas): não dá mais para cancelar. Ele termina sozinho em instantes.");
+    }
+    const stage = found.stage ?? "checks";
+    run.cancel = { at, by: actor, stage };
+    found.cancel = { at, by: actor, stage, localKept: found.local };
+    this.audit("backups.cancel", `Backup ${backupScopeOf(found) === "database" ? "só do banco de dados " : ""}de ${found.targetName} cancelado (etapa: ${stage}).`, actor, found.targetName);
+    // Interrompe o passo em andamento; quem está entre um passo e outro para no próximo checkCancel.
+    run.abort.abort();
+    // Grava o pedido já: se o painel reiniciar antes de o backup parar, a subida fecha o registro como cancelado
+    // (e não como "o painel reiniciou").
+    const answer = BackupService.withScope(found);
+    await this.persistQuiet({ history: true });
+    return answer;
+  }
+
+  /** O cancelamento foi pedido (antes do ponto sem volta: depois dele, o pedido é recusado). */
+  private isCancelled(run: BackupRun): boolean {
+    return run.cancel !== null;
+  }
+
+  /** Fecha o registro como cancelado: o passo interrompido fica "pulado", e o motivo diz o que ficou. */
+  private markCancelled(r: BackupRecord, run: BackupRun): void {
+    BackupService.closeCancelled(r, run.cancel!.by, run.cancel!.at, run.cancel!.stage);
+  }
+
+  /** Fecha o registro como cancelado (no fim do backup ou na subida depois de um reinício). */
+  private static closeCancelled(r: BackupRecord, by: string, at: string, stage: BackupStage): void {
+    r.status = "cancelled";
+    r.error = null;
+    for (const s of r.steps) if (s.status === "running") s.status = "skipped";
+    // a cópia da VPS pode ter sido salva depois do pedido (o passo terminou antes de ver o sinal): vale o que ficou
+    r.cancel = { at, by, stage, localKept: r.local };
+    const what = !r.local
+      ? "nada novo foi gravado; as cópias anteriores continuam"
+      : r.remote === "uploaded"
+        ? "a cópia da VPS foi salva; a externa foi enviada, mas não foi conferida"
+        : r.remote === "cancelled"
+          ? "a cópia da VPS foi salva; a externa foi cancelada"
+          : r.remote === "verified"
+            ? "a cópia da VPS e a externa foram salvas e conferidas; as cópias externas antigas não foram apagadas"
+            : "a cópia da VPS foi salva";
+    r.steps.push({ label: `Cancelado por ${by}: ${what}`, status: "done" });
+  }
+
+  /** Sinal do backup (para interromper o passo em andamento); undefined fora de um backup. */
+  private signalOf(r: BackupRecord): AbortSignal | undefined {
+    return this.runs.get(r)?.abort.signal;
+  }
+
+  /** Para entre um passo e outro se o backup foi cancelado. */
+  private checkCancel(r: BackupRecord): void {
+    const run = this.runs.get(r);
+    if (run && this.isCancelled(run)) throw new BackupCancelled();
+  }
+
+  /** A etapa do backup (o que o "Cancelar backup" interrompe agora). */
+  private stage(r: BackupRecord, stage: BackupStage): void {
+    if (this.runs.has(r)) r.stage = stage;
+  }
+
+  /**
+   * Ponto sem volta (apagar as cópias externas antigas): um pedido que já chegou ainda para aqui; daqui em diante, o
+   * pedido é recusado (409) e o backup termina.
+   */
+  private noReturn(r: BackupRecord): void {
+    const run = this.runs.get(r);
+    if (!run) return;
+    this.checkCancel(r);
+    run.pastReturn = true;
+    r.stage = "remote_cleanup";
   }
 
   /** Registro de backup de antes da opção (sem `scope`): sai como completo. Os outros saem como estão. */
@@ -2187,8 +2366,13 @@ export class BackupService {
         if (i + 1 >= tries) {
           throw new BackupFailure(`O projeto continua em deploy (ou em outra operação) depois de esperar ${Math.round(this.holdWaitMs / 60_000)} min. Nada foi alterado; tente de novo quando o deploy terminar.`);
         }
-        if (i === 0) this.step(r, `Esperar o deploy de "${project.name}" terminar`);
-        await new Promise((res) => setTimeout(res, this.holdPollMs));
+        if (i === 0) {
+          this.step(r, `Esperar o deploy de "${project.name}" terminar`);
+          this.stage(r, "waiting_deploy");
+        }
+        // "Cancelar backup" para de esperar na hora (a reserva ainda não foi feita: nada a soltar)
+        await abortableSleep(this.holdPollMs, this.signalOf(r));
+        this.checkCancel(r);
       }
     }
   }
@@ -2198,6 +2382,7 @@ export class BackupService {
       throw new BackupFailure("O 7-Zip não está instalado no container do painel. Atualize o painel (a imagem nova já traz o 7-Zip).");
     }
     this.trackers.set(r, new BackupProgressTracker(r, { now: this.now, log: this.log, ...this.opts.progress }));
+    this.checkCancel(r);
     const staging = await this.tempDir(kind);
     try {
       const content = path.join(staging, "conteudo");
@@ -2211,6 +2396,8 @@ export class BackupService {
         const hold: HoldRef = {};
         try {
           await this.holdProjectDuring(r, project!, hold, "Backup em andamento");
+          this.stage(r, "checks");
+          this.checkCancel(r);
           ({ inputs, manifest } = await this.collectProject(r, project!, content, backupScopeOf(r)));
         } finally {
           hold.release?.();
@@ -2221,6 +2408,7 @@ export class BackupService {
         encryptedOnly = await this.collectCaddy(r, staging);
       }
       manifest.scope = backupScopeOf(r);
+      this.checkCancel(r);
       await writeFile(path.join(content, "manifesto.json"), JSON.stringify(manifest, null, 2) + "\n");
       await writeFile(path.join(content, "LEIA-ME.txt"), readme(manifest));
       inputs.push(path.join(content, "manifesto.json"), path.join(content, "LEIA-ME.txt"));
@@ -2353,6 +2541,7 @@ export class BackupService {
     this.step(r, onlyDatabases ? "Conferir os bancos de dados (backup só do banco)" : "Conferir o que entra no backup");
     const detection = await this.detect(project, true);
     this.config.detections[project.id] = detection;
+    this.checkCancel(r);
     if (detection.error) throw new BackupFailure(detection.error);
     const chosen = (itemId: string, def: boolean) => t.choices[itemId] ?? def;
     const override = this.runExclusions.get(r);
@@ -2415,11 +2604,12 @@ export class BackupService {
       mounts.reduce((s, m) => s + (m.sizeBytes ?? 0), 0) +
       (withSource ? (detection.sourceFolder!.sizeBytes ?? 0) : 0);
     await this.ensureSpace(estimate, this.remoteFactor());
+    this.checkCancel(r);
     // Dump e cópias: o total é a estimativa da detecção (tamanho dos volumes dos bancos e dos marcados); o dump
     // de um banco tem outro tamanho que o volume dele, então pode passar (totalEstimated). Zero = desconhecido.
     const progress = this.progressOf(r);
     progress.begin("dump", estimate, true);
-    const counted = { onBytes: (n: number) => progress.add(n) };
+    const counted = { onBytes: (n: number) => progress.add(n), signal: this.signalOf(r) };
 
     const items: ManifestItem[] = [];
     // Nomes de arquivo dentro do .7z: a troca de caracteres ("a b" e "a/b"
@@ -2432,8 +2622,10 @@ export class BackupService {
     let emptiedByChoice = false;
     if (dbs.length > 0) {
       this.step(r, "Copiar os bancos de dados");
+      this.stage(r, "dump");
       await mkdir(path.join(content, "bancos"), { recursive: true });
       for (const db of dbs) {
+        this.checkCancel(r);
         const c = need(db.service);
         if (!c.running) throw new BackupFailure(`O banco "${db.service}" está parado. Ligue o projeto e tente de novo.`);
         const base = itemFileName(db.service, "").replace(/__raiz$/, "");
@@ -2449,6 +2641,8 @@ export class BackupService {
               this.step(r, `Todos os bancos de ${db.service} estão desmarcados: o servidor ficou fora deste backup`);
             }
           } catch (err) {
+            // Cancelado no meio do dump: é o cancelamento, não um banco que falhou.
+            this.checkCancel(r);
             // Banco reconhecido só por sinais/sonda (não pela imagem) e o dump falhou: pode ser um falso positivo.
             // Um erro de detecção nunca derruba o backup inteiro do projeto: vira aviso e o backup fica incompleto.
             // Servidor visto RODANDO pela sonda: a confiança é alta, a falha continua derrubando o backup (e avisando).
@@ -2480,6 +2674,8 @@ export class BackupService {
             );
             this.incomplete.add(r);
           }
+          // O SAVE (acima) não recebe o sinal: ele termina antes. A cópia do /data, sim.
+          this.checkCancel(r);
           const file = unique("bancos", `${base}-redis`, ".tar");
           await docker.copyOut(c.id, "/data", path.join(content, file), counted);
           items.push({ type: "database", service: db.service, engine: "redis", file, destination: "/data" });
@@ -2488,7 +2684,9 @@ export class BackupService {
     }
     if (mounts.length + extras.length > 0) {
       this.step(r, "Copiar os arquivos");
+      this.stage(r, "files");
       for (const m of mounts) {
+        this.checkCancel(r);
         const c = need(m.service);
         const file = unique("volumes", itemFileName(m.service, m.destination), ".tar");
         await mkdir(path.join(content, "volumes"), { recursive: true });
@@ -2496,6 +2694,7 @@ export class BackupService {
         items.push({ type: "mount", service: m.service, destination: m.destination, mountType: m.type, source: m.source, isFile: m.isFile, file });
       }
       for (const x of extras) {
+        this.checkCancel(r);
         const c = need(x.service);
         const file = unique("pastas", itemFileName(x.service, x.path), ".tar");
         await mkdir(path.join(content, "pastas"), { recursive: true });
@@ -2505,9 +2704,11 @@ export class BackupService {
     }
     if (withSource) {
       this.step(r, "Copiar o código (o projeto não vem do GitHub)");
+      this.stage(r, "files");
+      this.checkCancel(r);
       const src = detection.sourceFolder!.path;
       await mkdir(path.join(content, "codigo"), { recursive: true });
-      await this.tar.create(path.dirname(src), path.basename(src), path.join(content, "codigo", "codigo.tar"));
+      await this.tar.create(path.dirname(src), path.basename(src), path.join(content, "codigo", "codigo.tar"), this.signalOf(r));
       // O tar do código roda fora do painel (sem fluxo para contar): os bytes entram de uma vez, no fim.
       try {
         progress.add((await stat(path.join(content, "codigo", "codigo.tar"))).size);
@@ -2516,6 +2717,7 @@ export class BackupService {
       }
       items.push({ type: "source", destination: src, file: "codigo/codigo.tar" });
     }
+    this.checkCancel(r);
     // Os servidores marcados ficaram vazios só agora (a lista lida na hora do dump tinha tudo desmarcado) e não
     // sobrou nada: é o mesmo caso de "nada marcado".
     if (items.length === 0 && emptiedByChoice && !this.incomplete.has(r)) {
@@ -2583,13 +2785,15 @@ export class BackupService {
       namer.reserve(globalsFile);
       const item: ManifestItem = { type: "database", service: db.service, engine: "postgres", compression: DUMP_COMPRESSION, databases: [] };
       try {
-        const out = await docker.execToFile(container, globals!.script, [], path.join(content, globalsFile), { ...this.countBytes(r), compress: DUMP_COMPRESSION });
+        const out = await docker.execToFile(container, globals!.script, [], path.join(content, globalsFile), this.dumpOutput(r));
         item.globalsFile = globalsFile;
         if (typeof out.rawBytes === "number") item.globalsRawBytes = out.rawBytes;
       } catch {
+        this.checkCancel(r); // interrompido pelo "Cancelar backup": não é um aviso, é o fim
         r.warnings.push(`${db.service}: os papéis (usuários) do Postgres não foram copiados; os bancos foram.`);
       }
       for (const name of included) {
+        this.checkCancel(r);
         // o nome vem do servidor: no arquivo só entram letras, números, ponto, hífen e sublinhado
         const file = namer.unique(`bancos/${base}`, name.replace(/[^A-Za-z0-9._-]+/g, "_"), `.sql${ZSTD_EXT}`);
         const raw = await this.dumpTo(r, container, one!.script, [name], path.join(content, file), db.service);
@@ -2618,18 +2822,31 @@ export class BackupService {
     return { item: { type: "database", service: db.service, engine: db.engine, ...dumped(raw) }, excluded: [] };
   }
 
-  /** Os bytes de um fluxo do backup somam no progresso dele (a cópia de segurança da restauração não mede). */
-  private countBytes(r: BackupRecord): { onBytes: (n: number) => void } {
+  /**
+   * Os bytes de um fluxo do backup somam no progresso dele (a cópia de segurança da restauração não mede), e o
+   * "Cancelar backup" interrompe o fluxo (`signal`; fora de um backup, nenhum).
+   */
+  private countBytes(r: BackupRecord): { onBytes: (n: number) => void; signal?: AbortSignal } {
     const progress = this.progressOf(r);
-    return { onBytes: (n) => progress.add(n) };
+    const signal = this.signalOf(r);
+    return { onBytes: (n) => progress.add(n), ...(signal ? { signal } : {}) };
+  }
+
+  /**
+   * Saída de um dump: contada, comprimida pelo zstd e, num backup, marcada com o id dele (TWS_BACKUP_JOB) para o
+   * "Cancelar backup" encerrar o processo dentro do container (backup-docker.ts).
+   */
+  private dumpOutput(r: BackupRecord): DumpOutput {
+    return { ...this.countBytes(r), compress: DUMP_COMPRESSION, ...(this.runs.has(r) ? { job: r.id } : {}) };
   }
 
   /** Dump comprimido pelo zstd no caminho. Devolve o tamanho SEM compressão (undefined = o Docker não disse). */
   private async dumpTo(r: BackupRecord, container: string, script: string, args: string[], out: string, service: string): Promise<number | undefined> {
     try {
-      const { rawBytes } = await this.opts.docker.execToFile(container, script, args, out, { ...this.countBytes(r), compress: DUMP_COMPRESSION });
+      const { rawBytes } = await this.opts.docker.execToFile(container, script, args, out, this.dumpOutput(r));
       return typeof rawBytes === "number" ? rawBytes : undefined;
     } catch (err) {
+      this.checkCancel(r);
       throw new BackupFailure(`O dump do banco "${service}" falhou: ${reasonOf(err)}`);
     }
   }
@@ -2642,6 +2859,7 @@ export class BackupService {
     this.step(r, "Conferir o espaço em disco");
     const { sizes } = await docker.sizes([{ id: "mail", kind: "volume", source: mail.volume }]);
     await this.ensureSpace(sizes.mail ?? 0, this.remoteFactor());
+    this.checkCancel(r);
     // Total: o volume de dados do e-mail (a configuração e o webmail somam por cima: estimativa).
     this.progressOf(r).begin("dump", sizes.mail ?? null, true);
     const counted = this.countBytes(r);
@@ -2651,15 +2869,21 @@ export class BackupService {
     // manda e-mail tenta de novo sozinho; ninguém perde mensagem).
     this.step(r, "Parar o e-mail por alguns segundos e copiar");
     const paths = (await mail.pathsFor?.(mail.container)) ?? mail;
+    this.stage(r, "email_stopped");
+    // O stop e o start NÃO recebem o sinal: o e-mail parado é sempre religado, cancelado ou não.
     if (state.running) await docker.stop(mail.container);
     try {
+      this.checkCancel(r);
       await docker.copyOut(mail.container, paths.dataPath, path.join(content, "email", "stalwart-data.tar"), counted);
       items.push({ type: "email", part: "stalwart-data", file: "email/stalwart-data.tar" });
+      this.checkCancel(r);
       await docker.copyOut(mail.container, paths.etcPath, path.join(content, "email", "stalwart-etc.tar"), counted);
       items.push({ type: "email", part: "stalwart-etc", file: "email/stalwart-etc.tar" });
     } finally {
       if (state.running) await docker.start(mail.container);
     }
+    this.stage(r, "files");
+    this.checkCancel(r);
     const webmail = await docker.state(mail.webmailContainer);
     if (webmail.exists) {
       this.step(r, "Copiar o webmail");
@@ -2689,7 +2913,9 @@ export class BackupService {
       if (s) size += s.isDirectory() ? await dirSize(p) : s.size;
     }
     await this.ensureSpace(size, this.remoteFactor());
+    this.checkCancel(r);
     this.step(r, "Copiar o diretório de dados do painel");
+    this.stage(r, "files");
     // Total: o tamanho medido agora (os arquivos podem mudar até a cópia; os certificados do Caddy somam por cima).
     const progress = this.progressOf(r);
     progress.begin("dump", size, true);
@@ -2700,7 +2926,7 @@ export class BackupService {
     const inputs: string[] = [];
     for (const p of live) {
       const name = path.basename(p);
-      await snapshotTree(p, path.join(copy, name), name, (n) => progress.add(n));
+      await snapshotTree(p, path.join(copy, name), name, (n) => progress.add(n), this.signalOf(r));
       // o que sumiu entre listar e copiar não entra (foi apagado de propósito)
       if (await lstat(path.join(copy, name)).catch(() => null)) inputs.push(path.join(copy, name));
     }
@@ -2724,6 +2950,7 @@ export class BackupService {
       return [];
     }
     this.step(r, "Copiar os certificados e a conta do Let's Encrypt (Caddy)");
+    this.checkCancel(r);
     let exists = false;
     try {
       exists = (await this.opts.docker.state(caddy.container)).exists;
@@ -2740,6 +2967,7 @@ export class BackupService {
       await this.opts.docker.copyOut(caddy.container, caddy.dataPath, path.join(dir, CADDY_ARCHIVE_FILE), this.countBytes(r));
     } catch (err) {
       await rm(dir, { recursive: true, force: true });
+      this.checkCancel(r); // interrompido pelo "Cancelar backup": não é um aviso, é o fim
       r.warnings.push(
         `Não foi possível copiar os certificados do Caddy (${reasonOf(err)}). O backup do painel foi feito sem eles; ao restaurar numa VPS nova, os certificados serão emitidos de novo.`,
       );
@@ -2849,6 +3077,9 @@ export class BackupService {
     // enviada, aviso de atraso): o só do banco não adia o completo automático nem cala o backup_stale.
     const counts = scope === "full";
     this.step(r, "Compactar (.7z)");
+    this.stage(r, "compress_local");
+    this.checkCancel(r);
+    const signal = this.signalOf(r);
     const localDir = path.join(this.backupsDir, folder);
     await mkdir(localDir, { recursive: true });
     const name = await this.uniqueName(localDir, folder, r.target, scope);
@@ -2867,6 +3098,8 @@ export class BackupService {
       await this.opts.archiver.create(archive, from, {
         ...(password ? { password } : {}),
         ...(stored.length > 0 ? { stored } : {}),
+        // "Cancelar backup" mata o 7zz na hora
+        ...(signal ? { signal } : {}),
         onProgress: (percent, part = "packed") => {
           best[part] = Math.max(best[part], percent);
           // a etapa dos guardados começa com a comprimida já inteira
@@ -2876,10 +3109,14 @@ export class BackupService {
       });
     };
     await compress(plain, inputs, null);
+    // Cancelado com o .7z pronto, mas ainda na pasta temporária: nada novo entra na VPS (a pasta some no fim).
+    this.checkCancel(r);
     const localPath = path.join(localDir, name);
     await rename(plain, localPath);
     r.fileName = name;
     r.local = true;
+    // Daqui em diante a cópia da VPS fica, mesmo cancelando: o resto é a cópia externa.
+    this.stage(r, "local_saved");
     r.sizeBytes = (await stat(localPath)).size;
     // Hash e tamanho guardados: o "Conferir" compara com eles depois.
     const createdAt = new Date(this.now()).toISOString();
@@ -2903,35 +3140,45 @@ export class BackupService {
       return;
     }
     const key = `${BACKUP_ROOT_FOLDER}/${folder}/${name}`;
+    /** O envio começou (o nome foi conferido como livre antes): um objeto com ele, depois de cancelar, é deste envio. */
+    let uploadStarted = false;
     try {
+      this.checkCancel(r);
       this.step(r, encrypt ? "Cifrar e enviar para o armazenamento externo" : "Enviar para o armazenamento externo");
       r.remote = "uploading";
       r.remoteEncrypted = encrypt;
       let upload = localPath;
       if (encrypt) {
         // A cópia externa é um SEGUNDO .7z, cifrado (nomes inclusive): a da VPS fica sem senha.
+        this.stage(r, "compress_remote");
         upload = path.join(staging, "externo.7z");
         await compress(upload, [...inputs, ...encryptedOnly], pw);
+        this.checkCancel(r);
       }
-      const hash = await sha256File(upload);
+      this.stage(r, "upload");
+      const hash = await sha256File(upload, signal);
       const uploadSize = (await stat(upload)).size;
       // Nunca sobrescreve uma cópia externa que já exista com esse nome.
       if ((await storage.list(key)).some((o) => o.key === key)) {
         throw new BackupFailure(`Já existe uma cópia externa com o nome ${name}. O envio foi recusado para não sobrescrevê-la.`);
       }
+      this.checkCancel(r);
       progress.begin("upload", uploadSize, false);
-      await storage.upload(key, upload, { onBytes: (sent) => progress.set(sent) });
+      uploadStarted = true;
+      await storage.upload(key, upload, { onBytes: (sent) => progress.set(sent), ...(signal ? { signal } : {}) });
       this.copyInfo(folder, name, "remote", { createdAt, sha256: hash, size: uploadSize, encrypted: encrypt, ...mark });
       r.remote = "uploaded";
       this.step(r, "Conferir a cópia externa (baixar e abrir)");
+      this.stage(r, "remote_verify");
+      this.checkCancel(r);
       const back = path.join(staging, "conferencia.7z");
       // Conferência: os bytes baixados de volta (o hash e o teste do 7-Zip que vêm depois não têm contagem).
       progress.begin("verify", uploadSize, false);
-      await storage.download(key, back, { onBytes: (n) => progress.add(n) });
-      if ((await sha256File(back)) !== hash) {
+      await storage.download(key, back, { onBytes: (n) => progress.add(n), ...(signal ? { signal } : {}) });
+      if ((await sha256File(back, signal)) !== hash) {
         throw new BackupFailure("A cópia baixada de volta não bate com a enviada (hash diferente). Nada foi apagado.");
       }
-      await this.opts.archiver.test(back, pw);
+      await this.opts.archiver.test(back, pw, signal);
       await rm(back, { force: true });
       if (encrypt) await rm(upload, { force: true });
       r.remote = "verified";
@@ -2944,6 +3191,8 @@ export class BackupService {
       // A conferência automática depois do envio também conta como "conferido em".
       this.copyInfo(folder, name, "remote", { check: { status: "ok", at: verifiedAt, reason: null } });
       this.step(r, "Apagar os backups externos mais antigos");
+      // Ponto sem volta: apagar não para pela metade; um "Cancelar backup" daqui em diante é recusado.
+      this.noReturn(r);
       const prefix = `${BACKUP_ROOT_FOLDER}/${folder}/`;
       const listed = (await storage.list(prefix)).filter((o) => isValidBackupFileName(o.key.slice(prefix.length)));
       const modified = new Map(listed.map((o) => [o.key.slice(prefix.length), o.lastModified ? Date.parse(o.lastModified) : NaN]));
@@ -2960,9 +3209,37 @@ export class BackupService {
         this.dropCopy(folder, old, "remote");
       }
     } catch (err) {
+      const run = this.runs.get(r);
+      if (run && this.isCancelled(run)) {
+        // "Cancelar backup" depois da cópia da VPS salva: ela fica. A externa: pela metade, apagada; enviada e não
+        // conferida, fica como está ("enviado, não conferido"); conferida, fica (a retenção externa não roda).
+        await this.cancelledRemote(r, storage, key, uploadStarted);
+        return;
+      }
       if (r.remote !== "verified") r.remote = "failed";
       r.remoteDetail = reasonOf(err);
       for (const s of r.steps) if (s.status === "running") s.status = "failed";
+    }
+  }
+
+  /**
+   * A cópia externa cancelada. Envio interrompido: o envio em partes já foi abortado pelo armazenamento (backup-s3.ts);
+   * se mesmo assim o objeto ficou completo por corrida (o servidor gravou antes de ver o cancelamento), ele é apagado:
+   * o nome foi conferido como livre antes do envio, então só pode ser deste backup.
+   */
+  private async cancelledRemote(r: BackupRecord, storage: BackupStorage, key: string, uploadStarted: boolean): Promise<void> {
+    if (r.remote === "uploaded") {
+      r.remoteDetail = "Cancelado durante a conferência: a cópia externa foi enviada, mas não foi conferida. Use \"Conferir\" para conferi-la.";
+      return;
+    }
+    if (r.remote === "verified") return;
+    r.remote = "cancelled";
+    r.remoteDetail = "A cópia externa foi cancelada; a cópia da VPS foi salva.";
+    if (!uploadStarted) return;
+    try {
+      if ((await storage.list(key)).some((o) => o.key === key)) await storage.remove(key);
+    } catch (err) {
+      this.log(`Backups: depois de cancelar o envio de ${r.targetName}, não foi possível conferir se sobrou uma cópia externa pela metade (${reasonOf(err)}).`);
     }
   }
 

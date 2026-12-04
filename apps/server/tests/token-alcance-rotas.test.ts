@@ -154,6 +154,40 @@ describe("registro de backup e consulta de domínio", () => {
     }
   });
 
+  it("POST /api/backups/records/:id/cancel: o mesmo alcance de quem roda o backup (escrita; limitado só nos projetos dele)", async () => {
+    const records: Record<string, { target: string }> = { "r-a": { target: `project:${A}` }, "r-b": { target: `project:${B}` }, "r-panel": { target: "panel" } };
+    const cancel = vi.spyOn(panel.app.backupService, "cancel").mockImplementation(async (id, actor, canSee) => {
+      const rec = records[id];
+      if (!rec || !canSee!(rec as never)) {
+        const err = new Error("Registro de backup não encontrado.") as Error & { statusCode: number; code: string };
+        err.statusCode = 404;
+        err.code = "not_found";
+        throw err;
+      }
+      return { id, target: rec.target, status: "running", cancel: { by: actor } } as never;
+    });
+    try {
+      const post = (id: string, headers: Record<string, string>) => panel.app.inject({ method: "POST", url: `/api/backups/records/${id}/cancel`, headers });
+      expect((await post("r-a", bearer(tokenA))).statusCode).toBe(200);
+      const outside = await post("r-b", bearer(tokenA));
+      const ofPanel = await post("r-panel", bearer(tokenA));
+      const missing = await post("r-nada", bearer(tokenA));
+      for (const res of [outside, ofPanel, missing]) expect(res.statusCode).toBe(404);
+      expect(outside.body).toBe(missing.body);
+      expect(ofPanel.body).toBe(missing.body);
+      // painel inteiro (escrita) e pessoa na tela alcançam qualquer registro
+      expect((await post("r-b", bearer(tokenPanel))).statusCode).toBe(200);
+      expect((await post("r-panel", human())).statusCode).toBe(200);
+      // token só de leitura: não roda backup, não cancela (nem chega ao serviço)
+      const calls = cancel.mock.calls.length;
+      const reader = (await panel.createToken({ name: "so-leitura", scope: "read" })).token;
+      expect((await post("r-b", bearer(reader))).statusCode).toBe(403);
+      expect(cancel.mock.calls.length).toBe(calls);
+    } finally {
+      cancel.mockRestore();
+    }
+  });
+
   it("GET /api/domains/check?project=: projeto fora do alcance é 404 igual ao inexistente", async () => {
     const q = (project: string) =>
       panel.app.inject({ method: "GET", url: `/api/domains/check?domain=app.example.com&project=${project}`, headers: bearer(tokenA) });

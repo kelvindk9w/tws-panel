@@ -801,7 +801,7 @@ export class DatabaseService {
       record = await this.opts.backups.record(queued.id);
     }
     if (record.status !== "success" || !record.fileName) {
-      const why = record.status === "failed" ? (record.error ?? "falhou") : (record.warnings[0] ?? "terminou com avisos");
+      const why = record.status === "failed" ? (record.error ?? "falhou") : record.status === "cancelled" ? "o backup foi cancelado" : (record.warnings[0] ?? "terminou com avisos");
       throw new DatabaseActionError("backup_failed", "O backup antes da ação não terminou bem. Nada foi alterado.", { detail: why.slice(0, 300) });
     }
     const fileName = record.fileName;

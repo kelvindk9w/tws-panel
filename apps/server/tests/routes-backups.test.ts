@@ -4,6 +4,7 @@
  * Cache-Control: no-store onde a senha passa e o formato dos erros.
  * O serviço é um dublê (a regra está em backup-service.test.ts).
  */
+import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SETUP_TOKEN_HEADER } from "@paas/core";
@@ -45,6 +46,10 @@ const service = {
   updateRestoreCheck: vi.fn(async () => ({ settings: null })),
   runRestoreCheck: vi.fn(async () => ({ id: "r9", operation: "restore_check" })),
   cancelRestoreCheck: vi.fn(async () => ({ ok: "cancel" })),
+  cancel: vi.fn(async (id: string, actor: string, canSee: (r: { target: string }) => boolean) => {
+    void canSee;
+    return { id, status: "running", cancel: { by: actor, stage: "dump", at: "x", localKept: false } };
+  }),
 };
 
 beforeEach(async () => {
@@ -103,6 +108,7 @@ describe("rotas de backups", () => {
       ["PUT", "/api/backups/projects/p1/restore-check", { enabled: false }],
       ["POST", "/api/backups/projects/p1/restore-check/run", { confirm: "x" }],
       ["POST", "/api/backups/projects/p1/restore-check/cancel", {}],
+      ["POST", "/api/backups/records/r1/cancel"],
     ];
     for (const [method, url, payload] of routes) {
       const res = await fresh.app.inject({ method, url, headers: token, ...(payload !== undefined ? { payload: payload as Record<string, unknown> } : {}) });
@@ -402,6 +408,71 @@ describe("rotas de backups", () => {
       const res = await app.inject({ method: "POST", url: RUN, payload: { scope: "database" } });
       expect(res.statusCode).toBe(401);
       expect(service.runNow).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Cancelar backup (POST /api/backups/records/:id/cancel)", () => {
+    it("limite de 20 pedidos por minuto: o 21.º recebe 429 sem chegar ao serviço", async () => {
+      // app próprio com o limite ligado, como na produção (o app comum destes testes não registra o plugin)
+      const limited = await buildAuthTestApp(SETUP);
+      try {
+        await limited.app.register(rateLimit, { global: false });
+        limited.app.decorate("backupService", service as unknown as FastifyInstance["backupService"]);
+        await limited.app.register(authRoutes);
+        await limited.app.register(setupRoutes);
+        await limited.app.register(backupsRoutes);
+        await limited.app.inject({ method: "POST", url: "/api/setup/admin", headers: { [SETUP_TOKEN_HEADER]: SETUP }, payload: { username: "admin", password: PASSWORD } });
+        const login = await limited.app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "admin", password: PASSWORD } });
+        const headers = { cookie: sessionCookieOf(login) };
+        const post = () => limited.app.inject({ method: "POST", url: "/api/backups/records/a1b2c3d4e5f6/cancel", headers });
+        for (let i = 0; i < 20; i++) expect((await post()).statusCode).toBe(200);
+        expect((await post()).statusCode).toBe(429);
+        expect(service.cancel).toHaveBeenCalledTimes(20);
+      } finally {
+        await closeAuthTestApp(limited);
+      }
+    });
+
+    it("chega ao serviço com o id e quem pediu (auditoria); sessão humana alcança qualquer registro; sem cache", async () => {
+      const res = await call("POST", "/api/backups/records/a1b2c3d4e5f6/cancel");
+      expect(res.statusCode).toBe(200);
+      expect(res.headers["cache-control"]).toBe("no-store");
+      expect(res.json()).toMatchObject({ id: "a1b2c3d4e5f6", cancel: { by: "admin", stage: "dump" } });
+      expect(service.cancel).toHaveBeenCalledTimes(1);
+      const [id, actor, canSee] = service.cancel.mock.calls[0]!;
+      expect([id, actor]).toEqual(["a1b2c3d4e5f6", "admin"]);
+      for (const target of ["panel", "email", "project:p1"]) expect(canSee({ target })).toBe(true);
+    });
+
+    it("id inválido (shell, ponto, barra, longo): 400 sem chamar o serviço", async () => {
+      for (const id of ["a;b", "a.b", "a%20b", "x".repeat(65), "a$b", "%24(id)"]) {
+        const res = await call("POST", `/api/backups/records/${id}/cancel`);
+        expect(res.statusCode, id).toBe(400);
+      }
+      // ".." vira outro caminho: nenhuma rota, nada chamado
+      expect((await call("POST", "/api/backups/records/%2e%2e/cancel")).statusCode).toBe(404);
+      expect(service.cancel).not.toHaveBeenCalled();
+    });
+
+    it("os erros do serviço saem com o código: já terminou, não cancelável, ponto sem volta, inexistente", async () => {
+      const cases: Array<[number, string]> = [
+        [409, "backup_not_running"],
+        [409, "not_cancellable"],
+        [409, "cancel_too_late"],
+        [404, "not_found"],
+      ];
+      for (const [status, code] of cases) {
+        service.cancel.mockRejectedValueOnce(httpError(status, code, `mensagem ${code}`));
+        const res = await call("POST", "/api/backups/records/r1/cancel");
+        expect(res.statusCode).toBe(status);
+        expect(res.json()).toEqual({ error: code, message: `mensagem ${code}` });
+      }
+    });
+
+    it("sem sessão: 401, sem chamar o serviço", async () => {
+      const res = await app.inject({ method: "POST", url: "/api/backups/records/r1/cancel" });
+      expect(res.statusCode).toBe(401);
+      expect(service.cancel).not.toHaveBeenCalled();
     });
   });
 

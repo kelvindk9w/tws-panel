@@ -20,6 +20,7 @@ import { PasswordInput } from "@/components/ui/password-input";
 import { CopyButton } from "@/components/CopyButton";
 import { ReconciliationNotice } from "@/components/restore/ReconciliationNotice";
 import { BackupProgressBar, isRunningBackup, useBackupProgressPoll, withLiveRecord } from "@/components/backups/BackupProgress";
+import { BackupCancelButton, CancelNote } from "@/components/backups/BackupCancel";
 import {
   BackupTimezoneNote,
   Feedback,
@@ -543,7 +544,7 @@ function EncryptionCard({ status, onStatus, reload }: { status: BackupsStatus; o
 // Painel e e-mail
 // ---------------------------------------------------------------------------
 
-function LastBackup({ target }: { target: BackupTargetStatus }) {
+function LastBackup({ target, reload }: { target: BackupTargetStatus; reload: () => void }) {
   const { t } = useI18n();
   const last = target.lastBackup;
   return (
@@ -560,6 +561,8 @@ function LastBackup({ target }: { target: BackupTargetStatus }) {
         )}
       </div>
       <BackupProgressBar record={last} />
+      <CancelNote record={last} />
+      <BackupCancelButton record={last} onCancelled={reload} className="self-start" />
       {last?.error && <p className="text-xs text-red-400">{last.error}</p>}
       {last?.remoteDetail && <p className="text-xs text-amber-400">{last.remoteDetail}</p>}
       {target.lastRemoteVerifiedAt && (
@@ -642,7 +645,7 @@ function TargetCard({
               backupHour={status.backupHour}
               onSaved={reload}
             />
-            <LastBackup target={target} />
+            <LastBackup target={target} reload={reload} />
             <div className="flex flex-wrap gap-2">
               <RunNowButton targetId={target.id} onQueued={reload} disabled={!status.archiverAvailable} />
               <Button variant="outline" onClick={() => onRestore({ id: target.id, kind: target.kind, name: target.name })}>
@@ -751,7 +754,7 @@ function DefaultsCard({ status, reload }: { status: BackupsStatus; reload: () =>
   );
 }
 
-function ProjectsCard({ status }: { status: BackupsStatus }) {
+function ProjectsCard({ status, reload }: { status: BackupsStatus; reload: () => void }) {
   const { t } = useI18n();
   const projects = status.targets.filter((t) => t.kind === "project");
   return (
@@ -791,6 +794,8 @@ function ProjectsCard({ status }: { status: BackupsStatus }) {
                   <Link to={`/projects/${p.id.slice("project:".length)}/backups`}>{t("backups.action.open")}</Link>
                 </Button>
                 <BackupProgressBar record={p.lastBackup} className="basis-full" />
+                <CancelNote record={p.lastBackup} className="basis-full" />
+                <BackupCancelButton record={p.lastBackup} onCancelled={reload} />
               </li>
             ))}
           </ul>
@@ -1094,7 +1099,7 @@ export function BackupSettings() {
             )}
           </div>
           <DefaultsCard status={status} reload={load} />
-          <ProjectsCard status={status} />
+          <ProjectsCard status={status} reload={load} />
           <OtherServerCard
             status={status}
             onStatus={setStatus}
