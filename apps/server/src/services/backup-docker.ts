@@ -52,34 +52,46 @@ export function isValidJobId(id: string): boolean {
   return JOB_ID_RE.test(id);
 }
 
+/** Raiz aceita pelo gerador do script: caminho absoluto simples, sem aspas, espaço nem curinga. */
+const PROC_ROOT_RE = /^\/[A-Za-z0-9._\/-]+$/;
+
 /**
- * Encerra, dentro do container, os processos com `TWS_BACKUP_JOB=$1` no ambiente: TERM, espera até 5 s e manda KILL
- * a quem sobrou. Só usa sh, tr, grep, kill e sleep (busybox ou coreutils); /proc/<pid>/environ é lido do próprio
- * container. O id chega como argumento ($1) e a comparação é de texto fixo da linha inteira (`grep -qxF`): nem
+ * Script que encerra, dentro do container, os processos com `TWS_BACKUP_JOB=$1` no ambiente: TERM, espera até 5 s e
+ * manda KILL a quem sobrou. Só usa sh, tr, grep, kill e sleep (busybox ou coreutils); <raiz>/<pid>/environ é lido do
+ * próprio container. O id chega como argumento ($1) e a comparação é de texto fixo da linha inteira (`grep -qxF`): nem
  * expressão regular, nem prefixo de outro id. O próprio script roda sem a marca, então nunca se encerra.
+ *
+ * `procRoot` existe só para os testes apontarem uma pasta falsa (sem varrer o /proc inteiro da máquina, cujo tempo
+ * depende da carga). Em produção vale sempre KILL_JOB_SCRIPT, gerado com "/proc"; killJob não aceita outra raiz.
  */
-export const KILL_JOB_SCRIPT = [
-  'want="TWS_BACKUP_JOB=$1"',
-  "marked() {",
-  "  for d in /proc/[0-9]*; do",
-  '    p="${d#/proc/}"',
-  '    [ "$p" = "$$" ] && continue',
-  '    if tr \'\\000\' \'\\n\' < "$d/environ" 2>/dev/null | grep -qxF "$want"; then echo "$p"; fi',
-  "  done",
-  "}",
-  'pids="$(marked)"',
-  '[ -n "$pids" ] || exit 0',
-  "kill -TERM $pids 2>/dev/null",
-  "i=0",
-  'while [ "$i" -lt 5 ]; do',
-  "  sleep 1",
-  '  pids="$(marked)"',
-  '  [ -n "$pids" ] || exit 0',
-  "  i=$((i + 1))",
-  "done",
-  "kill -KILL $pids 2>/dev/null",
-  "exit 0",
-].join("\n");
+export function killJobScript(procRoot: string): string {
+  if (!PROC_ROOT_RE.test(procRoot)) throw new Error("raiz de processos inválida");
+  return [
+    'want="TWS_BACKUP_JOB=$1"',
+    "marked() {",
+    `  for d in ${procRoot}/[0-9]*; do`,
+    `    p="\${d#${procRoot}/}"`,
+    '    [ "$p" = "$$" ] && continue',
+    '    if tr \'\\000\' \'\\n\' < "$d/environ" 2>/dev/null | grep -qxF "$want"; then echo "$p"; fi',
+    "  done",
+    "}",
+    'pids="$(marked)"',
+    '[ -n "$pids" ] || exit 0',
+    "kill -TERM $pids 2>/dev/null",
+    "i=0",
+    'while [ "$i" -lt 5 ]; do',
+    "  sleep 1",
+    '  pids="$(marked)"',
+    '  [ -n "$pids" ] || exit 0',
+    "  i=$((i + 1))",
+    "done",
+    "kill -KILL $pids 2>/dev/null",
+    "exit 0",
+  ].join("\n");
+}
+
+/** O script de produção: sempre sobre o /proc do container. */
+export const KILL_JOB_SCRIPT = killJobScript("/proc");
 
 /** Rótulo de todo container descartável do teste de restauração: só um container com ele é removido. */
 export const SANDBOX_LABEL = RESTORE_CHECK_LABEL;

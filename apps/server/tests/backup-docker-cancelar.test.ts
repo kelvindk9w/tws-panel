@@ -15,7 +15,7 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BACKUP_JOB_ENV, DockerCli, KILL_JOB_SCRIPT, isValidJobId } from "../src/services/backup-docker.js";
+import { BACKUP_JOB_ENV, DockerCli, KILL_JOB_SCRIPT, isValidJobId, killJobScript } from "../src/services/backup-docker.js";
 import { removeDir } from "./helpers/tmp.js";
 
 let dir: string;
@@ -76,13 +76,12 @@ describe("marca do backup no dump", () => {
 describe("cancelar o dump", () => {
   it("encerra o cliente e varre o container com o id como argumento (nunca dentro do script)", async () => {
     // o dump (com -e) fica preso; a varredura (sem -e) termina na hora
-    const cli = await dockerDeMentira('if [ "$2" = "-e" ]; then exec sleep 30; fi\nexit 0');
+    const cli = await dockerDeMentira('if [ "$2" = "-e" ]; then exec sleep 300; fi\nexit 0');
     const ctl = new AbortController();
-    const inicio = Date.now();
     const p = cli.execToFile("c1", "pg_dump app", [], path.join(dir, "a.sql"), { job: JOB, signal: ctl.signal });
     setTimeout(() => ctl.abort(), 150);
     await expect(p).rejects.toThrow(/interrompido: o backup foi cancelado/);
-    expect(Date.now() - inicio).toBeLessThan(10_000);
+    // sem limite de tempo aqui: se o cliente não fosse encerrado, o sleep de 300 s estouraria o prazo do teste
     const todas = await chamadas();
     expect(todas).toHaveLength(2);
     const varredura = todas[1]!;
@@ -93,18 +92,18 @@ describe("cancelar o dump", () => {
     expect(varredura.at(-2)).toBe("sh");
     expect(varredura.join("\n")).toContain('want="TWS_BACKUP_JOB=$1"');
     expect(KILL_JOB_SCRIPT).not.toContain(JOB);
-  });
+  }, 60_000);
 
   it("com compressão: o zstd também é encerrado e a promessa termina", async () => {
-    const cli = await dockerDeMentira('if [ "$2" = "-e" ]; then head -c 100000 /dev/zero; exec sleep 30; fi\nexit 0');
+    const cli = await dockerDeMentira('if [ "$2" = "-e" ]; then head -c 100000 /dev/zero; exec sleep 300; fi\nexit 0');
     const ctl = new AbortController();
     const p = cli.execToFile("c1", "pg_dump app", [], path.join(dir, "a.sql.zst"), { job: JOB, signal: ctl.signal, compress: "zstd" });
     setTimeout(() => ctl.abort(), 200);
     await expect(p).rejects.toThrow(/interrompido/);
-  });
+  }, 60_000);
 
   it("varredura que falha (container parado): o cancelamento termina mesmo assim", async () => {
-    const cli = await dockerDeMentira('if [ "$2" = "-e" ]; then exec sleep 30; fi\necho "container is not running" >&2\nexit 1');
+    const cli = await dockerDeMentira('if [ "$2" = "-e" ]; then exec sleep 300; fi\necho "container is not running" >&2\nexit 1');
     const ctl = new AbortController();
     const p = cli.execToFile("c1", "pg_dump app", [], path.join(dir, "a.sql"), { job: JOB, signal: ctl.signal });
     setTimeout(() => ctl.abort(), 150);
@@ -114,7 +113,7 @@ describe("cancelar o dump", () => {
     const antes = (await chamadas()).length;
     await cli.killJob("c1", "x; reboot");
     expect((await chamadas()).length).toBe(antes);
-  });
+  }, 60_000);
 
   it("já cancelado antes de começar: o Docker nem é chamado", async () => {
     const cli = await dockerDeMentira("echo SELECT 1");
@@ -126,7 +125,7 @@ describe("cancelar o dump", () => {
   });
 
   it("docker cp: encerra só o cliente (o daemon é quem lê; não há processo no container para varrer)", async () => {
-    const cli = await dockerDeMentira("exec sleep 30");
+    const cli = await dockerDeMentira("exec sleep 300");
     const ctl = new AbortController();
     const p = cli.copyOut("c1", "/dados", path.join(dir, "a.tar"), { signal: ctl.signal });
     setTimeout(() => ctl.abort(), 150);
@@ -134,7 +133,7 @@ describe("cancelar o dump", () => {
     const todas = await chamadas();
     expect(todas).toHaveLength(1);
     expect(todas[0]!.slice(0, 2)).toEqual(["cp", "c1:/dados"]);
-  });
+  }, 60_000);
 
   it("sinal que nunca dispara: o dump termina normal e o ouvinte é tirado", async () => {
     const cli = await dockerDeMentira("echo SELECT 1");
@@ -149,67 +148,105 @@ describe("cancelar o dump", () => {
 // ---------------------------------------------------------------------------
 // O script de varredura de verdade, contra processos desta máquina com a marca
 // ---------------------------------------------------------------------------
+//
+// A varredura do /proc inteiro leva um tempo que depende da carga e do número de processos da máquina. Por isso os
+// casos de regra (marca exata, texto fixo, TERM e depois KILL) rodam o script gerado com uma raiz FALSA: uma pasta com
+// <pid>/environ só dos processos do teste (pids reais: os sinais chegam de verdade), apagada quando o processo sai,
+// como o /proc faz. Um caso só lê o /proc real, sem limite apertado de tempo, para provar o formato de lá.
 
 describe.runIf(process.platform === "linux")("KILL_JOB_SCRIPT (rodando de verdade)", () => {
   const vivos: ChildProcess[] = [];
+  let raiz: string;
+  beforeEach(async () => {
+    raiz = path.join(dir, "proc");
+    await mkdir(raiz, { recursive: true });
+  });
   afterEach(() => {
     for (const c of vivos.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
   });
 
-  function marcado(valor: string, comando = "sleep 30"): ChildProcess {
-    const c = spawn("sh", ["-c", `exec ${comando}`], { env: { ...process.env, [BACKUP_JOB_ENV]: valor }, stdio: "ignore" });
+  /** Processo com `valor` na marca; com `raiz`, ganha a entrada <pid>/environ na raiz falsa (apagada ao sair). */
+  async function marcado(valor: string | null, comando = "sleep 300", raizFalsa: string | null = raiz): Promise<ChildProcess> {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (valor !== null) env[BACKUP_JOB_ENV] = valor;
+    const c = spawn("sh", ["-c", `exec ${comando}`], { env, stdio: "ignore" });
     vivos.push(c);
+    if (raizFalsa && c.pid) {
+      const pasta = path.join(raizFalsa, String(c.pid));
+      await mkdir(pasta, { recursive: true });
+      // mesmo formato do /proc: VAR=valor separados por NUL
+      const linhas = Object.entries(env).map(([k, v]) => `${k}=${v ?? ""}`);
+      await writeFile(path.join(pasta, "environ"), `${linhas.join("\0")}\0`);
+      c.on("exit", () => void removeDir(pasta));
+    }
     return c;
   }
 
+  function vivo(c: ChildProcess): boolean {
+    return c.exitCode === null && c.signalCode === null;
+  }
+
   function fim(c: ChildProcess): Promise<NodeJS.Signals | number | null> {
-    if (c.exitCode !== null || c.signalCode !== null) return Promise.resolve(c.signalCode ?? c.exitCode);
+    if (!vivo(c)) return Promise.resolve(c.signalCode ?? c.exitCode);
     return new Promise((resolve) => c.on("exit", (code, signal) => resolve(signal ?? code)));
   }
 
-  function varrer(id: string): Promise<number | null> {
+  function varrer(id: string, script = killJobScript(raiz)): Promise<number | null> {
     return new Promise((resolve) => {
-      const c = spawn("sh", ["-c", KILL_JOB_SCRIPT, "sh", id], { stdio: "ignore" });
+      const c = spawn("sh", ["-c", script, "sh", id], { stdio: "ignore" });
       c.on("exit", (code) => resolve(code));
     });
   }
 
+  it("em produção a raiz é sempre /proc; o gerador recusa raiz com aspas, espaço, curinga ou relativa", () => {
+    expect(KILL_JOB_SCRIPT).toBe(killJobScript("/proc"));
+    expect(KILL_JOB_SCRIPT).toContain("for d in /proc/[0-9]*; do");
+    for (const ruim of ["", "proc", "/tmp/a b", "/tmp/$(id)", '/tmp/"x', "/tmp/'x", "/tmp/*", "/tmp/a;b"]) {
+      expect(() => killJobScript(ruim), JSON.stringify(ruim)).toThrow(/raiz de processos inválida/);
+    }
+  });
+
   it("TERM só em quem tem a marca exata: outro id, um id que começa igual e um sem marca ficam", async () => {
     const id = `t${randomBytes(6).toString("hex")}`;
-    const alvo = marcado(id);
-    const prefixo = marcado(`${id}x`);
-    const outro = marcado(`t${randomBytes(6).toString("hex")}`);
-    const semMarca = spawn("sleep", ["30"], { stdio: "ignore" });
-    vivos.push(semMarca);
-    await new Promise((r) => setTimeout(r, 100));
+    const alvo = await marcado(id);
+    const prefixo = await marcado(`${id}x`);
+    const outro = await marcado(`t${randomBytes(6).toString("hex")}`);
+    const semMarca = await marcado(null);
     expect(await varrer(id)).toBe(0);
     expect(await fim(alvo)).toBe("SIGTERM");
-    await new Promise((r) => setTimeout(r, 100));
-    for (const c of [prefixo, outro, semMarca]) expect(c.exitCode === null && c.signalCode === null).toBe(true);
-  });
+    for (const c of [prefixo, outro, semMarca]) expect(vivo(c)).toBe(true);
+  }, 60_000);
 
   it("a comparação é de texto fixo: um ponto no id não casa com qualquer caractere", async () => {
     const base = randomBytes(6).toString("hex");
-    const alvo = marcado(`t${base}`);
-    await new Promise((r) => setTimeout(r, 100));
+    const alvo = await marcado(`t${base}`);
     // "." seria "qualquer caractere" numa expressão regular
     expect(await varrer(`.${base}`)).toBe(0);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(alvo.exitCode === null && alvo.signalCode === null).toBe(true);
-  });
+    expect(vivo(alvo)).toBe(true);
+  }, 60_000);
 
-  it("nada marcado: sai na hora com 0", async () => {
-    const inicio = Date.now();
+  it("nada marcado: sai com 0 sem mandar sinal a ninguém", async () => {
+    const outro = await marcado(`t${randomBytes(6).toString("hex")}`);
     expect(await varrer(`t${randomBytes(6).toString("hex")}`)).toBe(0);
-    expect(Date.now() - inicio).toBeLessThan(3000);
-  });
+    expect(vivo(outro)).toBe(true);
+  }, 60_000);
 
-  it("quem ignora o TERM leva KILL depois de 5 s", async () => {
+  it("quem ignora o TERM leva KILL depois da espera", async () => {
     const id = `t${randomBytes(6).toString("hex")}`;
     // o "trap ''" faz o sh (e o sleep que ele abre) ignorar o TERM
-    const teimoso = marcado(id, `sh -c 'trap "" TERM; while :; do sleep 1; done'`);
-    await new Promise((r) => setTimeout(r, 200));
+    const teimoso = await marcado(id, `sh -c 'trap "" TERM; while :; do sleep 1; done'`);
+    await new Promise((r) => setTimeout(r, 200)); // o trap precisa estar armado antes do TERM
     expect(await varrer(id)).toBe(0);
     expect(await fim(teimoso)).toBe("SIGKILL");
-  }, 20_000);
+  }, 60_000);
+
+  it("no /proc de verdade: o processo com a marca recebe TERM e o outro fica", async () => {
+    const id = `t${randomBytes(6).toString("hex")}`;
+    const alvo = await marcado(id, "sleep 300", null);
+    const outro = await marcado(`${id}x`, "sleep 300", null);
+    await new Promise((r) => setTimeout(r, 100)); // o exec do sh já trocou para o sleep
+    expect(await varrer(id, KILL_JOB_SCRIPT)).toBe(0);
+    expect(await fim(alvo)).toBe("SIGTERM");
+    expect(vivo(outro)).toBe(true);
+  }, 120_000);
 });
