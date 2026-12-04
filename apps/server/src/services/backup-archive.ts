@@ -5,6 +5,10 @@
  * `7zz`; ver Dockerfile). O .7z abre no 7-Zip (Windows) e no Keka (Mac) sem
  * o painel.
  *
+ * Compressão: LZMA2 nível 1 no que chega cru (volumes, pastas, código,
+ * manifesto) e só guardado (Copy) nos dumps que já vêm comprimidos pelo zstd
+ * (backup-compress.ts). O `-mx=5` de antes passava de 0,5 MB/s num dump grande.
+ *
  * Senha: vai pela ENTRADA PADRÃO do 7zz (ele pergunta "Enter password:" e lê
  * a linha), nunca pela linha de comando — os argumentos de qualquer processo
  * aparecem no `ps` de quem estiver no servidor. Com senha, os nomes dos
@@ -127,6 +131,40 @@ export class SevenZipProgressParser {
   }
 }
 
+/** Etapa da criação do .7z: "packed" (LZMA2 nível 1) ou "stored" (os .zst, só guardados). */
+export type ArchivePart = "packed" | "stored";
+
+/** As chamadas do 7-Zip para criar um .7z com arquivos já comprimidos (`stored`) só guardados. */
+export interface StoredPlan {
+  /** Entradas da etapa comprimida (as de `inputs`, menos as que são elas mesmas um arquivo guardado). */
+  packed: string[];
+  /** Caminhos (dentro do .7z) que a etapa comprimida pula: entram na etapa dos guardados. */
+  exclude: string[];
+  /** Os guardados, agrupados pela pasta de onde o 7-Zip os lê, com o caminho que terão dentro do .7z. */
+  groups: Array<{ cwd: string; files: string[] }>;
+}
+
+/**
+ * Onde cada arquivo de `stored` entra: dentro de uma pasta de `inputs`, com o caminho que teria se viesse com ela
+ * (/s/conteudo/bancos/db/app.sql.zst, com a entrada /s/conteudo/bancos → bancos/db/app.sql.zst, lido de /s/conteudo);
+ * igual a uma entrada, ou fora de todas, pelo nome. Um nome com curinga do 7-Zip (* ou ?) é recusado: viraria um
+ * padrão e pularia outros arquivos.
+ */
+export function storedPlan(inputs: string[], stored: string[]): StoredPlan {
+  const packed = inputs.filter((i) => !stored.includes(i));
+  const exclude: string[] = [];
+  const groups = new Map<string, string[]>();
+  for (const file of stored) {
+    const parent = inputs.find((i) => i !== file && file.startsWith(i + "/"));
+    const rel = parent ? path.posix.join(path.basename(parent), path.relative(parent, file).split(path.sep).join("/")) : path.basename(file);
+    if (/[*?]/.test(rel)) throw new ArchiveError(`Nome de arquivo inválido para o 7-Zip: ${path.basename(file)}.`, "failed");
+    if (parent) exclude.push(rel);
+    const cwd = parent ? path.dirname(parent) : path.dirname(file);
+    groups.set(cwd, [...(groups.get(cwd) ?? []), rel]);
+  }
+  return { packed, exclude, groups: [...groups].map(([cwd, files]) => ({ cwd, files })) };
+}
+
 /** Quanto da listagem do 7-Zip se guarda (um .7z com milhões de nomes não deve encher a memória). */
 const LISTING_MAX_CHARS = 64 * 1024 * 1024;
 
@@ -234,26 +272,74 @@ export class SevenZip {
   /**
    * Cria `archive` com os caminhos de `inputs` (cada um entra pelo nome, sem
    * o caminho de cima: /data/users.json → users.json; /tmp/x/bancos → bancos/…).
+   *
+   * Duas etapas (o 7-Zip 26 não comprime com zstd dentro do .7z; o fork
+   * 7-Zip-zstd não é o do Debian):
+   *  1. tudo, menos `stored`, com LZMA2 nível 1 (`-mx=1`: ~11 MB/s num SQL
+   *     com dois núcleos; o `-mx=5` de antes ficava em ~0,5 MB/s);
+   *  2. `stored` (os dumps que já saíram comprimidos pelo zstd) só guardados,
+   *     sem comprimir de novo (`-mx=0`, método Copy), acrescentados ao mesmo
+   *     .7z com o caminho que teriam na etapa 1 (bancos/<serviço>/<banco>.sql.zst).
+   * Com senha, as duas etapas cifram e escondem os nomes (`-p -mhe=on`). Ao
+   * ACRESCENTAR a um .7z cifrado, o 7zz lê a senha DUAS vezes pela entrada
+   * padrão (uma para abrir o que já existe, outra para o que entra); com uma
+   * linha só ele para com "Break signaled" (conferido no 7zz 26.02).
+   *
+   * `onProgress(percent, part)`: a porcentagem de CADA etapa (quem chama junta
+   * as duas pelo peso em bytes). `signal`: interrompe na hora (o cancelamento).
    */
-  async create(archive: string, inputs: string[], opts: { password?: string | null; cwd?: string; onProgress?: (percent: number) => void }): Promise<void> {
+  async create(
+    archive: string,
+    inputs: string[],
+    opts: { password?: string | null; cwd?: string; onProgress?: (percent: number, part: ArchivePart) => void; stored?: string[]; signal?: AbortSignal },
+  ): Promise<void> {
     const pw = opts.password ?? null;
+    const plan = storedPlan(inputs, opts.stored ?? []);
+    let exists = false;
+    if (plan.packed.length > 0) {
+      const exclude = plan.exclude.map((rel) => `-x!${rel}`);
+      await this.add(archive, ["-mx=1", ...exclude], plan.packed, pw, false, opts, "packed", inputs, opts.cwd);
+      exists = true;
+    }
+    for (const group of plan.groups) {
+      // "--": um nome que comece com "-" é só um nome
+      await this.add(archive, ["-mx=0"], group.files, pw, exists, opts, "stored", opts.stored ?? [], group.cwd, true);
+      exists = true;
+    }
+  }
+
+  /** Uma chamada `7zz a` (cria ou acrescenta). */
+  private async add(
+    archive: string,
+    method: string[],
+    entries: string[],
+    pw: string | null,
+    append: boolean,
+    opts: { onProgress?: (percent: number, part: ArchivePart) => void; signal?: AbortSignal },
+    part: ArchivePart,
+    inputs: string[],
+    cwd: string | undefined,
+    endOfSwitches = false,
+  ): Promise<void> {
     const onProgress = opts.onProgress;
     // Com quem acompanhe: progresso na saída padrão (-bsp1, sem o -bd, que o desligaria). Sem: como antes.
     const progress = onProgress ? ["-bsp1"] : ["-bd", "-bsp0"];
-    const args = ["a", "-t7z", "-mx=5", ...progress, "-bso0", "-y", ...(pw ? ["-p", "-mhe=on"] : []), archive, ...inputs];
+    const args = ["a", "-t7z", ...method, ...progress, "-bso0", "-y", ...(pw ? ["-p", "-mhe=on"] : []), ...(endOfSwitches ? ["--"] : []), archive, ...entries];
     let onStdout: ((text: string) => void) | undefined;
     if (onProgress) {
       const parser = new SevenZipProgressParser();
       onStdout = (text) => {
         try {
           const percent = parser.push(text);
-          if (percent !== null) onProgress(percent);
+          if (percent !== null) onProgress(percent, part);
         } catch {
           /* a medição nunca derruba a compactação */
         }
       };
     }
-    await this.run(args, pw ? `${pw}\n` : "", opts.cwd, inputs, onStdout, undefined, Boolean(onProgress));
+    // acrescentar a um .7z cifrado: a senha do que já existe e a do que entra
+    const stdin = pw ? (append ? `${pw}\n${pw}\n` : `${pw}\n`) : "";
+    await this.run(args, stdin, cwd, inputs, onStdout, opts.signal, Boolean(onProgress));
   }
 
   /** Confere se o arquivo abre (e, cifrado, se a senha está certa). */
