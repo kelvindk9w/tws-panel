@@ -5080,15 +5080,26 @@ function readme(m: Manifest): string {
         "",
       );
     }
+    if (m.items.some((i) => i.compression !== undefined)) {
+      lines.push(
+        "Os dumps dos bancos (.zst) estão comprimidos com o zstd: os comandos abaixo os abrem no caminho (zstd -dc).",
+        "Para só abrir o arquivo: zstd -d <arquivo>.zst (pacote zstd no Linux; no Windows, o 7-Zip 24.01 ou mais novo).",
+        "Backups feitos antes desta versão do painel têm os dumps sem compressão (.sql e .archive puros).",
+        "",
+      );
+    }
     lines.push("Conteúdo:");
     for (const i of m.items) {
+      // dump comprimido: o comando abre pelo zstd e passa adiante; dump puro (backup antigo): o arquivo direto
+      const feed = (file: string, cmd: string) => (i.compression ? `zstd -dc ${file} | ${cmd}` : `${cmd} < ${file}`);
       if (i.type === "database" && i.engine === "postgres") {
-        for (const db of i.databases ?? []) lines.push(`- ${db.file}: banco "${db.name}" (PostgreSQL, serviço ${i.service}). psql -U <usuário> -d ${db.name} < ${db.file}`);
+        for (const db of i.databases ?? []) lines.push(`- ${db.file}: banco "${db.name}" (PostgreSQL, serviço ${i.service}). ${feed(db.file, `psql -U <usuário> -d ${db.name}`)}`);
         if (i.globalsFile) lines.push(`- ${i.globalsFile}: usuários e papéis do PostgreSQL.`);
       } else if (i.type === "database" && i.engine === "redis") {
         lines.push(`- ${i.file}: a pasta /data do Redis (serviço ${i.service}), em .tar.`);
       } else if (i.type === "database") {
-        const how = i.engine === "mongo" ? `mongorestore --archive=${i.file} --drop` : `mysql -u root -p < ${i.file}`;
+        const how =
+          i.engine === "mongo" ? (i.compression ? `zstd -dc ${i.file} | mongorestore --archive --drop` : `mongorestore --archive=${i.file} --drop`) : feed(i.file!, "mysql -u root -p");
         const which = i.databaseNames ? ` Bancos: ${i.databaseNames.join(", ")}.` : "";
         lines.push(`- ${i.file}: ${BACKUP_ENGINE_LABELS[i.engine!]} (serviço ${i.service}).${which} ${how}`);
       } else if (i.type === "source") {

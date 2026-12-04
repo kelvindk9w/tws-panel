@@ -835,7 +835,12 @@ describe("backup de projeto", () => {
     expect(view.detection?.unsavedWrites).toEqual([{ service: "web", count: 1, samples: ["/app/notas/1.pdf"] }]);
     expect(view.history[0]!.id).toBe(r.id);
     expect(view.target.lastRemoteVerifiedAt).toBe(new Date(now).toISOString());
-    expect(Buffer.from(local.files["LEIA-ME.txt"]!, "base64").toString()).toMatch(/psql -U/);
+    const leia = Buffer.from(local.files["LEIA-ME.txt"]!, "base64").toString();
+    // o comando à mão abre o .zst no caminho; o LEIA-ME diz como abrir e que os backups antigos são .sql puros
+    expect(leia).toContain('- bancos/db/app.sql.zst: banco "app" (PostgreSQL, serviço db). zstd -dc bancos/db/app.sql.zst | psql -U <usuário> -d app');
+    expect(leia).toMatch(/zstd -d <arquivo>\.zst/);
+    expect(leia).toMatch(/7-Zip 24\.01 ou mais novo/);
+    expect(leia).toMatch(/antes desta versão do painel têm os dumps sem compressão/);
   });
 
   it("retenção: as 2 últimas na VPS e as N últimas fora, apagadas só depois de conferir", async () => {
@@ -6080,10 +6085,35 @@ describe("dumps comprimidos (zstd) e backups antigos (dumps puros)", () => {
   it("MySQL com o backup novo: o dump chega aberto ao cliente do banco", async () => {
     asMysql();
     const b = await backup();
+    const local = JSON.parse(await readFile(path.join(PASTA(), b.fileName!), "utf8")) as Raw;
+    expect(Buffer.from(local.files["LEIA-ME.txt"]!, "base64").toString()).toMatch(/zstd -dc bancos\/db\.sql\.zst \| mysql -u root -p/);
     docker.dbInput = [];
     const done = await restoreLocal(b.fileName!);
     expect(done.status).toBe("success");
     expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db loja banco"]);
+  });
+
+  it("MongoDB: .archive.zst no backup novo; o .archive puro (backup antigo) restaura sem o zstd", async () => {
+    const inspect = docker.inspect.bind(docker);
+    docker.inspect = async (ids) =>
+      (await inspect(ids)).map((c) =>
+        c.Name === "/paas-loja-db-1" ? { ...c, Config: { ...c.Config, Image: "mongo:7", Env: ["MONGO_INITDB_ROOT_USERNAME=root"] }, Mounts: [{ Type: "volume", Name: "v", Source: "/x", Destination: "/data/db" }] } : c,
+      );
+    const b = await backup();
+    const local = JSON.parse(await readFile(path.join(PASTA(), b.fileName!), "utf8")) as Raw;
+    expect(Object.keys(local.files).filter((f) => f.startsWith("bancos/"))).toEqual(["bancos/db.archive.zst"]);
+    expect(Buffer.from(local.files["LEIA-ME.txt"]!, "base64").toString()).toMatch(/zstd -dc bancos\/db\.archive\.zst \| mongorestore --archive --drop/);
+    docker.dbInput = [];
+    expect((await restoreLocal(b.fileName!)).status).toBe("success");
+    expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  banco"]);
+    await asOldBackup(b.fileName!);
+    const kinds = trackInputs();
+    docker.dbInput = [];
+    const antes = await zstdCalls();
+    expect((await restoreLocal(b.fileName!)).status).toBe("success");
+    expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  banco"]);
+    expect(kinds).toEqual(["arquivo"]);
+    expect(await zstdCalls()).toBe(antes);
   });
 
   it("compressão que esta versão não conhece: recusa antes de parar o app ou tocar no banco", async () => {
