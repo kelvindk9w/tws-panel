@@ -804,13 +804,10 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** SHA-256 de um arquivo. `signal`: para no próximo pedaço lido ("Cancelar backup"). */
+/** SHA-256 de um arquivo. `signal`: "Cancelar backup" interrompe a leitura (AbortError). */
 async function sha256File(file: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) {
-    if (signal?.aborted) throw new BackupCancelled();
-    hash.update(chunk as Buffer);
-  }
+  for await (const chunk of createReadStream(file, { signal })) hash.update(chunk as Buffer);
   return hash.digest("hex");
 }
 
