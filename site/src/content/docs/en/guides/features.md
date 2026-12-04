@@ -399,6 +399,13 @@ In **Settings → Backups** and in each project's **Backups** tab.
 **Where it is stored.**
 
 - `.7z` files. One copy is **on the VPS**, always.
+- Database dumps leave the database already compressed with **zstd** (`bancos/…/app.sql.zst`,
+  `bancos/db.archive.zst`), fast and with low CPU priority; 7-Zip only stores them, without
+  compressing them again, and compresses the rest (volumes, folders and code) at the fast level. A
+  large database no longer takes hours in the packing step. To open a dump by hand:
+  `zstd -dc bancos/db/app.sql.zst | psql …` (7-Zip 24.01 or newer also opens `.zst`). Backups made
+  before this have uncompressed dumps (`.sql` and `.archive`) and still restore, test and work in
+  **Restore from a file** as before.
 - Another can go to **external storage**: Cloudflare R2 (recommended) or another S3-compatible
   service. **Test and save** writes, reads and deletes a test file before accepting.
 - The external copy is **encrypted** (AES-256, file names too) with a password of yours, on by
@@ -462,7 +469,7 @@ containers, volumes or networks. The disposable container never shows up as a pr
 - **Limits.** The disposable container has 1 GB of memory, 1 CPU, a process limit and up to 30
   minutes to restore; it never downloads an image (it uses the one the project already runs). It
   uses the Docker disk while the test runs: before restoring, the panel measures the free space from
-  inside the container and requires about 3 times the size of the dumps. Going past the time or
+  inside the container and requires about 3 times the size of the opened (uncompressed) dumps. Going past the time or
   memory limit gives "not run — test limit" (it does not mean the backup is broken), with no alert.
 - **One at a time.** The test goes into the backup queue: it never runs together with another
   backup, a restore or another test. The project is **not** reserved: deploy, recreate and the
@@ -521,7 +528,8 @@ containers, volumes or networks. The disposable container never shows up as a pr
     **Cancel**. An upload that sends no data for 5 minutes is stopped, the panel takes at most 3 uploads
     at a time and each project keeps up to 2 waiting files (a new upload replaces the oldest; the screen
     lists forgotten ones and lets you discard them). From a panel `.7z` backup only the chosen dump is
-    extracted, after checking that it fits on the disk. The uploaded file is deleted when the restore ends (success or failure), on cancel and,
+    extracted, after checking that it fits on the disk; a `.zst` dump is opened right there, with the
+    space checked again for the opened size. The uploaded file is deleted when the restore ends (success or failure), on cancel and,
     if any is left, after 24 hours.
   - **Proxy:** the panel's Caddy does not limit the body size or the upload time, so nothing needs to be
     adjusted there. If the panel domain goes through the Cloudflare proxy (orange cloud), the free plan

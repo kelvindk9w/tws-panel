@@ -369,3 +369,8 @@ first: the new IP has no reputation yet.
   error in **Latest backups** and run the step again.
 - **No access to the panel at all:** restore the panel from a downloaded file with
   `restaurar-painel.sh`, or open the `.7z` by hand with 7-Zip. The kit explains both.
+- **Restoring a database by hand (without the panel):** inside the `.7z`, the database dumps are
+  compressed with zstd (`.sql.zst`, `.archive.zst`). Open them on the way to the database client, for
+  example `zstd -dc bancos/db/app.sql.zst | psql -U <user> -d app` (install the `zstd` package; on
+  Windows, 7-Zip 24.01 or newer opens `.zst`). The backup's `LEIA-ME.txt` has the command for each
+  database. Backups made before compression have the plain dump (`.sql`): `psql -U <user> -d app < bancos/db/app.sql`.

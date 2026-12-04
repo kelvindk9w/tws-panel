@@ -157,7 +157,8 @@
     "4) POST base: confere tudo (plan) e SÓ ENTÃO pede a reautenticação; devolve 202 e segue em segundo plano. Se 'backup' = 'full', roda o backup do projeto (runNow) e aborta se falhar (espera até 30 min, sondando a cada 1,5 s); depois segura os deploys do projeto, para os containers que não são banco (reiniciados no fim, sempre), e restaura.",
     "5) Restauração: o arquivo é enviado pela entrada padrão para o container do banco (BackupDocker.execFromFile), as credenciais vêm do ambiente do próprio container. PostgreSQL .sql: psql com --single-transaction e ON_ERROR_STOP (tudo ou nada). PostgreSQL custom: pg_restore --no-owner --no-privileges --single-transaction --exit-on-error (+ --clean --if-exists quando 'Limpar o banco antes'). MySQL/MariaDB: cliente mysql/mariadb com --binary-mode (desliga os comandos do cliente) no banco escolhido. MongoDB: mongorestore --archive com --nsExclude de admin.*, config.* e local.* e `set -f` (+ --drop quando limpar); se o archive tem UM banco (fora os de sistema) com nome diferente do banco principal do serviço, --nsFrom/--nsTo leva tudo para o banco do serviço; com vários bancos os nomes ficam. gzip é descompactado dentro do container (gzip -dc). De um .7z do painel sai UM arquivo só: o dump escolhido pelo manifesto, depois de conferir pelo tamanho listado (7zz l -slt) que ele cabe no disco com 1 GiB de reserva.",
     "6) Em qualquer fim (sucesso, falha ou cancelamento) o arquivo enviado e a pasta .work são apagados. Ao subir e a cada hora o painel apaga o que sobrou com mais de 24 h (UploadRestoreService.sweep).",
-    "Nenhum nome de arquivo do usuário vai para comando ou caminho: os caminhos são gerados (uploads/restore/<24 hex>). Só a extensão .zip é lida do nome."
+    "Nenhum nome de arquivo do usuário vai para comando ou caminho: os caminhos são gerados (uploads/restore/<24 hex>). Só a extensão .zip é lida do nome.",
+    "Compactação rápida (C1, 04/12/2026; backup-compress.ts e backup-archive.ts): do .7z do painel com o dump em .zst: antes de extrair, o espaço livre precisa caber o .zst, o tamanho aberto estimado (estimateRawBytes) e a reserva; depois de extrair, o painel abre o .zst em disco (decompressToFile, 0600) com limite de bytes pelo espaço livre e conferência do piso do disco durante a abertura; não cabendo, 'no_space' (O dump de dentro do backup, aberto, não cabe…); .zst estragado, 'invalid_backup' (O banco não foi alterado.). O .zst é apagado em seguida e o resto (validação e restauração) segue com o dump aberto, como antes. Manifesto com compressão desconhecida: 400 unsupported_backup. Backup antigo (dump puro) não muda."
   ],
   "dependencias": [
     {
@@ -195,7 +196,8 @@
     "apps/server/tests/routes-upload-restore.test.ts",
     "apps/server/tests/token-policy-upload-restore.test.ts",
     "apps/web/tests/upload-restore-dialog.test.tsx",
-    "apps/web/tests/upload-restore-lib.test.ts"
+    "apps/web/tests/upload-restore-lib.test.ts",
+    "apps/server/tests/upload-restore-service.test.ts (backup do painel com dump .zst: abre, recusa sem espaço, manifesto que mente, .zst estragado, compressão desconhecida)"
   ],
   "observacoes": [
     "Proxy: o bloco reverse_proxy do painel no Caddy (packages/deploy/src/caddy.ts) não tem limite de corpo nem tempo de leitura, então nada mudou no Caddy. Se o domínio do painel passa pelo proxy da Cloudflare (nuvem laranja), o plano gratuito limita o corpo a cerca de 100 MB: para dumps maiores use a nuvem cinza (só DNS) ou envie por um domínio sem proxy. O Fastify usa requestTimeout 0 (sem limite).",

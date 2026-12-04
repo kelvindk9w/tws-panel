@@ -396,6 +396,13 @@ Em **Configurações → Backups** e na aba **Backups** de cada projeto.
 **Onde fica.**
 
 - Arquivos `.7z`. Uma cópia fica **na VPS**, sempre.
+- Os dumps dos bancos saem do banco já comprimidos com o **zstd** (`bancos/…/app.sql.zst`,
+  `bancos/db.archive.zst`), rápido e com prioridade baixa de CPU; o 7-Zip só os guarda, sem comprimir
+  de novo, e comprime o resto (volumes, pastas e código) no nível rápido. Um banco grande deixa de
+  levar horas na compactação. Para abrir um dump à mão: `zstd -dc bancos/db/app.sql.zst | psql …`
+  (o 7-Zip 24.01 ou mais novo também abre `.zst`). Backups feitos antes disso têm os dumps sem
+  compressão (`.sql` e `.archive`) e continuam restaurando, testando e servindo em **Restaurar de um
+  arquivo** como antes.
 - Outra pode ir para um **armazenamento externo**: Cloudflare R2 (recomendado) ou outro compatível
   com S3. **Testar e salvar** grava, lê e apaga um arquivo de teste antes de aceitar.
 - A cópia externa é **cifrada** (AES-256, nomes dos arquivos também) com uma senha sua, ligada por
@@ -458,7 +465,7 @@ Banco, backup).
 - **Limites.** O container descartável tem 1 GB de memória, 1 CPU, limite de processos e até 30
   minutos para restaurar; ele nunca baixa imagem (usa a que o projeto já roda). Ele ocupa o disco
   do Docker enquanto o teste dura: antes de restaurar, o painel mede o espaço livre de dentro do
-  container e exige cerca de 3 vezes o tamanho dos dumps. Passar do prazo ou da memória dá
+  container e exige cerca de 3 vezes o tamanho dos dumps abertos (sem a compressão). Passar do prazo ou da memória dá
   "não executado — limite do teste" (não quer dizer que o backup tem defeito), sem alerta.
 - **Um por vez.** O teste entra na fila dos backups: nunca roda junto de outro backup, de uma
   restauração ou de outro teste. O projeto **não** fica reservado: deploy, recriar e a limpeza do
@@ -519,7 +526,8 @@ Banco, backup).
     Um envio parado por 5 minutos sem nenhum dado é interrompido, o painel recebe no máximo 3 envios ao
     mesmo tempo e cada projeto guarda até 2 arquivos esperando (um envio novo substitui o mais antigo; a
     tela lista os esquecidos e deixa descartá-los). Do backup `.7z` do painel sai só o dump escolhido, depois
-    de conferir que ele cabe no disco.
+    de conferir que ele cabe no disco; um dump `.zst` é aberto ali mesmo, com o espaço conferido de novo
+    pelo tamanho aberto.
     O arquivo enviado é apagado ao fim da restauração (com sucesso ou não), ao cancelar e, se sobrar
     algum, depois de 24 horas.
   - **Proxy:** o Caddy do painel não limita o tamanho do corpo nem o tempo do envio, então nada precisa
