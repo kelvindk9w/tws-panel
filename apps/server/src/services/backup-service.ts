@@ -1081,8 +1081,13 @@ export class BackupService {
           delete r.progress;
           delete r.stage;
           if (r.cancel) {
-            // o cancelamento tinha sido pedido: o reinício só terminou o que ele já ia parar
-            r.status = "cancelled";
+            // o cancelamento tinha sido pedido (e gravado na hora): o reinício só terminou o que ele já ia parar.
+            // A cópia da VPS pode ter sido salva depois do pedido: vale o que o registro diz agora.
+            if (r.remote === "uploading") {
+              r.remote = "cancelled";
+              r.remoteDetail = "A cópia externa foi cancelada (o painel reiniciou durante o envio).";
+            }
+            BackupService.closeCancelled(r, r.cancel.by, r.cancel.at, r.cancel.stage);
           } else {
             r.status = "failed";
             r.error = "O painel reiniciou durante a operação. Faça de novo.";
@@ -2107,7 +2112,11 @@ export class BackupService {
     this.audit("backups.cancel", `Backup ${backupScopeOf(found) === "database" ? "só do banco de dados " : ""}de ${found.targetName} cancelado (etapa: ${stage}).`, actor, found.targetName);
     // Interrompe o passo em andamento; quem está entre um passo e outro para no próximo checkCancel.
     run.abort.abort();
-    return BackupService.withScope(found);
+    // Grava o pedido já: se o painel reiniciar antes de o backup parar, a subida fecha o registro como cancelado
+    // (e não como "o painel reiniciou").
+    const answer = BackupService.withScope(found);
+    await this.persistQuiet({ history: true });
+    return answer;
   }
 
   /** O cancelamento foi pedido (antes do ponto sem volta: depois dele, o pedido é recusado). */
@@ -2117,12 +2126,16 @@ export class BackupService {
 
   /** Fecha o registro como cancelado: o passo interrompido fica "pulado", e o motivo diz o que ficou. */
   private markCancelled(r: BackupRecord, run: BackupRun): void {
+    BackupService.closeCancelled(r, run.cancel!.by, run.cancel!.at, run.cancel!.stage);
+  }
+
+  /** Fecha o registro como cancelado (no fim do backup ou na subida depois de um reinício). */
+  private static closeCancelled(r: BackupRecord, by: string, at: string, stage: BackupStage): void {
     r.status = "cancelled";
     r.error = null;
     for (const s of r.steps) if (s.status === "running") s.status = "skipped";
-    const by = run.cancel!.by;
     // a cópia da VPS pode ter sido salva depois do pedido (o passo terminou antes de ver o sinal): vale o que ficou
-    r.cancel = { at: run.cancel!.at, by, stage: run.cancel!.stage, localKept: r.local };
+    r.cancel = { at, by, stage, localKept: r.local };
     const what = !r.local
       ? "nada novo foi gravado; as cópias anteriores continuam"
       : r.remote === "uploaded"
