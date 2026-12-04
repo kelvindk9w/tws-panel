@@ -421,6 +421,22 @@ the number of copies kept on the VPS and externally. **Back up now** at any time
 phase (copying databases and files, compressing, uploading or checking the external copy), the bytes
 done ("1.2 GB of about 3.4 GB"), the speed and, when it can be predicted, how much time is left.
 
+**Cancel backup.** Next to the bar (and next to a backup still in the queue), the **Cancel backup**
+button asks for confirmation and says what happens at the stage the backup is in:
+
+- **Queued:** it leaves the queue; nothing was done.
+- **Copying the databases or files:** the copy stops (the dump is stopped inside the container); the
+  database and files don't change, nothing new is saved and earlier copies stay.
+- **Copying e-mail:** the copy stops and the mail server is started again before the backup ends.
+- **Building the VPS copy:** the half-built file is deleted; earlier copies stay.
+- **After the VPS copy is saved:** it stays (it's a real backup). Only the external copy is cancelled:
+  the upload stops and the part already sent is deleted; if it had already been uploaded and was being
+  verified, it stays in storage as "uploaded, not verified".
+- **Deleting old external copies:** it's the end; it can no longer be cancelled.
+
+Cancelled isn't a failure: no failure alert is sent and the schedule continues at the next time. The
+history shows the **Cancelled** badge, who cancelled it and what was kept.
+
 **Database only.** In the project's **Backups** tab, next to **Back up now**, the **Database only**
 button makes a quick backup of just the selected databases, without volumes, files or code. Use it
 to save the database before changing it (a migration, a cleanup, an import) without waiting for the

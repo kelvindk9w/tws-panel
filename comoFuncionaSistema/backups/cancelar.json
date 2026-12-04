@@ -1,0 +1,123 @@
+{
+  "id": "cancelar",
+  "modulo": "backups",
+  "metodo": "POST",
+  "url": "/api/backups/records/:id/cancel",
+  "resumo": "\"Cancelar backup\": tira da fila um backup que ainda não começou ou para o que está rodando no passo em que está. A situação final é 'cancelled', que não é falha.",
+  "arquivoFonte": "apps/server/src/routes/backups.ts:433, apps/server/src/services/backup-service.ts:2074, apps/server/src/services/backup-docker.ts (BACKUP_JOB_ENV, KILL_JOB_SCRIPT, killJob), apps/server/src/services/backup-s3.ts (upload com signal)",
+  "autenticacao": {
+    "exigida": true,
+    "tipo": "sessao",
+    "detalhe": "Mesmo guard das outras rotas de backup (sem sessão: 401). Token de API: o mesmo acesso de rodar um backup, ou seja, escrita (token só de leitura: 403) e alcance 'scoped' (token limitado a projetos recebe 404 para backup do painel, do e-mail ou de outro projeto, sem dizer se o registro existe). Tabela: apps/server/src/services/token-policy-table.ts. O usuário da sessão (ou o nome do token) vira o 'actor' da auditoria e o 'by' do cancelamento."
+  },
+  "rateLimit": "20 pedidos por minuto (além do global de 200 req/min por IP).",
+  "parametros": {
+    "path": [
+      {
+        "nome": "id",
+        "tipo": "string",
+        "obrigatorio": true,
+        "validacao": "^[A-Za-z0-9_-]{1,64}$ (outro formato: 400 antes de chegar ao serviço)"
+      }
+    ],
+    "query": [],
+    "body": [],
+    "headers": []
+  },
+  "respostas": [
+    {
+      "status": 200,
+      "corpo": "BackupRecord. Na fila: já 'cancelled', com cancel { at, by, stage: 'queued', localKept: false }. Rodando: ainda 'running', com cancel preenchido (a tela mostra 'Cancelando…'); a situação final chega pelo GET /api/backups/records/:id quando o passo em andamento para. Pedido repetido enquanto para: o mesmo registro, sem nova auditoria."
+    }
+  ],
+  "erros": [
+    {
+      "status": 400,
+      "codigo": "validation",
+      "quando": "id fora do formato"
+    },
+    {
+      "status": 404,
+      "codigo": "not_found",
+      "quando": "registro não existe ou está fora do alcance do token"
+    },
+    {
+      "status": 409,
+      "codigo": "not_cancellable",
+      "quando": "o registro não é backup (restauração, conferência, teste de restauração)"
+    },
+    {
+      "status": 409,
+      "codigo": "backup_not_running",
+      "quando": "o backup já terminou (concluído, falhou ou cancelado): 'Nada foi alterado.'"
+    },
+    {
+      "status": 409,
+      "codigo": "cancel_too_late",
+      "quando": "o backup já está apagando as cópias externas antigas (ponto sem volta); ele termina sozinho"
+    }
+  ],
+  "fluxo": [
+    "Cada backup rodando tem um AbortController (BackupRun em runs, um WeakMap por registro). O sinal vai a todos os passos: espera do deploy, dumps (docker exec), cópia de pastas (docker cp), compactação local e da cópia externa (7zz), tar local, hash, envio ao armazenamento externo e conferência da cópia externa. Entre um passo e outro, checkCancel para o backup.",
+    "record.stage diz a etapa atual (BACKUP_STAGES em packages/core/src/backups.ts): queued, waiting_deploy, checks, dump, files, email_stopped, compress_local, local_saved, compress_remote, upload, remote_verify, remote_cleanup. Só existe enquanto o backup roda; é apagado no fim.",
+    "Na fila: sai da fila, vira 'cancelled' na hora, auditoria 'Backup de X cancelado na fila.' e a fila segue.",
+    "Esperando o deploy em andamento (waiting_deploy): a espera é interrompida; nada foi copiado.",
+    "Conferências e preparo (checks): para antes de copiar; nada novo é gravado.",
+    "Dump (dump): o docker exec roda com -e TWS_BACKUP_JOB=<id do registro>. Matar o cliente docker exec NÃO mata o processo no container (moby#9098); por isso o painel encerra o cliente e roda outro docker exec que varre /proc/[0-9]*/environ dentro do container, manda TERM a cada processo com a linha exata TWS_BACKUP_JOB=<id> (grep -qxF, texto fixo), espera até 5 s e manda KILL a quem sobrou (KILL_JOB_SCRIPT). O id vai como argumento posicional ($1) do sh, nunca dentro do script, e só passa se casar com ^[A-Za-z0-9_-]{1,64}$ (isValidJobId; fora disso o dump nem começa e a varredura não roda). Falha da varredura (container parado) não segura o cancelamento. O banco não é alterado.",
+    "Cópia de pastas (files): docker cp é lido pelo daemon; o painel só encerra o cliente (não há processo no container para varrer).",
+    "E-mail parado (email_stopped): a cópia para; a religação do servidor de e-mail NÃO recebe o sinal e roda sempre (finally), antes de o backup terminar.",
+    "Compactação da cópia da VPS (compress_local): o 7zz é encerrado e o arquivo pela metade é apagado; nada novo é gravado e as cópias anteriores continuam (a retenção não roda).",
+    "Cópia da VPS salva (local_saved, compress_remote): ela fica e é um backup de verdade (lastSuccessAt anda, retenção local roda); só a cópia externa é cancelada (remote = 'cancelled', remoteDetail 'A cópia externa foi cancelada; a cópia da VPS foi salva.').",
+    "Envio (upload): o envio é interrompido sem retentativa; no envio em partes, o upload é abortado (DELETE do uploadId, pedido novo, sem o sinal); se o objeto chegou a existir, é apagado.",
+    "Conferência externa (remote_verify): o objeto já enviado fica no armazenamento; o registro guarda remote = 'uploaded' com remoteDetail 'enviada, mas não foi conferida'.",
+    "Apagar cópias externas antigas (remote_cleanup): ponto sem volta; o pedido é recusado (409 cancel_too_late). Um pedido que chegou antes desse ponto ainda para o backup ali, sem apagar nada.",
+    "Fim: markCancelled põe status 'cancelled', error null, o passo que rodava como 'skipped' e um passo final 'Cancelado por <quem>: <o que ficou>'. cancel.localKept diz se a cópia da VPS ficou. A pasta temporária é apagada como em qualquer fim, e a fila segue para o próximo."
+  ],
+  "dependencias": [
+    {
+      "tipo": "servico",
+      "nome": "BackupService",
+      "arquivo": "apps/server/src/services/backup-service.ts",
+      "papel": "Fila, etapas, sinal, cancelamento e o registro final."
+    },
+    {
+      "tipo": "servico",
+      "nome": "DockerCli",
+      "arquivo": "apps/server/src/services/backup-docker.ts",
+      "papel": "Marca do dump (-e TWS_BACKUP_JOB) e varredura no container (killJob)."
+    },
+    {
+      "tipo": "servico",
+      "nome": "S3Storage",
+      "arquivo": "apps/server/src/services/backup-s3.ts",
+      "papel": "Envio interrompível, sem retentativa depois do cancelamento, com o envio em partes abortado."
+    }
+  ],
+  "efeitosColaterais": [
+    "auditoria backups.cancel ('Backup de X cancelado na fila.' ou 'Backup de X cancelado (etapa: <stage>).'; no escopo 'database', 'Backup só do banco de dados de X…')",
+    "NÃO dispara backup_failed e não conta como falha: a agenda não roda de novo na hora (o próximo horário vale), o aviso de backup atrasado segue as regras de sempre (lastSuccessAt só anda se a cópia da VPS ficou).",
+    "Backup cancelado (como o que falhou) não solta a pausa da agenda depois de uma restauração (releaseHold), não limpa o motivo da pausa da agenda do painel (heldReason) e não põe o teste de restauração na fila.",
+    "Backup de antes (aba Banco, 'Restaurar de um arquivo') cancelado: a ação que esperava por ele falha com 'o backup foi cancelado' e nada é alterado."
+  ],
+  "chamadoPor": [
+    "apps/web/src/components/backups/BackupCancel.tsx (BackupCancelButton)",
+    "apps/web/src/components/project/ProjectBackupsCard.tsx",
+    "apps/web/src/pages/settings/BackupSettings.tsx (cartões do painel e do e-mail, linha de cada projeto)"
+  ],
+  "testes": [
+    "apps/server/tests/backup-cancelar.test.ts (cada etapa com um Docker de mentira que recebe o sinal, fila, agenda, reinício do painel, pedidos sem efeito)",
+    "apps/server/tests/backup-docker-cancelar.test.ts (marca do dump, id inválido recusado, varredura com o id só como argumento, KILL_JOB_SCRIPT rodando de verdade contra processos locais)",
+    "apps/server/tests/backup-s3.test.ts (envio cancelado sem retentativa, envio em partes abortado)",
+    "apps/server/tests/routes-backups.test.ts (schema, erros, sessão)",
+    "apps/server/tests/token-alcance-rotas.test.ts e token-policy-rotas.test.ts (escrita e alcance)",
+    "apps/web/tests/backup-cancelar.test.tsx (botão, confirmação por etapa, 'Cancelando…', ponto sem volta, 409/403, situação 'Cancelado', inglês)"
+  ],
+  "observacoes": [
+    "Tela: BackupCancelButton aparece junto da barra de progresso de um backup na fila ou rodando. A confirmação diz a etapa atual ('Agora: …') e o que acontece nela (backups.cancel.effect.<stage>), e acompanha a etapa enquanto aberta (o registro chega pela consulta de 1,5 s). Depois do pedido, 'Cancelando…' desabilitado até o fim; em remote_cleanup, o aviso 'não dá mais para cancelar' no lugar do botão. 409 mostra o motivo e recarrega a tela; 403 só mostra o motivo.",
+    "Situação 'cancelled': selo neutro 'Cancelado' (não o vermelho de falha); nota 'Cancelado por <quem>: <o que ficou>' (CancelNote); selo da cópia externa 'Externa cancelada' ou 'Externa não conferida'. Com a cópia da VPS salva, o histórico oferece 'Conferir' como num backup concluído, e o arquivo aparece nos pontos de restauração.",
+    "Reinício do painel com um cancelamento pedido e ainda não concluído: na subida, o registro que estava rodando com cancel preenchido vira 'cancelled' (não 'failed').",
+    "backupCancellable(record) no core diz se dá para cancelar agora: backup, na fila ou rodando, sem cancel e fora de remote_cleanup.",
+    "REDIS SAVE (BGSAVE) não recebe o sinal: termina rápido e o backup para logo depois.",
+    "Não há ferramenta MCP de rodar backup; portanto também não há de cancelar."
+  ]
+}
