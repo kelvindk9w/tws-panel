@@ -116,6 +116,9 @@ export default {
   // Teste de restauração do backup
   "code.restore_check_unavailable": "O projeto ainda não foi detectado. Faça o deploy e use Detectar de novo.",
   "code.restore_check_not_running": "Nenhum teste de restauração deste projeto está na fila ou em andamento.",
+  "code.not_cancellable": "Só um backup pode ser cancelado aqui. A restauração e a conferência não param pela metade; o teste de restauração tem o botão \"Cancelar teste\".",
+  "code.backup_not_running": "Este backup já terminou. Nada foi alterado.",
+  "code.cancel_too_late": "O backup já está no fim (apagando as cópias externas antigas): não dá mais para cancelar. Ele termina sozinho em instantes.",
   "code.no_backup": "Ainda não há backup deste projeto para testar.",
   "code.send_not_found": "Mensagem não encontrada.",
   "code.content_not_stored": "O assunto e o corpo desta mensagem não foram guardados (a gravação estava desligada ou o envio não foi capturado).",

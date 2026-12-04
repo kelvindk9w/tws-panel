@@ -118,6 +118,9 @@ export default {
   // Backup restore test
   "code.restore_check_unavailable": "The project has not been detected yet. Deploy it and use Detect again.",
   "code.restore_check_not_running": "No restore test of this project is queued or running.",
+  "code.not_cancellable": "Only a backup can be cancelled here. Restores and checks don't stop halfway; the restore test has its own \"Cancel test\" button.",
+  "code.backup_not_running": "This backup has already finished. Nothing was changed.",
+  "code.cancel_too_late": "The backup is already finishing (deleting old external copies): it can no longer be cancelled. It ends on its own in a moment.",
   "code.no_backup": "There is no backup of this project to test yet.",
   "code.send_not_found": "Message not found.",
   "code.content_not_stored": "The subject and body of this message were not stored (storage was off or the send was not captured).",

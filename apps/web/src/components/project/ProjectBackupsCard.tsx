@@ -36,6 +36,7 @@ import {
 import { cn } from "@/lib/utils";
 import { UploadRestoreDialog } from "@/components/backups/UploadRestoreDialog";
 import { BackupProgressBar, isRunningBackup, useBackupProgressPoll, withLiveRecord } from "@/components/backups/BackupProgress";
+import { BackupCancelButton, CancelNote } from "@/components/backups/BackupCancel";
 import { RestoreCheckCard } from "@/components/project/RestoreCheckCard";
 import { BackupRunDialog, choosableServers } from "@/components/project/BackupRunDialog";
 import { AlertTriangle, Database, FolderPlus, HardDrive, Loader2, Mail, RefreshCw, RotateCcw, Trash2, Upload } from "lucide-react";
@@ -681,6 +682,8 @@ export function ProjectBackupsCard({ projectId, projectName }: { projectId: stri
             {view.target.lastRemoteVerifiedAt && <Badge variant="success">{t("backups.project.remoteVerifiedAt", { when: when(view.target.lastRemoteVerifiedAt) })}</Badge>}
           </div>
           <BackupProgressBar record={last} className="-mt-1" />
+          <CancelNote record={last} className="-mt-1" />
+          <BackupCancelButton record={last} onCancelled={load} className="-mt-1 self-start" />
           {lastIsDatabase && (
             <p data-testid="project-last-full" className="-mt-2 text-muted-foreground">
               {fullAt ? t("backups.project.lastFull", { when: when(fullAt) }) : t("backups.project.lastFullNone")}

@@ -37,6 +37,7 @@ import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
 import { cn } from "@/lib/utils";
 import { ReconciliationNotice } from "@/components/restore/ReconciliationNotice";
+import { CancelNote } from "./BackupCancel";
 import { AlertTriangle, CheckCircle2, Database, Download, Loader2, RotateCcw, ShieldCheck, Sparkles } from "lucide-react";
 
 export function errorText(err: unknown): string {
@@ -108,6 +109,8 @@ const STATUS_BADGE: Record<BackupRecord["status"], { label: Key; variant: "succe
   success: { label: "backups.status.success", variant: "success" },
   warning: { label: "backups.status.warning", variant: "warning" },
   failed: { label: "backups.status.failed", variant: "destructive" },
+  // cancelado não é falha: selo neutro
+  cancelled: { label: "backups.status.cancelled", variant: "secondary" },
 };
 
 const REMOTE_TEXT: Record<BackupRemoteState, Key | null> = {
@@ -117,6 +120,7 @@ const REMOTE_TEXT: Record<BackupRemoteState, Key | null> = {
   verified: "backups.remoteText.verified",
   failed: "backups.remoteText.failed",
   skipped: "backups.remoteText.skipped",
+  cancelled: "backups.remoteText.cancelled",
 };
 
 export function RecordBadge({ record }: { record: BackupRecord }) {
@@ -384,7 +388,7 @@ export function remoteBadge(record: BackupRecord): { label: string; variant: Bad
   // backup que falhou antes do envio: o selo "Falhou" já diz tudo
   if (record.status === "failed" && record.remote === "none") return null;
   const c = record.remoteCheck;
-  if (c && record.remote !== "none" && record.remote !== "skipped") {
+  if (c && record.remote !== "none" && record.remote !== "skipped" && record.remote !== "cancelled") {
     if (c.status === "ok") return { label: t("backups.badge.remoteVerified"), variant: "success" };
     if (c.status === "failed") return { label: t("backups.badge.remoteFailed"), variant: "destructive" };
     if (c.status === "needs_password") return { label: t("backups.badge.remoteNeedsPassword"), variant: "warning" };
@@ -396,7 +400,10 @@ export function remoteBadge(record: BackupRecord): { label: string; variant: Bad
     case "uploading":
       return { label: t("backups.badge.uploading"), variant: "warning" };
     case "uploaded":
-      return { label: t("backups.badge.checking"), variant: "warning" };
+      // cancelado durante a conferência externa: o objeto ficou, sem ser conferido
+      return record.status === "cancelled" ? { label: t("backups.badge.remoteUnverified"), variant: "warning" } : { label: t("backups.badge.checking"), variant: "warning" };
+    case "cancelled":
+      return { label: t("backups.badge.remoteCancelled"), variant: "secondary" };
     case "failed":
       return { label: t("backups.badge.remoteFailed"), variant: "destructive" };
     case "skipped":
@@ -419,7 +426,9 @@ export function RecordLine({ record, showTarget = true, onVerify }: { record: Ba
   const remoteKey = REMOTE_TEXT[record.remote];
   const remote = remoteKey ? t(remoteKey) : null;
   const where = record.operation === "verify" ? "" : [record.local && record.operation === "backup" ? t("backups.record.onVps") : null, remote].filter(Boolean).join(" · ");
-  const checkable = onVerify && record.operation === "backup" && record.fileName && (record.status === "success" || record.status === "warning");
+  // cancelado depois de salvar a cópia da VPS: ela é um backup de verdade e pode ser conferida
+  const checkable =
+    onVerify && record.operation === "backup" && record.fileName && (record.status === "success" || record.status === "warning" || (record.status === "cancelled" && record.local));
   const rb = remoteBadge(record);
   return (
     <li className="flex flex-col gap-1 py-2 sm:flex-row sm:items-start sm:gap-3" data-testid="backup-record">
@@ -431,6 +440,7 @@ export function RecordLine({ record, showTarget = true, onVerify }: { record: Ba
         {where && <span className="block text-xs text-muted-foreground">{where}</span>}
         {record.operation === "verify" && <VerifyDetail record={record} />}
         {record.error && <span className="block text-xs text-red-400">{record.error}</span>}
+        <CancelNote record={record} />
         {record.remoteDetail && <span className="block text-xs text-amber-400">{record.remoteDetail}</span>}
         {record.excludedDatabases && record.excludedDatabases.length > 0 && (
           <span className="block text-xs text-muted-foreground" data-testid="record-excluded-databases">
@@ -743,7 +753,7 @@ export function defaultRestorePoint(points: readonly BackupPoint[]): BackupPoint
 const MAX_POLL_ERRORS = 30;
 
 function isFinal(record: BackupRecord): boolean {
-  return record.status === "success" || record.status === "warning" || record.status === "failed";
+  return record.status === "success" || record.status === "warning" || record.status === "failed" || record.status === "cancelled";
 }
 
 /** O que a troca na subida registrou no histórico (o registro mais novo depois do pedido). */
