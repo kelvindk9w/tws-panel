@@ -26,7 +26,7 @@ import type { NotificationEvent } from "../src/services/notification-service.js"
 import { RestoreReconciliation } from "../src/services/restore-reconciliation.js";
 import { removeDir } from "./helpers/tmp.js";
 import { databaseListOutput } from "./helpers/database-list.js";
-import { FAKE_ZSTD_HEADER, fakeZstdBytes } from "./helpers/fake-zstd.js";
+import { FAKE_ZSTD_HEADER, fakeZstdBytes, writeFakeZstd } from "./helpers/fake-zstd.js";
 import { DATABASE_LIST_MARK } from "../src/services/backup-detect.js";
 import type { Readable } from "node:stream";
 import { execFile } from "node:child_process";
@@ -5961,5 +5961,183 @@ describe("escolher os bancos de cada servidor", () => {
       // o pg_dump recebe o nome como conninfo entre aspas (nunca solto em -d)
       expect(scripts.find((s) => s.includes("pg_dump -U"))).toMatch(/pg_dump -U "\$U" -d "\$CONNDB"/);
     });
+  });
+});
+
+describe("dumps comprimidos (zstd) e backups antigos (dumps puros)", () => {
+  const P1 = projectTargetId("p1");
+  const PASTA = () => path.join(dir, "backups", "loja");
+  const MiB = 1024 * 1024;
+  type Raw = { password: string | null; files: Record<string, string> };
+  type Item = Record<string, unknown> & { databases?: Array<Record<string, unknown>> };
+
+  async function rewrite(fileName: string, edit: (raw: Raw, manifest: { items: Item[] }) => void): Promise<void> {
+    const arq = path.join(PASTA(), fileName);
+    const raw = JSON.parse(await readFile(arq, "utf8")) as Raw;
+    const manifest = JSON.parse(Buffer.from(raw.files["manifesto.json"]!, "base64").toString()) as { items: Item[] };
+    edit(raw, manifest);
+    raw.files["manifesto.json"] = Buffer.from(JSON.stringify(manifest)).toString("base64");
+    await writeFile(arq, JSON.stringify(raw));
+  }
+
+  /** Deixa o backup como os de antes da compressão: dumps .sql/.archive puros e o manifesto sem os campos novos. */
+  async function asOldBackup(fileName: string): Promise<void> {
+    await rewrite(fileName, (raw, manifest) => {
+      const plain = (f: unknown): string | undefined => {
+        if (typeof f !== "string") return undefined;
+        const old = f.replace(/\.zst$/, "");
+        const bytes = Buffer.from(raw.files[f]!, "base64");
+        expect(bytes.subarray(0, FAKE_ZSTD_HEADER.length).toString()).toBe(FAKE_ZSTD_HEADER);
+        delete raw.files[f];
+        raw.files[old] = bytes.subarray(FAKE_ZSTD_HEADER.length).toString("base64");
+        return old;
+      };
+      for (const i of manifest.items.filter((x) => x.type === "database")) {
+        expect(i.compression).toBe("zstd");
+        delete i.compression;
+        delete i.rawBytes;
+        delete i.globalsRawBytes;
+        if (i.file) i.file = plain(i.file);
+        if (i.globalsFile) i.globalsFile = plain(i.globalsFile);
+        for (const d of i.databases ?? []) {
+          d.file = plain(d.file);
+          delete d.rawBytes;
+        }
+      }
+    });
+  }
+
+  const zstdCalls = async (): Promise<number> => (await readFile(`${process.env.PAAS_ZSTD_BIN}.log`, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+
+  /** Registra, a cada restauração de dump, se o cliente do banco recebeu o arquivo (dump puro) ou um fluxo (aberto pelo zstd). */
+  function trackInputs(): Array<"arquivo" | "fluxo"> {
+    const kinds: Array<"arquivo" | "fluxo"> = [];
+    const fromFile = docker.execFromFile.bind(docker);
+    docker.execFromFile = async (c, script, args, file) => {
+      kinds.push(typeof file === "string" ? "arquivo" : "fluxo");
+      return fromFile(c, script, args, file);
+    };
+    return kinds;
+  }
+
+  async function restoreLocal(fileName: string) {
+    const r = await service.restore(P1, { fileName, source: "local", confirm: "Loja" }, "admin");
+    await service.idle();
+    return service.record(r.id);
+  }
+
+  const asMysql = () => {
+    const inspect = docker.inspect.bind(docker);
+    docker.inspect = async (ids) =>
+      (await inspect(ids)).map((c) =>
+        c.Name === "/paas-loja-db-1" ? { ...c, Config: { ...c.Config, Image: "mysql:8", Env: ["MYSQL_ROOT_PASSWORD=x"] }, Mounts: [{ Type: "volume", Name: "v", Source: "/x", Destination: "/var/lib/mysql" }] } : c,
+      );
+  };
+
+  it("backup novo: o cliente do banco recebe os bytes originais, abertos pelo zstd no caminho", async () => {
+    const b = await backup();
+    const kinds = trackInputs();
+    docker.dbInput = [];
+    const antes = await zstdCalls();
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("success");
+    expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  papeis", "dump c-db app banco", "dump c-db postgres banco"]);
+    expect(kinds).toEqual(["fluxo", "fluxo", "fluxo"]);
+    // um zstd -d por dump
+    expect((await zstdCalls()) - antes).toBe(3);
+  });
+
+  it("backup ANTIGO de PostgreSQL (.sql puro, manifesto sem o campo) restaura como antes, sem passar pelo zstd", async () => {
+    const b = await backup();
+    await asOldBackup(b.fileName!);
+    const kinds = trackInputs();
+    docker.dbInput = [];
+    const antes = await zstdCalls();
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("success");
+    expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  papeis", "dump c-db app banco", "dump c-db postgres banco"]);
+    expect(kinds).toEqual(["arquivo", "arquivo", "arquivo"]);
+    expect(await zstdCalls()).toBe(antes);
+    expect(docker.swaps.filter((s) => s.kind === "swap")).toHaveLength(2);
+  });
+
+  it("backup ANTIGO de MySQL (.sql puro) restaura como antes, sem passar pelo zstd", async () => {
+    asMysql();
+    const b = await backup();
+    const local = JSON.parse(await readFile(path.join(PASTA(), b.fileName!), "utf8")) as Raw;
+    expect(Object.keys(local.files).filter((f) => f.startsWith("bancos/"))).toEqual(["bancos/db.sql.zst"]);
+    await asOldBackup(b.fileName!);
+    const kinds = trackInputs();
+    docker.dbInput = [];
+    const antes = await zstdCalls();
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("success");
+    expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db loja banco"]);
+    expect(kinds).toEqual(["arquivo"]);
+    expect(await zstdCalls()).toBe(antes);
+  });
+
+  it("MySQL com o backup novo: o dump chega aberto ao cliente do banco", async () => {
+    asMysql();
+    const b = await backup();
+    docker.dbInput = [];
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("success");
+    expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db loja banco"]);
+  });
+
+  it("compressão que esta versão não conhece: recusa antes de parar o app ou tocar no banco", async () => {
+    const b = await backup();
+    await rewrite(b.fileName!, (_raw, manifest) => {
+      manifest.items.find((i) => i.type === "database")!.compression = "xz";
+    });
+    docker.calls = [];
+    docker.dbInput = [];
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("failed");
+    expect(done.error).toMatch(/compressão dos dumps que esta versão do painel não conhece: atualize o painel/);
+    expect(done.error).toMatch(/Nada foi alterado\./);
+    expect(docker.calls.filter((c) => /^(stop|execFromFile|execToFile|restorePath|copyIn|restoreVolume) /.test(c))).toEqual([]);
+    expect(docker.dbInput).toEqual([]);
+  });
+
+  it("zstd falhando no meio (.zst cortado): a restauração falha e o banco não é trocado", async () => {
+    const b = await backup();
+    const before = process.env.PAAS_ZSTD_BIN;
+    process.env.PAAS_ZSTD_BIN = await writeFakeZstd(dir, "fail-decompress-mid", "zstd-cortado");
+    try {
+      docker.swaps = [];
+      const done = await restoreLocal(b.fileName!);
+      expect(done.status).toBe("failed");
+      expect(done.error).toMatch(/premature end|zstd/i);
+      expect(docker.swaps.filter((s) => s.kind === "swap")).toEqual([]);
+    } finally {
+      process.env.PAAS_ZSTD_BIN = before;
+    }
+  });
+
+  it("espaço do volume do banco: conta o tamanho ABERTO do dump (rawBytes do manifesto), não o do .zst", async () => {
+    const b = await backup();
+    // sobra 10 kB além da reserva fixa de 256 MiB; o .zst tem poucos bytes, mas o dump aberto diz 20 kB
+    docker.spaceAnswer = `${256 * MiB + 10_000} 0\n`;
+    await rewrite(b.fileName!, (_raw, manifest) => {
+      manifest.items.find((i) => i.type === "database")!.databases!.find((d) => d.name === "app")!.rawBytes = 20_000;
+    });
+    docker.swaps = [];
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("failed");
+    expect(done.error).toMatch(/Não há espaço no volume do banco para restaurar "app"/);
+    expect(docker.swaps).toEqual([]);
+  });
+
+  it("espaço do volume do banco: rawBytes absurdo (manifesto que mente) é limitado; sem o campo, estima pelo .zst", async () => {
+    const b = await backup();
+    docker.spaceAnswer = `${256 * MiB + 40_000} 0\n`;
+    await rewrite(b.fileName!, (_raw, manifest) => {
+      const dbs = manifest.items.find((i) => i.type === "database")!.databases!;
+      dbs.find((d) => d.name === "app")!.rawBytes = 1e15;
+      delete dbs.find((d) => d.name === "postgres")!.rawBytes;
+    });
+    expect((await restoreLocal(b.fileName!)).status).toBe("success");
   });
 });

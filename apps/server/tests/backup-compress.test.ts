@@ -25,6 +25,7 @@ import {
   dumpCompressionOf,
   estimateRawBytes,
   openDump,
+  withDump,
 } from "../src/services/backup-compress.js";
 import { FAKE_ZSTD_HEADER, fakeZstdBytes, writeFakeZstd } from "./helpers/fake-zstd.js";
 import { removeDir } from "./helpers/tmp.js";
@@ -318,6 +319,55 @@ describe("openDump — o dump aberto para o cliente do banco", () => {
     const abort = new AbortController();
     setTimeout(() => abort.abort(), 100);
     expect(((await drain(openDump(file, "zstd", { bin, signal: abort.signal }))).error as CompressError).code).toBe("cancelled");
+  });
+});
+
+describe("withDump — o dump entregue a quem restaura e encerrado no fim", () => {
+  it("dump puro: quem usa recebe o caminho do arquivo e o zstd nem é chamado", async () => {
+    const bin = await writeFakeZstd(dir);
+    const file = path.join(dir, "app.sql");
+    expect(await withDump(file, null, async (input) => input, { bin })).toBe(file);
+    await expect(stat(`${bin}.log`)).rejects.toThrow();
+  });
+
+  it("comprimido: quem usa lê os bytes originais; no fim o fluxo está encerrado", async () => {
+    const bin = await writeFakeZstd(dir);
+    const file = path.join(dir, "app.sql.zst");
+    await writeFile(file, fakeZstdBytes("SELECT 1;\n"));
+    let stream: Readable | null = null;
+    const text = await withDump(file, "zstd", async (input) => {
+      stream = input as Readable;
+      return (await readAll(stream)).toString();
+    }, { bin });
+    expect(text).toBe("SELECT 1;\n");
+    expect(stream!.destroyed).toBe(true);
+  });
+
+  it("quem usa desiste sem ler (o docker nem rodou): o zstd é encerrado e a falha dele não vira exceção solta", async () => {
+    const bin = await writeFakeZstd(dir);
+    let stream: Readable | null = null;
+    // arquivo que não existe: o zstd falha logo, sem ninguém lendo o fluxo
+    await expect(
+      withDump(path.join(dir, "sumiu.sql.zst"), "zstd", async (input) => {
+        stream = input as Readable;
+        await new Promise((r) => setTimeout(r, 200));
+        throw new Error("não foi possível rodar o docker");
+      }, { bin }),
+    ).rejects.toThrow("não foi possível rodar o docker");
+    expect(stream!.destroyed).toBe(true);
+  });
+
+  it("zstd parado esperando quem leia: encerrado quando quem usa termina", async () => {
+    const bin = await writeFakeZstd(dir, "hang");
+    const file = path.join(dir, "app.sql.zst");
+    await writeFile(file, fakeZstdBytes("x"));
+    let stream: Readable | null = null;
+    expect(await withDump(file, "zstd", async (input) => {
+      stream = input as Readable;
+      return "ok";
+    }, { bin })).toBe("ok");
+    await new Promise<void>((r) => (stream!.closed ? r() : stream!.on("close", () => r())));
+    expect(stream!.destroyed).toBe(true);
   });
 });
 

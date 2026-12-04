@@ -125,7 +125,8 @@ import {
   type ValidatedDatabase,
 } from "./backup-restore-validate.js";
 import { ArchiveError, type ArchiveEntry, type ArchivePart } from "./backup-archive.js";
-import { DUMP_COMPRESSION, ZSTD_EXT, dumpCompressionOf, estimateRawBytes, openDump, type DumpCompression } from "./backup-compress.js";
+import type { Readable } from "node:stream";
+import { DUMP_COMPRESSION, ZSTD_EXT, dumpCompressionOf, estimateRawBytes, withDump, type DumpCompression } from "./backup-compress.js";
 import {
   ENGINE_PROBE_SCRIPT,
   type EngineProbe,
@@ -3458,16 +3459,16 @@ export class BackupService {
     const docker = this.opts.docker;
     // dumps puros (backup antigo) vão como estão; comprimidos, abertos pelo zstd no caminho até o cliente do banco
     const compression = dumpCompressionOf(item.compression);
-    const dump = (file: string) => (compression ? openDump(path.join(content, file), compression) : path.join(content, file));
+    const dump = <T>(file: string, use: (input: string | Readable) => Promise<T>) => withDump(path.join(content, file), compression, use);
     await this.waitReady(container, item.engine!);
     if (item.engine === "postgres") {
-      if (item.globalsFile) await docker.execFromFile(container, PG_GLOBALS_RESTORE, [], dump(item.globalsFile)).catch(() => undefined);
+      if (item.globalsFile) await dump(item.globalsFile, (input) => docker.execFromFile(container, PG_GLOBALS_RESTORE, [], input)).catch(() => undefined);
       for (const db of item.databases ?? []) {
         // Restaura num banco NOVO e só então troca pelo atual (o antigo fica até o fim para poder voltar).
         const tmp = `tws_new_${randomBytes(6).toString("hex")}`;
         const old = `tws_old_${randomBytes(6).toString("hex")}`;
         await this.ensureDatabaseSpace(container, db.name, await dumpRawSize(path.join(content, db.file), compression, db.rawBytes));
-        const made = await docker.execFromFile(container, PG_RESTORE_TEMP, [db.name, tmp], dump(db.file));
+        const made = await dump(db.file, (input) => docker.execFromFile(container, PG_RESTORE_TEMP, [db.name, tmp], input));
         // propriedades do banco (ALTER DATABASE SET, privilégios...) que não deu para copiar: o dado já está lá, só avisa
         const lost = (made.stderr ?? "").split("\n").filter((l) => l.startsWith("TWS_PROP: ")).map((l) => l.slice(10).trim());
         if (lost.length > 0) warn?.(`${item.service}/${db.name}: não foi possível copiar ${lost.length} propriedade(s) do banco para o restaurado (${lost.slice(0, 2).join("; ").slice(0, 200)}). Os dados foram restaurados; confira configurações e permissões do banco.`);
@@ -3492,7 +3493,7 @@ export class BackupService {
       }
       return;
     }
-    const { stderr } = await docker.execFromFile(container, restoreScript(item.engine!), [], dump(item.file!));
+    const { stderr } = await dump(item.file!, (input) => docker.execFromFile(container, restoreScript(item.engine!), [], input));
     const failed = mongoRestoreFailure(stderr);
     if (item.engine === "mongo" && failed) throw new BackupFailure(failed);
   }

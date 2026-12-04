@@ -56,7 +56,7 @@ import path from "node:path";
 import type { BackupDatabaseEngine } from "@paas/core";
 import type { BackupDocker } from "./backup-docker.js";
 import { PG_ENV } from "./backup-detect.js";
-import { openDump, type DumpCompression } from "./backup-compress.js";
+import { openDump, withDump, type DumpCompression } from "./backup-compress.js";
 
 /** Códigos de falha que a validação devolve (o serviço os traduz em resultado). */
 export type ValidationCode =
@@ -573,6 +573,15 @@ export interface SandboxInput {
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Entrega o fluxo a `use` e o encerra quando `use` termina (deu certo ou não): nada fica lendo o dump sem ninguém do outro lado. */
+async function withStream<T>(input: Readable, use: (input: Readable) => Promise<T>): Promise<T> {
+  try {
+    return await use(input);
+  } finally {
+    input.destroy();
+  }
+}
+
 interface Planned {
   dump: SandboxDump;
   db: ValidatedDatabase;
@@ -594,8 +603,8 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
   const name = `${SANDBOX_PREFIX}${i.id}`;
   const databases = (): ValidatedDatabase[] => plan.map((p) => ({ ...p.db }));
   const compression = i.compression ?? null;
-  /** O dump para a entrada do `docker exec`: o arquivo (puro) ou aberto pelo zstd no caminho. */
-  const raw = (file: string) => (compression ? openDump(file, compression) : file);
+  /** Entrega o dump à entrada do `docker exec`: o arquivo (puro) ou aberto pelo zstd no caminho (encerrado no fim). */
+  const raw = <T>(file: string, use: (input: string | Readable) => Promise<T>) => withDump(file, compression, use);
 
   // 1. O que cada dump promete (antes de criar qualquer coisa; nada é gravado).
   const plan: Planned[] = [];
@@ -692,7 +701,7 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
     oomBefore = await oomKills();
     const restoreDeadline = now() + i.timeoutMs;
     const exec = () => ({ timeoutMs: Math.max(1000, restoreDeadline - now()) });
-    if (scripts.globals && i.globalsFile) await d.execFromFile(name, scripts.globals, [], raw(i.globalsFile), exec()).catch(() => undefined);
+    if (scripts.globals && i.globalsFile) await raw(i.globalsFile, (input) => d.execFromFile(name, scripts.globals!, [], input, exec())).catch(() => undefined);
     for (const [n, p] of plan.entries()) {
       if (p.db.status === "empty") continue;
       current = p;
@@ -700,8 +709,8 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
       const dbArgs = p.pg ? [sandboxPgDb(n)] : [];
       let restoreErr = "";
       try {
-        const input = p.pg ? filteredPostgresStream(p.dump.file, compression) : raw(p.dump.file);
-        restoreErr = (await d.execFromFile(name, scripts.restore, dbArgs, input, exec())).stderr;
+        const send = (input: string | Readable) => d.execFromFile(name, scripts.restore, dbArgs, input, exec());
+        restoreErr = (p.pg ? await withStream(filteredPostgresStream(p.dump.file, compression), send) : await raw(p.dump.file, send)).stderr;
       } catch (err) {
         throw await execFailure(err, "restore_failed");
       }

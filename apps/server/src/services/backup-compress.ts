@@ -248,6 +248,23 @@ export function openDump(file: string, compression: DumpCompression | null | und
 }
 
 /**
+ * Entrega o dump a `use` (o caminho do arquivo, num dump puro; o fluxo aberto pelo zstd, num .zst) e, quando `use`
+ * termina (deu certo ou não), encerra o fluxo. Assim o zstd nunca fica parado esperando quem leia (quem consome pode
+ * desistir antes do fim, ou nem começar) e uma falha dele sem ninguém ouvindo não vira exceção solta que derruba o
+ * painel: quem consome recebe o erro pelo próprio ouvinte, como o DockerCli faz.
+ */
+export async function withDump<T>(file: string, compression: DumpCompression | null | undefined, use: (input: string | Readable) => Promise<T>, opts: ZstdOptions = {}): Promise<T> {
+  if (!compression) return use(file);
+  const input = openDump(file, compression, opts);
+  input.on("error", ignore);
+  try {
+    return await use(input);
+  } finally {
+    input.destroy();
+  }
+}
+
+/**
  * Abre um dump comprimido em `dest` (permissão 0600) e devolve quantos bytes ele tem. `maxBytes`: passou disso,
  * para e lança "too_large" (o tamanho declarado no manifesto não é confiável: o limite vale pelo que sai de fato).
  * `onBytes`: chamado com o total a cada pedaço; se lançar, a abertura para com esse erro (ex.: disco quase cheio).
