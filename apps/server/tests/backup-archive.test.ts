@@ -385,7 +385,10 @@ describe("SevenZip (7zz de mentira)", () => {
     const ctl = new AbortController();
     const bancos = path.join(dir, "bancos");
     const p = z.create(path.join(dir, "b.7z"), [bancos], { stored: [path.join(bancos, "a.zst")], signal: ctl.signal });
-    setTimeout(() => ctl.abort(), 200);
+    // cancela com a primeira etapa já rodando (o 7zz de mentira registra a chamada ao começar; com a máquina
+    // ocupada ele pode levar mais que um tempo fixo para iniciar)
+    for (let i = 0; i < 500 && (await readFile(logFile, "utf8").catch(() => "")) === ""; i++) await new Promise((r) => setTimeout(r, 10));
+    ctl.abort();
     await expect(p).rejects.toMatchObject({ code: "cancelled" });
     expect(await calls()).toHaveLength(1);
   });
