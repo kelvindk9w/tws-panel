@@ -4,6 +4,7 @@
  * Cache-Control: no-store onde a senha passa e o formato dos erros.
  * O serviço é um dublê (a regra está em backup-service.test.ts).
  */
+import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SETUP_TOKEN_HEADER } from "@paas/core";
@@ -411,6 +412,27 @@ describe("rotas de backups", () => {
   });
 
   describe("Cancelar backup (POST /api/backups/records/:id/cancel)", () => {
+    it("limite de 20 pedidos por minuto: o 21.º recebe 429 sem chegar ao serviço", async () => {
+      // app próprio com o limite ligado, como na produção (o app comum destes testes não registra o plugin)
+      const limited = await buildAuthTestApp(SETUP);
+      try {
+        await limited.app.register(rateLimit, { global: false });
+        limited.app.decorate("backupService", service as unknown as FastifyInstance["backupService"]);
+        await limited.app.register(authRoutes);
+        await limited.app.register(setupRoutes);
+        await limited.app.register(backupsRoutes);
+        await limited.app.inject({ method: "POST", url: "/api/setup/admin", headers: { [SETUP_TOKEN_HEADER]: SETUP }, payload: { username: "admin", password: PASSWORD } });
+        const login = await limited.app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "admin", password: PASSWORD } });
+        const headers = { cookie: sessionCookieOf(login) };
+        const post = () => limited.app.inject({ method: "POST", url: "/api/backups/records/a1b2c3d4e5f6/cancel", headers });
+        for (let i = 0; i < 20; i++) expect((await post()).statusCode).toBe(200);
+        expect((await post()).statusCode).toBe(429);
+        expect(service.cancel).toHaveBeenCalledTimes(20);
+      } finally {
+        await closeAuthTestApp(limited);
+      }
+    });
+
     it("chega ao serviço com o id e quem pediu (auditoria); sessão humana alcança qualquer registro; sem cache", async () => {
       const res = await call("POST", "/api/backups/records/a1b2c3d4e5f6/cancel");
       expect(res.statusCode).toBe(200);
