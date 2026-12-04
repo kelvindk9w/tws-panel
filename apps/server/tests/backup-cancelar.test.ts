@@ -846,6 +846,41 @@ describe("depois de cancelar", () => {
     expect("progress" in entry).toBe(false);
   });
 
+  it("o painel reinicia antes de o dump parar: o pedido já está no disco e a subida fecha o registro como cancelado", async () => {
+    // o dump segurado NÃO para com o sinal (como um pg_dump que demora a sair): o primeiro serviço fica no meio
+    gate.arm((op) => op.startsWith("dump c-db app"), "manual");
+    const first = service;
+    const r = await first.runNow(P1, "operador");
+    await gate.reached;
+    const answer = await first.cancel(r.id, "operador");
+    expect(answer.status).toBe("running");
+    // outro serviço lê o MESMO disco, como o painel depois de reiniciar (o primeiro nem terminou)
+    service = build();
+    const after = await service.record(r.id);
+    expect(after).toMatchObject({ status: "cancelled", error: null, cancel: { by: "operador", stage: "dump", localKept: false } });
+    expect(after.stage).toBeUndefined();
+    expect(after.steps.at(-1)?.label).toBe("Cancelado por operador: nada novo foi gravado; as cópias anteriores continuam");
+    expect(notices.filter((n) => n.kind === "backup_failed")).toEqual([]);
+    // deixa o primeiro terminar (ele para no próximo ponto seguro) antes de apagar a pasta
+    gate.free();
+    await first.idle();
+    await first.flush();
+  });
+
+  it("subida com o cancelamento pedido e a cópia da VPS salva depois do pedido: a nota diz que ela ficou", async () => {
+    const base = { target: P1, targetName: "Loja", operation: "backup", trigger: "manual", status: "running", queuedAt: "x", startedAt: "x", finishedAt: null, sizeBytes: null, remoteEncrypted: false, remoteDetail: null, warnings: [], error: null };
+    const entries = [
+      // pedido na compactação (local ainda false); depois a cópia da VPS foi salva e o envio começou
+      { ...base, id: "cccccccccccc", fileName: "loja-2026-10-14-1000.7z", local: true, remote: "uploading", steps: [{ label: "Enviar", status: "running" }], stage: "upload", cancel: { at: "x", by: "operador", stage: "compress_local", localKept: false } },
+    ];
+    await writeFile(path.join(dir, "backups-history.json"), JSON.stringify({ entries }));
+    service = build();
+    const rec = await service.record("cccccccccccc");
+    expect(rec).toMatchObject({ status: "cancelled", remote: "cancelled", cancel: { stage: "compress_local", localKept: true } });
+    expect(rec.steps[0]!.status).toBe("skipped");
+    expect(rec.steps.at(-1)?.label).toBe("Cancelado por operador: a cópia da VPS foi salva; a externa foi cancelada");
+  });
+
   it("o painel reiniciou com o cancelamento já pedido: o registro fica cancelado (não 'falhou')", async () => {
     const entries = [
       { id: "aaaaaaaaaaaa", target: P1, targetName: "Loja", operation: "backup", trigger: "manual", status: "running", queuedAt: "x", startedAt: "x", finishedAt: null, fileName: null, sizeBytes: null, local: false, remote: "none", remoteEncrypted: false, remoteDetail: null, steps: [], warnings: [], error: null, stage: "dump", cancel: { at: "x", by: "operador", stage: "dump", localKept: false } },
