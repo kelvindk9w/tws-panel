@@ -870,7 +870,7 @@ export class UploadRestoreService {
       record = await this.deps.backups.record(queued.id);
     }
     if (record.status !== "success" || !record.fileName) {
-      const why = record.status === "failed" ? (record.error ?? "falhou") : (record.warnings[0] ?? "terminou com avisos");
+      const why = record.status === "failed" ? (record.error ?? "falhou") : record.status === "cancelled" ? "o backup foi cancelado" : (record.warnings[0] ?? "terminou com avisos");
       throw new Failure("backup_failed", `O backup antes da restauração não terminou bem (${why.slice(0, 300)}). Nada foi alterado.`);
     }
     return record.fileName;
