@@ -8,7 +8,8 @@
  * ponta a ponta com Docker de verdade (ver relatório interno backups).
  *
  *  - dump de banco: `docker exec <container> sh -c '<script>'`, saída
- *    gravada direto num arquivo (o dump nunca passa inteiro pela memória);
+ *    gravada direto num arquivo (o dump nunca passa inteiro pela memória),
+ *    comprimida no caminho pelo zstd quando pedido (backup-compress.ts);
  *  - volumes e pastas: `docker cp <container>:<caminho> -` (um .tar, com
  *    dono e permissões) e, na volta, um container auxiliar descartável
  *    (`--volumes-from` ou `-v volume:/v`, imagem PAAS_HOST_HELPER_IMAGE) que
@@ -21,10 +22,11 @@
  */
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import { COMPOSE_PROJECT_LABEL, PAAS_LABEL_MANAGED, PAAS_LABEL_PROJECT, RESTORE_CHECK_LABEL, dockerLogArgs } from "@paas/core";
 import { listContainers } from "./docker-service.js";
 import type { ContainerInspect } from "./backup-detect.js";
+import { CompressError, compressToFile, type DumpCompression } from "./backup-compress.js";
 
 export interface ProjectContainer {
   id: string;
@@ -88,8 +90,12 @@ export interface BackupDocker {
   inspect(ids: string[]): Promise<ContainerInspect[]>;
   diff(container: string): Promise<string>;
   sizes(items: SizeRequest[]): Promise<{ sizes: Record<string, number | null>; files: Set<string> }>;
-  /** Roda o script no container e grava a saída em `outFile`. `opts.onBytes`: cada pedaço gravado (o progresso do dump). */
-  execToFile(container: string, script: string, args: string[], outFile: string, opts?: ByteCounter): Promise<{ stderr: string }>;
+  /**
+   * Roda o script no container e grava a saída em `outFile`. `opts.onBytes`: cada pedaço que saiu do container, SEM
+   * compressão (o progresso do dump). `opts.compress`: a saída passa pelo compressor antes de chegar ao arquivo.
+   * `rawBytes`: quantos bytes o container escreveu (o tamanho do dump aberto).
+   */
+  execToFile(container: string, script: string, args: string[], outFile: string, opts?: DumpOutput): Promise<{ stderr: string; rawBytes?: number }>;
   /** Roda o script e devolve a saída (curta). */
   execCapture(container: string, script: string, args: string[]): Promise<string>;
   /** Roda o script com `inFile` (arquivo, ou um fluxo já aberto) na entrada. `opts.timeoutMs`: prazo próprio (padrão: o do Docker, 2 h). */
@@ -125,6 +131,11 @@ export interface ByteCounter {
   onBytes?: (bytes: number) => void;
 }
 
+/** A saída de um dump: contada (sem compressão) e, se pedido, comprimida no caminho. */
+export interface DumpOutput extends ByteCounter {
+  compress?: DumpCompression;
+}
+
 export interface DockerCliOptions {
   socketPath: string;
   helperImage: string;
@@ -135,6 +146,8 @@ export interface DockerCliOptions {
 interface RunOptions {
   stdinFile?: string | Readable;
   stdoutFile?: string;
+  /** A saída padrão passa pelo zstd antes de chegar a `stdoutFile`. */
+  compress?: DumpCompression;
   /** Cada pedaço da saída padrão que vai para `stdoutFile` (contagem de bytes; um erro nela é ignorado). */
   onStdoutBytes?: (bytes: number) => void;
   timeoutMs?: number;
@@ -230,9 +243,10 @@ export class DockerCli implements BackupDocker {
     this.timeoutMs = opts.timeoutMs ?? 2 * 60 * 60_000;
   }
 
-  private run(args: string[], o: RunOptions = {}): Promise<{ stdout: string; stderr: string }> {
+  private run(args: string[], o: RunOptions = {}): Promise<{ stdout: string; stderr: string; rawBytes: number }> {
     return new Promise((resolve, reject) => {
       const child = spawn("docker", args, { env: this.env, stdio: ["pipe", "pipe", "pipe"] });
+      const input = o.stdinFile ? (typeof o.stdinFile === "string" ? createReadStream(o.stdinFile) : o.stdinFile) : null;
       let stdout = "";
       let stderr = "";
       let timedOut = false;
@@ -249,26 +263,41 @@ export class DockerCli implements BackupDocker {
         fileError = err;
         child.kill("SIGKILL");
       };
-      const sink = o.stdoutFile ? createWriteStream(o.stdoutFile, { mode: 0o600 }) : null;
+      let rawBytes = 0;
+      let sink: Writable | null = null;
       let sinkDone: Promise<void> = Promise.resolve();
-      if (sink) {
-        sink.on("error", (err: NodeJS.ErrnoException) => {
-          child.stdout.unpipe(sink);
+      if (o.stdoutFile && o.compress) {
+        // Docker → zstd → arquivo: o compressor grava o arquivo; a falha dele (ausente, disco cheio) encerra o docker.
+        const compressor = compressToFile(o.stdoutFile, { timeoutMs: o.timeoutMs ?? this.timeoutMs });
+        sink = compressor.input;
+        const out = sink;
+        sinkDone = compressor.done.catch((err: Error) => {
+          child.stdout.unpipe(out);
+          child.stdout.resume();
+          failFile(err);
+        });
+      } else if (o.stdoutFile) {
+        const file = createWriteStream(o.stdoutFile, { mode: 0o600 });
+        sink = file;
+        file.on("error", (err: NodeJS.ErrnoException) => {
+          child.stdout.unpipe(file);
           child.stdout.resume();
           failFile(fileFailure("gravar", err));
         });
+        sinkDone = new Promise((r) => file.on("close", () => r()));
+      }
+      if (sink) {
         const onBytes = o.onStdoutBytes;
-        if (onBytes) {
-          child.stdout.on("data", (c: Buffer) => {
-            try {
-              onBytes(c.length);
-            } catch {
-              /* a medição nunca derruba o backup */
-            }
-          });
-        }
+        child.stdout.on("data", (c: Buffer) => {
+          rawBytes += c.length;
+          if (!onBytes) return;
+          try {
+            onBytes(c.length);
+          } catch {
+            /* a medição nunca derruba o backup */
+          }
+        });
         child.stdout.pipe(sink);
-        sinkDone = new Promise((r) => sink.on("close", () => r()));
       } else {
         child.stdout.on("data", (c: Buffer) => {
           stdout = (stdout + c.toString("utf8")).slice(-4_000_000);
@@ -279,23 +308,29 @@ export class DockerCli implements BackupDocker {
       });
       child.on("error", (err) => {
         clearTimeout(timer);
+        // nada vai sair do docker: o compressor recebe o fim (e termina) e a entrada é encerrada
+        sink?.end();
+        input?.destroy();
         reject(new Error(`não foi possível rodar o docker (${err.message})`));
       });
       child.on("close", (code) => {
         clearTimeout(timer);
+        // Entrada que não chegou ao fim (o docker saiu antes): encerra o fluxo, para o zstd que o alimenta não ficar
+        // parado esperando quem leia.
+        if (input && !input.readableEnded) input.destroy();
         void sinkDone.then(() => {
           if (fileError) return reject(fileError);
           if (timedOut) return reject(new Error("o comando passou do prazo e foi interrompido"));
           // `stderr` fica no erro: quem restaura de um arquivo mostra o final dele (até 20 mil caracteres) como saída da falha.
           if (code !== 0) return reject(Object.assign(new Error(stderr.trim().split("\n").slice(-3).join(" ") || `docker saiu com código ${code}`), { stderr }));
-          resolve({ stdout, stderr });
+          resolve({ stdout, stderr, rawBytes });
         });
       });
       child.stdin.on("error", () => undefined);
-      if (o.stdinFile) {
-        const input = typeof o.stdinFile === "string" ? createReadStream(o.stdinFile) : o.stdinFile;
+      if (input) {
         input.on("error", (err: NodeJS.ErrnoException) => {
-          failFile(fileFailure("ler", err));
+          // o dump aberto pelo zstd já traz a mensagem pronta (sem caminho do servidor)
+          failFile(err instanceof CompressError ? err : fileFailure("ler", err));
           child.stdin.destroy();
         });
         input.pipe(child.stdin);
@@ -356,9 +391,13 @@ export class DockerCli implements BackupDocker {
     return { sizes, files };
   }
 
-  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: ByteCounter): Promise<{ stderr: string }> {
-    const { stderr } = await this.run(["exec", container, "sh", "-c", script, "sh", ...args], { stdoutFile: outFile, onStdoutBytes: opts?.onBytes });
-    return { stderr };
+  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: DumpOutput): Promise<{ stderr: string; rawBytes: number }> {
+    const { stderr, rawBytes } = await this.run(["exec", container, "sh", "-c", script, "sh", ...args], {
+      stdoutFile: outFile,
+      onStdoutBytes: opts?.onBytes,
+      compress: opts?.compress,
+    });
+    return { stderr, rawBytes };
   }
 
   async execCapture(container: string, script: string, args: string[]): Promise<string> {
