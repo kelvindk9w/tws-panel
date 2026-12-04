@@ -1,7 +1,9 @@
 /**
- * "Cancelar backup": o botão junto da barra de progresso (e nas linhas do
- * histórico que estão na fila ou rodando), a confirmação que diz o que
- * acontece NA ETAPA ATUAL e a nota de um backup cancelado.
+ * "Cancelar backup": o botão junto da barra de progresso do último backup
+ * (aba Backups do projeto; Configurações → Backups: painel, e-mail e a linha
+ * de cada projeto), também para backup na fila; a confirmação que diz o que
+ * acontece NA ETAPA ATUAL; e a nota de um backup cancelado (CancelNote, que
+ * também aparece nas linhas do histórico).
  *
  * O servidor decide o que dá para cancelar (backupCancellable, no core): só
  * backup, na fila ou rodando, sem cancelamento já pedido e fora do ponto sem
