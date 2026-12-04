@@ -20,6 +20,7 @@
  *  POST   /api/backups/targets/:target/verify   "Conferir" um backup ({ fileName }) ou todos do item (sem fileName)
  *  POST   /api/backups/verify                   "Conferir todos" de todos os itens
  *  GET    /api/backups/records/:id              progresso de um backup/restauração
+ *  POST   /api/backups/records/:id/cancel       "Cancelar backup" (na fila: sai dela; rodando: para no passo em que está)
  *  GET    /api/backups/projects/:id             aba Backups do projeto
  *  POST   /api/backups/projects/:id/detect      detectar de novo
  *  PUT    /api/backups/projects/:id/restore-check      ligar/desligar o teste de restauração numa cópia descartável, ou trocar a frequência
@@ -412,18 +413,32 @@ const backupsRoutes: FastifyPluginAsync = async (app) => {
   );
 
   // Token limitado: só registros de backup de projetos do alcance dele; os outros respondem como inexistentes.
+  const reachable = (req: Req) => {
+    const ids = limitedProjectIds(req);
+    return (record: { target: string }): boolean => {
+      if (ids === null) return true;
+      const owner = projectOfTarget(record.target);
+      return owner !== null && ids.has(owner);
+    };
+  };
   app.get(
     "/api/backups/records/:id",
     { schema: { params: idParams } },
     handle(async (req) => {
       const record = await service.record((req.params as { id: string }).id);
-      const ids = limitedProjectIds(req);
-      if (ids !== null) {
-        const owner = projectOfTarget(record.target);
-        if (owner === null || !ids.has(owner)) throw httpError(404, "not_found", "Registro de backup não encontrado.");
-      }
+      if (!reachable(req)(record)) throw httpError(404, "not_found", "Registro de backup não encontrado.");
       return record;
     }),
+  );
+  // "Cancelar backup": quem pode rodar o backup pode cancelá-lo (token de escrita; o limitado, só nos projetos dele).
+  // Já terminado, restauração/conferência ou no ponto sem volta: 409 com o motivo, nada muda.
+  app.post(
+    "/api/backups/records/:id/cancel",
+    {
+      config: { rateLimit: { max: 20, timeWindow: "1 minute" } },
+      schema: { params: idParams },
+    },
+    handle((req, actor) => service.cancel((req.params as { id: string }).id, actor, reachable(req)), { noStore: true }),
   );
 
   app.get("/api/backups/projects/:id", { schema: { params: idParams } }, handle((req) => service.projectView((req.params as { id: string }).id)));

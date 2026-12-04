@@ -267,7 +267,7 @@ describe("alcance por projeto (Fase 0b)", () => {
         pattern.startsWith("/api/projects") ||
           pattern.startsWith("/api/backups/projects/") ||
           pattern.startsWith("/api/backups/targets/") ||
-          ["/api/backups/records/:id", "/api/domains/check", "/api/domains/suggest", "/api/auth/me", "/api/healthz", "/api/version", "/api/metrics/host", "/api/metrics/summary"].includes(pattern),
+          ["/api/backups/records/:id", "/api/backups/records/:id/cancel", "/api/domains/check", "/api/domains/suggest", "/api/auth/me", "/api/healthz", "/api/version", "/api/metrics/host", "/api/metrics/summary"].includes(pattern),
         route,
       ).toBe(true);
     }
