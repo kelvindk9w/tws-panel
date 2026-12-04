@@ -25,6 +25,7 @@ import {
   type SandboxInput,
 } from "../src/services/backup-restore-validate.js";
 import { removeDir } from "./helpers/tmp.js";
+import { fakeZstdBytes, writeFakeZstd } from "./helpers/fake-zstd.js";
 import type { Readable } from "node:stream";
 
 /** Entrada do `docker exec -i`: arquivo ou fluxo (o dump filtrado do Postgres vai direto, sem cópia em disco). */
@@ -288,6 +289,8 @@ class FakeSandbox implements Partial<BackupDocker> {
   oomOut: string[] = [];
   /** Argumentos de cada passo (o banco do Postgres vai em $1). */
   args: Record<string, string[][]> = {};
+  /** Como o DockerCli: erro no fluxo de entrada (zstd falhando no meio) faz o comando falhar. */
+  strictInput = false;
   /** O que entrou como fluxo (true) ou como caminho de arquivo (false), por passo. */
   streamed: Record<string, boolean> = {};
 
@@ -319,7 +322,7 @@ class FakeSandbox implements Partial<BackupDocker> {
     this.calls.push(step);
     (this.args[step] ??= []).push(args);
     this.streamed[step] = typeof inFile !== "string";
-    const text = await readInput(inFile).catch(() => "");
+    const text = this.strictInput ? await readInput(inFile) : await readInput(inFile).catch(() => "");
     this.inputs[step] = step === "restore" && this.inputs[step] !== undefined ? this.inputs[step] + text : text;
     this.timeouts[step] = opts?.timeoutMs;
     if (step === "verify") {
@@ -918,5 +921,101 @@ describe("rótulos do container descartável", () => {
     ]);
     // sem rótulos na imagem: ainda zera os do compose e do painel
     expect(sandboxBlankLabels(null).filter((_, k) => k % 2 === 1)).toEqual(["com.docker.compose.project=", "com.docker.compose.service=", "paas.managed=", "paas.project="]);
+  });
+});
+
+describe("dumps comprimidos (zstd): lidos e restaurados abertos; o dump puro (backup antigo) como antes", () => {
+  beforeEach(() => {
+    registry = [];
+    order = [];
+    clock = 0;
+  });
+
+  async function zst(name: string, text: string): Promise<string> {
+    const f = path.join(dir, name);
+    await writeFile(f, fakeZstdBytes(text));
+    return f;
+  }
+
+  async function withZstd<T>(mode: "fail-decompress-mid", run: () => Promise<T>): Promise<T> {
+    const before = process.env.PAAS_ZSTD_BIN;
+    process.env.PAAS_ZSTD_BIN = await writeFakeZstd(dir, mode, `zstd-${mode}`);
+    try {
+      return await run();
+    } finally {
+      process.env.PAAS_ZSTD_BIN = before;
+    }
+  }
+
+  it("leituras do dump: o .zst dá o mesmo que o dump puro", async () => {
+    const plain = await file("app.sql", PG_DUMP);
+    const packed = await zst("app.sql.zst", PG_DUMP);
+    expect(await scanPostgresDump(packed, "zstd")).toEqual(await scanPostgresDump(plain));
+    await filterPostgresDump(plain, path.join(dir, "a.out"));
+    await filterPostgresDump(packed, path.join(dir, "b.out"), "zstd");
+    expect(await readFile(path.join(dir, "b.out"), "utf8")).toBe(await readFile(path.join(dir, "a.out"), "utf8"));
+    expect(await readInput(filteredPostgresStream(packed, "zstd"))).toBe(await readInput(filteredPostgresStream(plain)));
+    expect(await scanMysqlDump(await zst("m.sql.zst", MY_DUMP), "zstd")).toEqual(await scanMysqlDump(await file("m.sql", MY_DUMP)));
+  });
+
+  it("um .sql puro tratado como .zst não é lido como dump (erro, nunca um dump vazio)", async () => {
+    await expect(scanPostgresDump(await file("puro.sql", PG_DUMP), "zstd")).rejects.toThrow(/unsupported format/);
+    await expect(scanMysqlDump(await file("puro2.sql", MY_DUMP), "zstd")).rejects.toThrow(/unsupported format/);
+  });
+
+  it("Postgres: papéis e dump vão abertos ao container descartável (por fluxo), filtrados como no dump puro", async () => {
+    const db = new FakeSandbox();
+    const globals = await zst("_papeis.sql.zst", "CREATE ROLE app;\n");
+    const i = await input(db, PG_DUMP, { globalsFile: globals, compression: "zstd" });
+    i.dumps = [{ file: await zst("app.sql.zst", PG_DUMP), name: "app" }];
+    expect(await validateInSandbox(i)).toMatchObject({ tables: 1, rows: 2 });
+    expect(db.inputs.globals).toBe("CREATE ROLE app;\n");
+    expect(db.streamed.globals).toBe(true);
+    const plain = new FakeSandbox();
+    expect(await validateInSandbox(await input(plain, PG_DUMP))).toMatchObject({ tables: 1, rows: 2 });
+    expect(db.inputs.restore).toBe(plain.inputs.restore);
+    expect(db.inputs.restore).not.toContain("OWNER TO");
+  });
+
+  it("MySQL e MongoDB: o dump aberto pelo zstd vai por fluxo; o puro vai como arquivo", async () => {
+    const my = new FakeSandbox();
+    my.verifyOut = () => "T|3\n";
+    const im = await input(my, MY_DUMP, { engine: "mysql", compression: "zstd" });
+    im.dumps = [{ file: await zst("dump.sql.zst", MY_DUMP), name: null }];
+    expect(await validateInSandbox(im)).toMatchObject({ tables: 3 });
+    expect(my.inputs.restore).toBe(MY_DUMP);
+    expect(my.streamed.restore).toBe(true);
+    const mongo = new FakeSandbox();
+    mongo.restoreStderr = "5 document(s) restored successfully. 0 document(s) failed to restore.\n";
+    const ig = await input(mongo, "x", { engine: "mongo", compression: "zstd" });
+    ig.dumps = [{ file: await zst("dump.archive.zst", "arquivo-binario"), name: null }];
+    expect(await validateInSandbox(ig)).toMatchObject({ tables: 3, rows: 5 });
+    expect(mongo.inputs.restore).toBe("arquivo-binario");
+    expect(mongo.streamed.restore).toBe(true);
+    const old = new FakeSandbox();
+    old.restoreStderr = mongo.restoreStderr;
+    await validateInSandbox(await input(old, "arquivo-binario", { engine: "mongo" }));
+    expect(old.streamed.restore).toBe(false);
+  });
+
+  it(".zst cortado: Postgres e MySQL param na leitura (backup ilegível, nada sobe); MongoDB falha na restauração", async () => {
+    await withZstd("fail-decompress-mid", async () => {
+      const pg = new FakeSandbox();
+      const ip = await input(pg, PG_DUMP, { compression: "zstd" });
+      ip.dumps = [{ file: await zst("app.sql.zst", PG_DUMP), name: "app" }];
+      expect(await code(validateInSandbox(ip))).toBe("backup_unreadable");
+      const my = new FakeSandbox();
+      const im = await input(my, MY_DUMP, { engine: "mysql", compression: "zstd" });
+      im.dumps = [{ file: await zst("dump.sql.zst", MY_DUMP), name: null }];
+      expect(await code(validateInSandbox(im))).toBe("backup_unreadable");
+      expect([...pg.calls, ...my.calls]).toEqual([]);
+      const mongo = new FakeSandbox();
+      mongo.strictInput = true;
+      const ig = await input(mongo, "x", { engine: "mongo", compression: "zstd" });
+      ig.dumps = [{ file: await zst("dump.archive.zst", "arquivo-binario-grande"), name: null }];
+      expect(await code(validateInSandbox(ig))).toBe("restore_failed");
+      expect(mongo.removed).toEqual([NAME]);
+      expect(registry).toEqual([]);
+    });
   });
 });

@@ -86,7 +86,7 @@ describe("dumpCompressionOf — a compressão declarada no manifesto", () => {
 });
 
 describe("estimateRawBytes — tamanho do dump aberto (o manifesto não é confiável)", () => {
-  it("usa o tamanho declarado quando ele é um inteiro coerente", () => {
+  it("usa o tamanho declarado quando ele é coerente", () => {
     expect(estimateRawBytes(1000, 2700)).toBe(2700);
     expect(estimateRawBytes(1000, 1000)).toBe(1000);
   });
@@ -96,10 +96,13 @@ describe("estimateRawBytes — tamanho do dump aberto (o manifesto não é confi
     expect(estimateRawBytes(1000, 0)).toBe(1000);
     expect(estimateRawBytes(1000, Number.MAX_SAFE_INTEGER)).toBe(1000 * RAW_RATIO_CEILING);
     expect(estimateRawBytes(1000, 1000 * RAW_RATIO_CEILING + 1)).toBe(1000 * RAW_RATIO_CEILING);
+    // valor enorme (manifesto que mente) é o teto, não a estimativa menor
+    for (const v of [Number.MAX_SAFE_INTEGER + 2, 1e300, Number.POSITIVE_INFINITY]) expect(estimateRawBytes(1000, v)).toBe(1000 * RAW_RATIO_CEILING);
+    expect(estimateRawBytes(1000, 2700.9)).toBe(2700);
   });
 
   it("sem valor válido: o .zst vezes o fator de segurança", () => {
-    for (const v of [undefined, null, "2700", -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2, {}]) {
+    for (const v of [undefined, null, "2700", -1, Number.NEGATIVE_INFINITY, Number.NaN, {}, true]) {
       expect(estimateRawBytes(1000, v)).toBe(1000 * RAW_RATIO_FALLBACK);
     }
   });

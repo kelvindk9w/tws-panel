@@ -87,13 +87,13 @@ export function dumpCompressionOf(value: unknown): DumpCompression | null {
 /**
  * Tamanho estimado de um dump depois de aberto, para conferir o espaço ANTES. `declared` vem do manifesto, que está
  * dentro do arquivo e pode ter vindo de fora (envio, outro servidor): é só uma estimativa, nunca um limite de
- * segurança. Vale se for um inteiro não negativo, entre o tamanho do .zst e RAW_RATIO_CEILING vezes ele; sem ele, o
- * .zst vezes RAW_RATIO_FALLBACK.
+ * segurança. Um número não negativo vale, preso entre o tamanho do .zst e RAW_RATIO_CEILING vezes ele (um valor enorme
+ * vira o teto, nunca a estimativa menor); sem número, o .zst vezes RAW_RATIO_FALLBACK.
  */
 export function estimateRawBytes(compressedBytes: number, declared: unknown): number {
   const size = Number.isFinite(compressedBytes) && compressedBytes > 0 ? Math.floor(compressedBytes) : 0;
-  if (typeof declared !== "number" || !Number.isSafeInteger(declared) || declared < 0) return size * RAW_RATIO_FALLBACK;
-  return Math.min(Math.max(declared, size), size * RAW_RATIO_CEILING);
+  if (typeof declared !== "number" || Number.isNaN(declared) || declared < 0) return size * RAW_RATIO_FALLBACK;
+  return Math.min(Math.max(Math.floor(declared), size), size * RAW_RATIO_CEILING);
 }
 
 /** Mensagem para erro ao gravar (sem caminho do servidor). */

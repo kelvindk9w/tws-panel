@@ -1509,3 +1509,108 @@ describe("versão anterior (teste no servidor de outro projeto)", () => {
     await service.forgetProject(OTHER);
   });
 });
+
+describe("dumps comprimidos (zstd) e backups antigos (dumps puros) no teste de restauração", () => {
+  const PASTA = () => path.join(dir, "backups", "fazenda");
+  type Raw = { password: string | null; files: Record<string, string> };
+  type Item = Record<string, unknown> & { databases?: Array<Record<string, unknown>> };
+  const HEADER_BYTES = fakeZstdBytes("").length;
+
+  beforeEach(async () => {
+    await service.updateRestoreCheck(SRC, { enabled: false }, "admin");
+  });
+
+  async function rewrite(fileName: string, edit: (raw: Raw, manifest: { items: Item[] }) => void): Promise<void> {
+    const arq = path.join(PASTA(), fileName);
+    const raw = JSON.parse(await readFile(arq, "utf8")) as Raw;
+    const manifest = JSON.parse(Buffer.from(raw.files["manifesto.json"]!, "base64").toString()) as { items: Item[] };
+    edit(raw, manifest);
+    raw.files["manifesto.json"] = Buffer.from(JSON.stringify(manifest)).toString("base64");
+    await writeFile(arq, JSON.stringify(raw));
+  }
+
+  const zstdCalls = async (): Promise<number> => (await readFile(`${process.env.PAAS_ZSTD_BIN}.log`, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+
+  it("backup novo: restaura o dump aberto pelo zstd (os bytes originais) e confere", async () => {
+    const b = await backup();
+    const raw = JSON.parse(await readFile(path.join(PASTA(), b.fileName!), "utf8")) as Raw;
+    expect(Object.keys(raw.files).filter((f) => f.startsWith("bancos/")).sort()).toEqual(["bancos/db/_papeis.sql.zst", "bancos/db/fazenda.sql.zst", "bancos/db/postgres.sql.zst"]);
+    docker.restores.length = 0;
+    const antes = await zstdCalls();
+    expect((await testNow()).status).toBe("success");
+    expect((await view()).last).toMatchObject({ status: "ok", checked: { tables: 2, rows: 4 } });
+    expect(docker.restores[0]!.content).toContain("CREATE TABLE public.animais");
+    expect(docker.restores[0]!.content).not.toContain("FAKEZSTD");
+    // a leitura do que o dump promete e a restauração abrem cada dump (mais os papéis)
+    expect((await zstdCalls()) - antes).toBeGreaterThanOrEqual(3);
+  });
+
+  it("backup ANTIGO (.sql puro, manifesto sem o campo): testado como antes, sem passar pelo zstd", async () => {
+    const b = await backup();
+    await rewrite(b.fileName!, (raw, manifest) => {
+      for (const i of manifest.items.filter((x) => x.type === "database")) {
+        delete i.compression;
+        delete i.rawBytes;
+        delete i.globalsRawBytes;
+        const plain = (f: unknown) => {
+          const old = String(f).replace(/\.zst$/, "");
+          raw.files[old] = Buffer.from(raw.files[String(f)]!, "base64").subarray(HEADER_BYTES).toString("base64");
+          delete raw.files[String(f)];
+          return old;
+        };
+        if (i.globalsFile) i.globalsFile = plain(i.globalsFile);
+        for (const d of i.databases ?? []) {
+          d.file = plain(d.file);
+          delete d.rawBytes;
+        }
+      }
+    });
+    docker.restores.length = 0;
+    const antes = await zstdCalls();
+    expect((await testNow()).status).toBe("success");
+    expect((await view()).last).toMatchObject({ status: "ok", checked: { tables: 2, rows: 4 } });
+    expect(docker.restores[0]!.content).toContain("CREATE TABLE public.animais");
+    expect(await zstdCalls()).toBe(antes);
+  });
+
+  it("compressão desconhecida no manifesto: 'não executado' (backup ilegível), nada sobe", async () => {
+    const b = await backup();
+    await rewrite(b.fileName!, (_raw, manifest) => {
+      manifest.items.find((i) => i.type === "database")!.compression = "xz";
+    });
+    docker.runs.length = 0;
+    const rec = await testNow();
+    expect(rec.status).toBe("warning");
+    expect((await view()).last).toMatchObject({ status: "not_run", reasonCode: "backup_unreadable" });
+    expect(docker.runs).toEqual([]);
+  });
+
+  it("espaço no disco do Docker: pelo tamanho ABERTO dos dumps (rawBytes, com teto), não pelo .zst", async () => {
+    const b = await backup();
+    const raw = JSON.parse(await readFile(path.join(PASTA(), b.fileName!), "utf8")) as Raw;
+    const zst = ["bancos/db/fazenda.sql.zst", "bancos/db/postgres.sql.zst"].reduce((s, f) => s + Buffer.from(raw.files[f]!, "base64").length, 0);
+    // livre: a reserva fixa (256 MiB) e mais 3x (o fator do teste) 100 vezes o .zst
+    docker.spaceOut = `F|${Math.ceil((256 * 1024 * 1024 + 3 * 100 * zst) / 1024)}\n`;
+    // o tamanho real (poucos bytes) cabe
+    expect((await testNow()).status).toBe("success");
+    // o manifesto diz que cada dump aberto tem 900 vezes o .zst (abaixo do teto de 1000): não cabe
+    await rewrite(b.fileName!, (r, manifest) => {
+      for (const d of manifest.items.find((i) => i.type === "database")!.databases!) d.rawBytes = Buffer.from(r.files[String(d.file)]!, "base64").length * 900;
+    });
+    docker.restores.length = 0;
+    expect((await testNow()).status).toBe("warning");
+    expect((await view()).last).toMatchObject({ status: "not_run", reasonCode: "no_space" });
+    expect(docker.restores).toEqual([]);
+    // tamanho absurdo (manifesto que mente) vale o teto (1000x o .zst): também não cabe, sem quebrar a conta
+    await rewrite(b.fileName!, (_r, manifest) => {
+      for (const d of manifest.items.find((i) => i.type === "database")!.databases!) d.rawBytes = 1e300;
+    });
+    expect((await testNow()).status).toBe("warning");
+    expect((await view()).last).toMatchObject({ status: "not_run", reasonCode: "no_space" });
+    // sem o campo, a estimativa (10x o .zst) cabe
+    await rewrite(b.fileName!, (_r, manifest) => {
+      for (const d of manifest.items.find((i) => i.type === "database")!.databases!) delete d.rawBytes;
+    });
+    expect((await testNow()).status).toBe("success");
+  });
+});
