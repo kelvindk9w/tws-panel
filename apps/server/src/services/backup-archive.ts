@@ -17,6 +17,7 @@
  */
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { lowerPriority } from "./backup-compress.js";
 
 export class ArchiveError extends Error {
   constructor(
@@ -198,6 +199,8 @@ export class SevenZip {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(new ArchiveError("Interrompido.", "cancelled"));
       const child = spawn(this.bin, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
+      // prioridade baixa (nice 10), como o zstd: compactar, testar e extrair cedem a CPU aos projetos
+      lowerPriority(child);
       // cancelado (o teste de restauração): mata o 7-Zip na hora, para a fila andar
       let aborted = false;
       const onAbort = () => {
@@ -373,6 +376,8 @@ export class SevenZip {
       if (signal?.aborted) return reject(new ArchiveError("Interrompido.", "cancelled"));
       const zip = spawn(this.bin, ["x", "-so", "-bd", "-bsp0", ...(password ? [] : ["-p"]), archive, entry], { stdio: ["pipe", "pipe", "pipe"] });
       const tar = spawn(this.tarBin, ["-tf", "-"], { stdio: ["pipe", "pipe", "pipe"] });
+      lowerPriority(zip);
+      lowerPriority(tar);
       let entries = 0;
       let partial = "";
       let zipOut = "";

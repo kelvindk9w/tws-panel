@@ -14,6 +14,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArchiveError, SevenZip, SevenZipProgressParser, parseArchiveListing, parseArchiveWarnings, parseSevenZipPercent } from "../src/services/backup-archive.js";
 import { removeDir } from "./helpers/tmp.js";
+import { COMPRESS_NICE } from "../src/services/backup-compress.js";
 
 let dir: string;
 let fakeBin: string;
@@ -25,7 +26,8 @@ const args = process.argv.slice(2);
 let input = "";
 process.stdin.on("data", (c) => (input += c));
 process.stdin.on("end", () => {
-  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ args, stdin: input, cwd: process.cwd() }) + "\\n");
+  // o nice é lido depois da entrada: o painel baixa a prioridade logo ao iniciar, antes de escrever nela
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ args, stdin: input, cwd: process.cwd(), nice: require("node:os").getPriority() }) + "\\n");
   const mode = process.env.FAKE_MODE || "ok";
   if (mode === "slow") return setTimeout(() => process.exit(0), 5000);
   if (mode === "crash") { process.stderr.write("ERROR: Data Error : arquivo.7z\\n"); process.exit(2); }
@@ -102,13 +104,13 @@ process.stdin.on("end", () => {
 });
 `;
 
-function calls(): Array<{ args: string[]; stdin: string; cwd: string }> {
+function calls(): Array<{ args: string[]; stdin: string; cwd: string; nice: number }> {
   return readFile(logFile, "utf8").then((t) =>
     t
       .split("\n")
       .filter(Boolean)
-      .map((l) => JSON.parse(l) as { args: string[]; stdin: string; cwd: string }),
-  ) as unknown as Array<{ args: string[]; stdin: string; cwd: string }>;
+      .map((l) => JSON.parse(l) as { args: string[]; stdin: string; cwd: string; nice: number }),
+  ) as unknown as Array<{ args: string[]; stdin: string; cwd: string; nice: number }>;
 }
 
 beforeEach(async () => {
@@ -340,6 +342,19 @@ describe("SevenZip (7zz de mentira)", () => {
     await expect(z.create(path.join(dir, "b.7z"), [bancos], { stored: [path.join(bancos, "a?.zst")] })).rejects.toMatchObject({ code: "failed" });
   });
 
+  it("prioridade baixa: criar (as duas etapas), testar, listar e extrair rodam com nice 10, como o zstd", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const bancos = path.join(dir, "bancos");
+    const archive = path.join(dir, "p.7z");
+    await z.create(archive, [bancos, path.join(dir, "manifesto.json")], { password: "frase", stored: [path.join(bancos, "app.sql.zst")] });
+    await z.test(archive, "frase");
+    await z.list(archive, "frase");
+    await z.extract(archive, path.join(dir, "saida"), "frase");
+    const log = await calls();
+    expect(log.map((c) => c.args[0])).toEqual(["a", "a", "t", "l", "x"]);
+    for (const c of log) expect(c.nice).toBeGreaterThanOrEqual(COMPRESS_NICE);
+  });
+
   it("progresso: cada etapa informa a sua porcentagem, com a etapa", async () => {
     const z = new SevenZip({ bin: fakeBin });
     const fixture = path.join(dir, "progresso.txt");
@@ -511,6 +526,8 @@ process.stdin.on("end", () => {
     const zip = sent.find((c) => c.args)!;
     expect(zip.args).toEqual(["x", "-so", "-bd", "-bsp0", archive, "volumes/web.tar"]);
     expect(zip.stdin).toBe("frase\n");
+    // o 7zz da conferência também roda com prioridade baixa
+    expect(zip.nice).toBeGreaterThanOrEqual(COMPRESS_NICE);
     const tar = (sent as unknown as Array<{ tar?: string[]; stdin: string }>).find((c) => c.tar)!;
     expect(tar).toEqual({ tar: ["-tf", "-"], stdin: "bytes-do-tar:volumes/web.tar" });
     await writeFile(archive, "7z|aberto");

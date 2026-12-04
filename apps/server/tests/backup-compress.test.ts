@@ -7,7 +7,8 @@
  *
  * Com o zstd de verdade no PATH (o runner do CI tem), roda também a ida e volta real.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { getPriority, setPriority } from "node:os";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -26,6 +27,7 @@ import {
   estimateRawBytes,
   openDump,
   withDump,
+  lowerPriority,
 } from "../src/services/backup-compress.js";
 import { FAKE_ZSTD_HEADER, fakeZstdBytes, writeFakeZstd } from "./helpers/fake-zstd.js";
 import { removeDir } from "./helpers/tmp.js";
@@ -245,6 +247,35 @@ describe("compressToFile — o dump sai do docker exec já comprimido", () => {
 
   it("prioridade baixa: o valor do nice é 10", () => {
     expect(COMPRESS_NICE).toBe(10);
+  });
+
+  /** Um processo que espera a entrada acabar e diz o próprio nice (o painel baixa a prioridade antes de escrever nela). */
+  function niceChild() {
+    return spawn(process.execPath, ["-e", "process.stdin.resume();process.stdin.on('end',()=>process.stdout.write(String(require('node:os').getPriority())))"], { stdio: ["pipe", "pipe", "ignore"] });
+  }
+  async function niceOf(child: ReturnType<typeof niceChild>): Promise<number> {
+    child.stdin.end();
+    return Number((await readAll(child.stdout)).toString());
+  }
+
+  it("lowerPriority: o processo passa para nice 10; quem já está mais baixo não sobe", async () => {
+    const a = niceChild();
+    lowerPriority(a);
+    expect(await niceOf(a)).toBe(Math.max(getPriority(), COMPRESS_NICE));
+    const b = niceChild();
+    setPriority(b.pid!, 15);
+    lowerPriority(b);
+    expect(await niceOf(b)).toBe(Math.max(getPriority(), 15));
+  });
+
+  it("lowerPriority: processo que não iniciou ou já saiu não quebra nada", async () => {
+    const missing = spawn(path.join(dir, "nao-existe"));
+    missing.on("error", () => undefined);
+    expect(() => lowerPriority(missing)).not.toThrow();
+    const done = niceChild();
+    await niceOf(done);
+    await new Promise<void>((r) => (done.exitCode !== null ? r() : done.on("exit", () => r())));
+    expect(() => lowerPriority(done)).not.toThrow();
   });
 });
 

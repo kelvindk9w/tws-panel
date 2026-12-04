@@ -21,7 +21,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
-import { setPriority } from "node:os";
+import { getPriority, setPriority } from "node:os";
 import { Transform, type Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -37,7 +37,7 @@ export const ZSTD_EXT = ".zst";
 /** Nível do zstd: o 3 (padrão da ferramenta) comprimiu o SQL a ~120 MB/s num núcleo, quase como o 7-Zip -mx=1. */
 export const ZSTD_LEVEL = 3;
 
-/** nice dos processos de compressão (0 = normal, 19 = o mais baixo). */
+/** nice dos processos de compressão e do 7-Zip (0 = normal, 19 = o mais baixo). */
 export const COMPRESS_NICE = 10;
 
 /** Sem o tamanho original no manifesto: o dump aberto é estimado em até este múltiplo do .zst (SQL comprime ~3x). */
@@ -116,12 +116,17 @@ function exitFailure(code: number | null, signal: NodeJS.Signals | null, stderr:
   return new CompressError(`o zstd falhou (${how})${line ? `: ${line}` : ""}`, "failed");
 }
 
-function lowerPriority(child: ChildProcess): void {
+/**
+ * Põe um processo do backup (zstd, 7zz, tar) na prioridade baixa (nice COMPRESS_NICE), para ele ceder a CPU aos
+ * projetos. Só baixa: se o painel já roda mais baixo, o filho fica como herdou. Sem permissão ou com o processo já
+ * encerrado, segue como está.
+ */
+export function lowerPriority(child: ChildProcess): void {
   if (child.pid === undefined) return;
   try {
-    setPriority(child.pid, COMPRESS_NICE);
+    if (getPriority(child.pid) < COMPRESS_NICE) setPriority(child.pid, COMPRESS_NICE);
   } catch {
-    /* sem permissão para mudar a prioridade: segue na normal */
+    /* sem permissão para mudar a prioridade, ou o processo já saiu: segue como está */
   }
 }
 
