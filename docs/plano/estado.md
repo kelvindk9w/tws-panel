@@ -279,7 +279,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   5. Recuo e linhas em branco em `ProjectBackupsCard.tsx`.
   6. Segurança, anterior a esta tarefa: `apps/server/src/services/database-sql.ts:65` passa o nome do banco solto em `psql -d "$1"`; aplicar a conninfo entre aspas.
 - **Validação na sandbox (Docker real):** listagem dos bancos com tamanho no Postgres e no MySQL 8/MariaDB (`ONLY_FULL_GROUP_BY`); `pg_dump` com nome com espaço, aspas e acento; usuário não-superusuário (imagem Bitnami); `--` no `mysqldump`/`mariadb-dump`; restauração com um banco de fora conferindo que ficou intacto nos dois motores; restauração que falha no meio; backup MySQL antigo; "Restaurar de outro servidor"; e um banco de alguns GB medindo o tempo.
-- **Próxima tarefa do backup:** a compactação rápida já foi integrada (abaixo); falta o botão de cancelar (C2).
+- **Próxima tarefa do backup:** a compactação rápida já foi integrada (abaixo); o botão de cancelar (C2) também já foi integrado (abaixo).
 
 ### Backup: compactação rápida (2026-12-04)
 
@@ -287,9 +287,17 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - **O que muda, pelo comportamento:** os dumps passam a ser comprimidos com zstd -3 no próprio painel (`.sql.zst`); o `.7z` é feito em duas etapas (o resto em LZMA2 -mx=1, os dumps só guardados, sem recomprimir); a cópia externa cifrada usa nomes cifrados; o `7zz` e o `zstd` rodam com nice 10; na restauração, cada `.zst` é conferido com `zstd -t` antes de parar o projeto; backups antigos (`.sql`) continuam restaurando.
 - **Medição local de referência (1 GB, 2 vCPU):** 7-Zip -mx=5 a 0,7 MB/s contra zstd -3 a cerca de 186 MB/s; o arquivo fica cerca de 35% maior.
 - **Nota para o CHANGELOG e as notas da v0.2.0:** os dumps passam a `.zst`; para abrir à mão, 7-Zip 24.01 ou mais novo e `zstd -dc ... | psql`; um painel ANTIGO não restaura backups novos.
-- **Próximas:** C2 `feat/backup-cancelar` e C3 `feat/backup-sem-progresso` (plano pronto; os números da C3 estão por decidir com o Kelvin).
+- **Próximas:** C2 integrada (seção abaixo); falta a C3 `feat/backup-sem-progresso`.
 - **Pendências do revisor (pequenas):** (1) `compressedFiles` trata `compression: null` como comprimido, diferente de `dumpCompressionOf`; usar `dumpCompressionOf(...) !== null`; (2) teste `*.docker-real` com dump `.zst` usando o zstd do runner do CI; (3) registrar onde rodar o teste com `7zz` real (`PAAS_TEST_7Z`), que o CI não roda.
 - **Validação na sandbox (acrescentar à lista acima):** `zstd` e `7zz` presentes na imagem; Postgres 17 e um antigo (12/13) com 3 a 5 GB (tempo por fase, tamanho, nice com `medir-queda.sh`, tempo do `zstd -t`); restaurar local e externo cifrado, teste de restauração, "Restaurar de outro servidor" e "Restaurar de um arquivo"; restaurar um backup ANTIGO da `main`; MySQL 8, MariaDB 11 com bancos desmarcados e Mongo 7; abrir à mão; `.7z` com o `.zst` cortado de propósito (recusado sem parar o projeto); `ps -o pid,ni,cmd` mostrando NI 10; espaço em disco no acréscimo ao `.7z`.
+
+### Backup: cancelar (2026-12-04)
+
+- C2 `feat/backup-cancelar` integrada na `dev` em 2026-12-04 (aprovada em `715f863c`, ciclo 2; reprovada no ciclo 1 em `d9888fd3`; merge `5f1ef220a3d616a7115d7c2753fff6f8f1f90ec5`); **fora da `sandbox` e da `main`**.
+- **O que muda, pelo comportamento:** botão "Cancelar backup" (também para o que está na fila) com confirmação por etapa; situação "Cancelado", sem alerta de falha; rota `POST /api/backups/records/:id/cancel` com alcance de token e auditoria; o dump é encerrado dentro do container, pela marca `TWS_BACKUP_JOB`; a cópia da VPS já salva fica e conta; a religação do e-mail sempre roda; o pedido é gravado em disco na hora (um reinício mostra "Cancelado").
+- **Próxima:** C3 `feat/backup-sem-progresso`. Números propostos ao Kelvin (aviso na tela com 10 min sem avanço, alerta com 30 min, encerra com 60 min sem avanço, teto de 12 h); aguardando confirmação.
+- **Pendências do revisor:** (1) depois de um reinício no meio de um envio cancelado pode sobrar envio em partes aberto ou objeto completo no armazenamento externo (regra de expiração de envios incompletos ou limpeza na subida); (2) o gerador da raiz do script aceita `..` (só os testes usam outra raiz). Do ciclo 1, não bloqueantes: (3) backup só do banco na fila atrás de um completo do mesmo projeto não mostra o botão até começar; (4) envio em partes órfão, sem partes, se o pedido que o abre for interrompido.
+- **Validação na sandbox (acrescentar à lista acima):** cancelar no dump (Postgres, MySQL/MariaDB e Mongo, inclusive imagem com usuário não-root; `docker top` e `pg_stat_activity` limpos), com o e-mail parado (o Stalwart volta), em `local.7z`, em `externo.7z`, no envio em partes (nada aberto no armazenamento) e na conferência externa; reiniciar o painel logo depois de pedir o cancelamento com um dump grande rodando (fica "Cancelado"); a fila anda e não sobra pasta temporária.
 
 ### Lacunas de segurança triadas
 
