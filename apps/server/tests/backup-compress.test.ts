@@ -28,6 +28,7 @@ import {
   openDump,
   withDump,
   lowerPriority,
+  testDump,
 } from "../src/services/backup-compress.js";
 import { FAKE_ZSTD_HEADER, fakeZstdBytes, writeFakeZstd } from "./helpers/fake-zstd.js";
 import { removeDir } from "./helpers/tmp.js";
@@ -402,6 +403,47 @@ describe("withDump — o dump entregue a quem restaura e encerrado no fim", () =
     }, { bin })).toBe("ok");
     await new Promise<void>((r) => (stream!.closed ? r() : stream!.on("close", () => r())));
     expect(stream!.destroyed).toBe(true);
+  });
+});
+
+describe("testDump — confere o .zst inteiro antes de restaurar (zstd -t)", () => {
+  it("íntegro: passa, com zstd -t e o arquivo depois do --, sem gravar nada", async () => {
+    const bin = await writeFakeZstd(dir);
+    const file = path.join(dir, "app.sql.zst");
+    await writeFile(file, fakeZstdBytes("SELECT 1;\n"));
+    await expect(testDump(file, { bin })).resolves.toBeUndefined();
+    expect((await readFile(`${bin}.log`, "utf8")).trim()).toBe(`-q -t -- ${file}`);
+  });
+
+  it("estragado ou sumido: falha com a última linha do zstd, sem o caminho do servidor", async () => {
+    const bin = await writeFakeZstd(dir);
+    const file = path.join(dir, "estragado.sql.zst");
+    await writeFile(file, "nao-e-zstd");
+    const err = (await testDump(file, { bin }).catch((e: unknown) => e)) as CompressError;
+    expect(err).toBeInstanceOf(CompressError);
+    expect(err.message).toBe("o zstd falhou (código 1): zstd: estragado.sql.zst: unsupported format");
+    const gone = (await testDump(path.join(dir, "sumiu.sql.zst"), { bin }).catch((e: unknown) => e)) as Error;
+    expect(gone.message).toMatch(/can't stat sumiu\.sql\.zst/);
+    expect(gone.message).not.toContain(dir);
+  });
+
+  it("zstd ausente, morto, fora do prazo ou cancelado", async () => {
+    const file = path.join(dir, "app.sql.zst");
+    await writeFile(file, fakeZstdBytes("x"));
+    expect(((await testDump(file, { bin: path.join(dir, "nao-existe") }).catch((e: unknown) => e)) as CompressError).code).toBe("missing");
+    const killed = await writeFakeZstd(dir, "killed", "zstd-morto");
+    expect(((await testDump(file, { bin: killed }).catch((e: unknown) => e)) as Error).message).toMatch(/sinal SIGKILL/);
+    const hang = await writeFakeZstd(dir, "hang", "zstd-parado");
+    expect(((await testDump(file, { bin: hang, timeoutMs: 150 }).catch((e: unknown) => e)) as CompressError).code).toBe("timeout");
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 100);
+    expect(((await testDump(file, { bin: hang, signal: abort.signal }).catch((e: unknown) => e)) as CompressError).code).toBe("cancelled");
+  });
+
+  it("usa PAAS_ZSTD_BIN quando não recebe o binário", async () => {
+    const file = path.join(dir, "app.sql.zst");
+    await writeFile(file, fakeZstdBytes("x"));
+    await expect(testDump(file)).resolves.toBeUndefined();
   });
 });
 

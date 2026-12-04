@@ -405,7 +405,8 @@ In **Settings → Backups** and in each project's **Backups** tab.
   large database no longer takes hours in the packing step. To open a dump by hand:
   `zstd -dc bancos/db/app.sql.zst | psql …` (7-Zip 24.01 or newer also opens `.zst`). Backups made
   before this have uncompressed dumps (`.sql` and `.archive`) and still restore, test and work in
-  **Restore from a file** as before.
+  **Restore from a file** as before. Before stopping the project to restore, the panel reads each
+  compressed dump in full: a damaged file is refused without stopping or changing anything.
 - Another can go to **external storage**: Cloudflare R2 (recommended) or another S3-compatible
   service. **Test and save** writes, reads and deletes a test file before accepting.
 - The external copy is **encrypted** (AES-256, file names too) with a password of yours, on by

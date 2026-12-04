@@ -402,7 +402,8 @@ Em **Configurações → Backups** e na aba **Backups** de cada projeto.
   levar horas na compactação. Para abrir um dump à mão: `zstd -dc bancos/db/app.sql.zst | psql …`
   (o 7-Zip 24.01 ou mais novo também abre `.zst`). Backups feitos antes disso têm os dumps sem
   compressão (`.sql` e `.archive`) e continuam restaurando, testando e servindo em **Restaurar de um
-  arquivo** como antes.
+  arquivo** como antes. Antes de parar o projeto para restaurar, o painel lê cada dump comprimido por
+  inteiro: um arquivo estragado é recusado sem parar nem alterar nada.
 - Outra pode ir para um **armazenamento externo**: Cloudflare R2 (recomendado) ou outro compatível
   com S3. **Testar e salvar** grava, lê e apaga um arquivo de teste antes de aceitar.
 - A cópia externa é **cifrada** (AES-256, nomes dos arquivos também) com uma senha sua, ligada por

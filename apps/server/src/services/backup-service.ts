@@ -126,7 +126,7 @@ import {
 } from "./backup-restore-validate.js";
 import { ArchiveError, type ArchiveEntry, type ArchivePart } from "./backup-archive.js";
 import type { Readable } from "node:stream";
-import { DUMP_COMPRESSION, ZSTD_EXT, dumpCompressionOf, estimateRawBytes, withDump, type DumpCompression } from "./backup-compress.js";
+import { DUMP_COMPRESSION, ZSTD_EXT, dumpCompressionOf, estimateRawBytes, testDump, withDump, type DumpCompression } from "./backup-compress.js";
 import {
   ENGINE_PROBE_SCRIPT,
   type EngineProbe,
@@ -699,6 +699,8 @@ async function dumpRawSize(file: string, compression: DumpCompression | null, de
   return compression ? estimateRawBytes(size, declared) : size;
 }
 
+/** Prazo de conferir UM dump .zst por inteiro (zstd -t lê ~250 MB/s; 2 h cobre dumps muito grandes). */
+const DUMP_TEST_TIMEOUT_MS = 2 * 60 * 60_000;
 const IV_BYTES = 12;
 const KEY_BYTES = 32;
 const MAX_HISTORY = 200;
@@ -3344,6 +3346,8 @@ export class BackupService {
       const { content, manifest } = await this.openBackup(r, staging, folder, kind, req.fileName, req.source, req.password ?? null);
       await checkManifestFiles(manifest, content);
       if (kind === "project") {
+        // Os dumps .zst inteiros conferidos ANTES de parar o app: um estragado é recusado sem mexer em nada.
+        await this.testDumps(r, manifest, content);
         // Manutenção (o monitoramento não alerta container parado) envolve a espera da reserva e a restauração toda.
         const endMaintenance = this.opts.projects.maintenance?.(project!.slug);
         // Nenhum deploy do projeto começa durante a restauração (e um deploy em andamento é esperado).
@@ -3362,6 +3366,26 @@ export class BackupService {
       }
     } finally {
       if (!keepStaging) await rm(staging, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Confere cada dump comprimido do backup por inteiro (zstd -t, sem gravar nada) antes de a restauração parar o app
+   * ou tocar no banco. No MySQL/MariaDB e no MongoDB a restauração apaga antes de escrever: um .zst cortado só seria
+   * notado no meio e dependeria da volta pela cópia de segurança. Backup antigo (dumps puros): nada a conferir.
+   */
+  private async testDumps(r: BackupRecord, manifest: Manifest, content: string): Promise<void> {
+    const files = compressedFiles(manifest);
+    if (files.length === 0) return;
+    this.step(r, "Conferir os dumps dos bancos (antes de parar o projeto)");
+    for (const f of files) {
+      try {
+        await testDump(path.join(content, f), { timeoutMs: DUMP_TEST_TIMEOUT_MS });
+      } catch (err) {
+        throw new BackupFailure(
+          `O dump ${f} deste backup está estragado ou incompleto (${reasonOf(err)}). A restauração não começou: nada foi parado nem alterado. Tente outra data, ou a outra cópia (da VPS ou externa).`,
+        );
+      }
     }
   }
 

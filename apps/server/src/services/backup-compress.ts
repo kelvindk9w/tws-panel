@@ -270,6 +270,38 @@ export async function withDump<T>(file: string, compression: DumpCompression | n
 }
 
 /**
+ * Confere um .zst inteiro sem gravar nada (`zstd -t`: lê tudo e confere a soma do fim). Lança CompressError se ele
+ * está estragado ou cortado. A restauração do projeto confere os dumps ANTES de parar o app: um .zst ruim é recusado
+ * sem mexer em nada, em vez de depender da volta pela cópia de segurança.
+ */
+export function testDump(file: string, opts: ZstdOptions = {}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binOf(opts), ["-q", "-t", "--", file], { stdio: ["ignore", "ignore", "pipe"] });
+    lowerPriority(child);
+    let stderr = "";
+    child.stderr.on("data", (c: Buffer) => {
+      stderr = (stderr + c.toString("utf8")).slice(-2000);
+    });
+    let failure: CompressError | null = null;
+    const clear = guard(opts, (why) => {
+      failure ??= why;
+      child.kill("SIGKILL");
+    });
+    // o zstd que nem iniciou (ausente) só avisa pelo "error"; o que rodou termina pelo "close"
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      clear();
+      reject(failure ?? spawnFailure(err));
+    });
+    child.on("close", (code, signal) => {
+      clear();
+      if (!failure && code !== 0) failure = exitFailure(code, signal, stderr);
+      if (failure) reject(failure);
+      else resolve();
+    });
+  });
+}
+
+/**
  * Abre um dump comprimido em `dest` (permissão 0600) e devolve quantos bytes ele tem. `maxBytes`: passou disso,
  * para e lança "too_large" (o tamanho declarado no manifesto não é confiável: o limite vale pelo que sai de fato).
  * `onBytes`: chamado com o total a cada pedaço; se lançar, a abertura para com esse erro (ex.: disco quase cheio).

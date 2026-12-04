@@ -6012,7 +6012,8 @@ describe("dumps comprimidos (zstd) e backups antigos (dumps puros)", () => {
     });
   }
 
-  const zstdCalls = async (): Promise<number> => (await readFile(`${process.env.PAAS_ZSTD_BIN}.log`, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  const zstdLines = async (): Promise<string[]> => (await readFile(`${process.env.PAAS_ZSTD_BIN}.log`, "utf8").catch(() => "")).split("\n").filter(Boolean);
+  const zstdCalls = async (): Promise<number> => (await zstdLines()).length;
 
   /** Registra, a cada restauração de dump, se o cliente do banco recebeu o arquivo (dump puro) ou um fluxo (aberto pelo zstd). */
   function trackInputs(): Array<"arquivo" | "fluxo"> {
@@ -6048,8 +6049,12 @@ describe("dumps comprimidos (zstd) e backups antigos (dumps puros)", () => {
     expect(done.status).toBe("success");
     expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  papeis", "dump c-db app banco", "dump c-db postgres banco"]);
     expect(kinds).toEqual(["fluxo", "fluxo", "fluxo"]);
-    // um zstd -d por dump
-    expect((await zstdCalls()) - antes).toBe(3);
+    // cada dump conferido por inteiro (zstd -t) antes de parar o projeto, e depois aberto (zstd -d) na restauração
+    const novas = (await zstdLines()).slice(antes);
+    expect(novas.filter((l) => l.startsWith("-q -t -- ")).map((l) => path.basename(l))).toEqual(["_papeis.sql.zst", "app.sql.zst", "postgres.sql.zst"]);
+    expect(novas.filter((l) => l.startsWith("-q -d -c -- "))).toHaveLength(3);
+    expect(novas).toHaveLength(6);
+    expect(done.steps.map((st) => st.label)).toContain("Conferir os dumps dos bancos (antes de parar o projeto)");
   });
 
   it("backup ANTIGO de PostgreSQL (.sql puro, manifesto sem o campo) restaura como antes, sem passar pelo zstd", async () => {
@@ -6114,6 +6119,68 @@ describe("dumps comprimidos (zstd) e backups antigos (dumps puros)", () => {
     expect(docker.dbInput.map((d) => d.content)).toEqual(["dump c-db  banco"]);
     expect(kinds).toEqual(["arquivo"]);
     expect(await zstdCalls()).toBe(antes);
+  });
+
+  /** Estraga um dump .zst dentro do backup (tira o começo, como um arquivo trocado ou corrompido). */
+  async function corrupt(fileName: string, file: string): Promise<void> {
+    await rewrite(fileName, (raw) => {
+      expect(raw.files[file]).toBeDefined();
+      raw.files[file] = Buffer.from(raw.files[file]!, "base64").subarray(4).toString("base64");
+    });
+  }
+
+  it("MySQL com o .zst estragado: recusado ANTES de parar o projeto; nada parado, copiado nem alterado", async () => {
+    asMysql();
+    const b = await backup();
+    await corrupt(b.fileName!, "bancos/db.sql.zst");
+    docker.calls = [];
+    docker.dbInput = [];
+    maintenance.length = 0;
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("failed");
+    expect(done.error).toMatch(/^O dump bancos\/db\.sql\.zst deste backup está estragado ou incompleto \(o zstd falhou \(código 1\): zstd: db\.sql\.zst: unsupported format\)\. A restauração não começou: nada foi parado nem alterado\./);
+    expect(done.error).not.toContain(dir);
+    expect(docker.calls.filter((c) => /^(stop|start|execFromFile|execToFile|restorePath|copyIn|restoreVolume) /.test(c))).toEqual([]);
+    expect(docker.dbInput).toEqual([]);
+    expect(maintenance).toEqual([]);
+  });
+
+  it("PostgreSQL e MongoDB com um .zst estragado: também recusados antes de parar o projeto", async () => {
+    const b = await backup();
+    await corrupt(b.fileName!, "bancos/db/postgres.sql.zst");
+    docker.calls = [];
+    docker.swaps = [];
+    const done = await restoreLocal(b.fileName!);
+    expect(done.status).toBe("failed");
+    expect(done.error).toMatch(/O dump bancos\/db\/postgres\.sql\.zst deste backup está estragado/);
+    expect(docker.calls.filter((c) => /^(stop|execFromFile|execToFile) /.test(c))).toEqual([]);
+    expect(docker.swaps).toEqual([]);
+    const inspect = docker.inspect.bind(docker);
+    docker.inspect = async (ids) =>
+      (await inspect(ids)).map((c) =>
+        c.Name === "/paas-loja-db-1" ? { ...c, Config: { ...c.Config, Image: "mongo:7", Env: ["MONGO_INITDB_ROOT_USERNAME=root"] }, Mounts: [{ Type: "volume", Name: "v", Source: "/x", Destination: "/data/db" }] } : c,
+      );
+    now += 60_000;
+    const m = await backup();
+    await corrupt(m.fileName!, "bancos/db.archive.zst");
+    docker.calls = [];
+    const doneMongo = await restoreLocal(m.fileName!);
+    expect(doneMongo.error).toMatch(/O dump bancos\/db\.archive\.zst deste backup está estragado/);
+    expect(docker.calls.filter((c) => /^(stop|execFromFile|execToFile) /.test(c))).toEqual([]);
+  });
+
+  it("zstd ausente na conferência: a restauração não começa e a mensagem manda atualizar o painel", async () => {
+    const b = await backup();
+    const before = process.env.PAAS_ZSTD_BIN;
+    process.env.PAAS_ZSTD_BIN = path.join(dir, "zstd-que-nao-existe");
+    try {
+      docker.calls = [];
+      const done = await restoreLocal(b.fileName!);
+      expect(done.error).toMatch(/o zstd não está instalado no container do painel: atualize o painel/);
+      expect(docker.calls.filter((c) => /^(stop|execFromFile|execToFile) /.test(c))).toEqual([]);
+    } finally {
+      process.env.PAAS_ZSTD_BIN = before;
+    }
   });
 
   it("compressão que esta versão não conhece: recusa antes de parar o app ou tocar no banco", async () => {
