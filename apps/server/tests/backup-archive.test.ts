@@ -352,7 +352,16 @@ describe("SevenZip (7zz de mentira)", () => {
       stored: [path.join(bancos, "app.sql.zst")],
       onProgress: (p, part) => seen.push(`${part}:${p}`),
     });
-    expect(seen).toEqual(["packed:0", "packed:40", "packed:100", "stored:0", "stored:40", "stored:100"]);
+    // o sistema pode juntar dois pedaços numa leitura só (vale a última porcentagem dela): confere a ordem e o fim
+    const packed = seen.filter((x) => x.startsWith("packed:"));
+    const stored = seen.filter((x) => x.startsWith("stored:"));
+    expect(seen).toEqual([...packed, ...stored]);
+    for (const list of [packed, stored]) {
+      const values = list.map((x) => Number(x.split(":")[1]));
+      expect(values.every((v) => [0, 40, 100].includes(v))).toBe(true);
+      expect(values).toEqual([...values].sort((a, b) => a - b));
+      expect(values.at(-1)).toBe(100);
+    }
   });
 
   it("cancelado no meio da criação (C2): o 7zz é morto e nenhuma etapa seguinte começa", async () => {
