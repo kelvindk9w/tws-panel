@@ -14,6 +14,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArchiveError, SevenZip, SevenZipProgressParser, parseArchiveListing, parseArchiveWarnings, parseSevenZipPercent } from "../src/services/backup-archive.js";
 import { removeDir } from "./helpers/tmp.js";
+import { COMPRESS_NICE } from "../src/services/backup-compress.js";
 
 let dir: string;
 let fakeBin: string;
@@ -25,7 +26,8 @@ const args = process.argv.slice(2);
 let input = "";
 process.stdin.on("data", (c) => (input += c));
 process.stdin.on("end", () => {
-  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ args, stdin: input }) + "\\n");
+  // o nice é lido depois da entrada: o painel baixa a prioridade logo ao iniciar, antes de escrever nela
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ args, stdin: input, cwd: process.cwd(), nice: require("node:os").getPriority() }) + "\\n");
   const mode = process.env.FAKE_MODE || "ok";
   if (mode === "slow") return setTimeout(() => process.exit(0), 5000);
   if (mode === "crash") { process.stderr.write("ERROR: Data Error : arquivo.7z\\n"); process.exit(2); }
@@ -59,7 +61,16 @@ process.stdin.on("end", () => {
   const cmd = args[0];
   if (cmd === "a") {
     const archive = args.find((a) => a.endsWith(".7z"));
-    fs.writeFileSync(archive, "7z|" + (args.includes("-p") ? "senha:" + input.trim() : "aberto"));
+    // como o 7zz: acrescentar a um .7z cifrado lê a senha do que existe e, numa segunda linha, a do que entra
+    const lines = input.split("\\n");
+    let pw = args.includes("-p") ? lines[0] : null;
+    const cur = fs.existsSync(archive) ? fs.readFileSync(archive, "utf8") : "";
+    if (pw !== null && cur.startsWith("7z|senha:")) {
+      if (lines[0] !== cur.slice(9)) { process.stdout.write("ERROR: Wrong password\\n"); return process.exit(2); }
+      if (!lines[1]) { process.stderr.write("\\n\\nBreak signaled\\n"); return process.exit(255); }
+      pw = lines[1];
+    }
+    fs.writeFileSync(archive, "7z|" + (pw !== null ? "senha:" + pw : "aberto"));
     return process.exit(0);
   }
   if (cmd === "t" || cmd === "x") {
@@ -93,13 +104,13 @@ process.stdin.on("end", () => {
 });
 `;
 
-function calls(): Array<{ args: string[]; stdin: string }> {
+function calls(): Array<{ args: string[]; stdin: string; cwd: string; nice: number }> {
   return readFile(logFile, "utf8").then((t) =>
     t
       .split("\n")
       .filter(Boolean)
-      .map((l) => JSON.parse(l) as { args: string[]; stdin: string }),
-  ) as unknown as Array<{ args: string[]; stdin: string }>;
+      .map((l) => JSON.parse(l) as { args: string[]; stdin: string; cwd: string; nice: number }),
+  ) as unknown as Array<{ args: string[]; stdin: string; cwd: string; nice: number }>;
 }
 
 beforeEach(async () => {
@@ -230,6 +241,158 @@ describe("SevenZip (7zz de mentira)", () => {
     expect((err as ArchiveError).message).toMatch(/7 arquivo\(s\): .*f4 \(não encontrado\) e mais 2\./);
   });
 
+  it("compressão rápida: LZMA2 nível 1 (o -mx=5 de antes não volta)", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    await z.create(path.join(dir, "b.7z"), [path.join(dir, "log.jsonl")], {});
+    const [call] = await calls();
+    expect(call!.args.slice(0, 3)).toEqual(["a", "-t7z", "-mx=1"]);
+    expect(call!.args.some((a) => a.startsWith("-mx=5"))).toBe(false);
+  });
+
+  it("dumps já comprimidos (.zst): só guardados (-mx=0), numa segunda chamada, com o caminho de dentro da pasta; a primeira os pula", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const content = path.join(dir, "conteudo");
+    const bancos = path.join(content, "bancos");
+    const archive = path.join(dir, "b.7z");
+    const stored = [path.join(bancos, "db", "app.sql.zst"), path.join(bancos, "db", "_papeis.sql.zst"), path.join(bancos, "-mongo.archive.zst")];
+    await mkdir(path.join(bancos, "db"), { recursive: true });
+    await z.create(archive, [bancos, path.join(content, "volumes"), path.join(content, "manifesto.json")], { stored });
+    const [packed, copy, ...rest] = await calls();
+    expect(rest).toEqual([]);
+    expect(packed!.args).toEqual([
+      "a",
+      "-t7z",
+      "-mx=1",
+      "-x!bancos/db/app.sql.zst",
+      "-x!bancos/db/_papeis.sql.zst",
+      "-x!bancos/-mongo.archive.zst",
+      "-bd",
+      "-bsp0",
+      "-bso0",
+      "-y",
+      archive,
+      bancos,
+      path.join(content, "volumes"),
+      path.join(content, "manifesto.json"),
+    ]);
+    expect(copy!.args).toEqual(["a", "-t7z", "-mx=0", "-bd", "-bsp0", "-bso0", "-y", "--", archive, "bancos/db/app.sql.zst", "bancos/db/_papeis.sql.zst", "bancos/-mongo.archive.zst"]);
+    expect(copy!.cwd).toBe(content);
+    expect(copy!.stdin).toBe("");
+  });
+
+  it("cifrado: as duas chamadas cifram com nomes escondidos, e a que acrescenta manda a senha DUAS vezes pelo stdin", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const bancos = path.join(dir, "conteudo", "bancos");
+    await mkdir(bancos, { recursive: true });
+    const archive = path.join(dir, "externo.7z");
+    await z.create(archive, [bancos], { password: "frase-secreta-longa", stored: [path.join(bancos, "db", "app.sql.zst")] });
+    const all = await calls();
+    expect(all).toHaveLength(2);
+    for (const c of all) {
+      expect(c.args).toContain("-p");
+      expect(c.args).toContain("-mhe=on");
+      expect(c.args.join(" ")).not.toContain("frase-secreta-longa");
+    }
+    expect(all[0]!.stdin).toBe("frase-secreta-longa\n");
+    expect(all[1]!.stdin).toBe("frase-secreta-longa\nfrase-secreta-longa\n");
+    // o .7z resultante abre com a senha
+    await z.test(archive, "frase-secreta-longa");
+  });
+
+  it("guardado que é a própria entrada, ou fora de todas: entra pelo nome, sem pular nada na primeira chamada", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const solto = path.join(dir, "fora", "solto.sql.zst");
+    const proprio = path.join(dir, "proprio.sql.zst");
+    await mkdir(path.join(dir, "fora"));
+    await z.create(path.join(dir, "b.7z"), [proprio, path.join(dir, "manifesto.json")], { stored: [proprio, solto] });
+    const [packed, primeiro, segundo] = await calls();
+    expect(packed!.args.filter((a) => a.startsWith("-x!"))).toEqual([]);
+    expect(packed!.args.slice(-1)).toEqual([path.join(dir, "manifesto.json")]);
+    expect(primeiro!.cwd).toBe(dir);
+    expect(primeiro!.args.slice(-1)).toEqual(["proprio.sql.zst"]);
+    expect(segundo!.cwd).toBe(path.join(dir, "fora"));
+    expect(segundo!.args.slice(-1)).toEqual(["solto.sql.zst"]);
+  });
+
+  it("só guardados (nada para comprimir): a primeira chamada cria com a senha uma vez; as seguintes acrescentam com duas", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const a = path.join(dir, "a", "x.sql.zst");
+    const b = path.join(dir, "b", "y.sql.zst");
+    await mkdir(path.join(dir, "a"));
+    await mkdir(path.join(dir, "b"));
+    await z.create(path.join(dir, "b.7z"), [a, b], { password: "frase", stored: [a, b] });
+    const all = await calls();
+    expect(all.map((c) => c.stdin)).toEqual(["frase\n", "frase\nfrase\n"]);
+    expect(all.every((c) => c.args.includes("-mx=0"))).toBe(true);
+  });
+
+  it("acrescentar a um .7z cifrado com a senha uma vez só: o 7zz para (Break signaled), que é erro de senha; por isso vão duas", async () => {
+    const archive = path.join(dir, "c.7z");
+    await writeFile(archive, "7z|senha:frase");
+    const { spawnSync } = await import("node:child_process");
+    const r = spawnSync(fakeBin, ["a", "-t7z", "-mx=0", "-p", "-mhe=on", "--", archive, "x.zst"], { input: "frase\n", env: process.env });
+    expect(r.status).toBe(255);
+    expect(r.stderr.toString()).toContain("Break signaled");
+  });
+
+  it("nome com curinga do 7-Zip num guardado é recusado (pularia outros arquivos)", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const bancos = path.join(dir, "bancos");
+    await expect(z.create(path.join(dir, "b.7z"), [bancos], { stored: [path.join(bancos, "a*.zst")] })).rejects.toMatchObject({ code: "failed" });
+    await expect(z.create(path.join(dir, "b.7z"), [bancos], { stored: [path.join(bancos, "a?.zst")] })).rejects.toMatchObject({ code: "failed" });
+  });
+
+  it("prioridade baixa: criar (as duas etapas), testar, listar e extrair rodam com nice 10, como o zstd", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const bancos = path.join(dir, "bancos");
+    const archive = path.join(dir, "p.7z");
+    await z.create(archive, [bancos, path.join(dir, "manifesto.json")], { password: "frase", stored: [path.join(bancos, "app.sql.zst")] });
+    await z.test(archive, "frase");
+    await z.list(archive, "frase");
+    await z.extract(archive, path.join(dir, "saida"), "frase");
+    const log = await calls();
+    expect(log.map((c) => c.args[0])).toEqual(["a", "a", "t", "l", "x"]);
+    for (const c of log) expect(c.nice).toBeGreaterThanOrEqual(COMPRESS_NICE);
+  });
+
+  it("progresso: cada etapa informa a sua porcentagem, com a etapa", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    const fixture = path.join(dir, "progresso.txt");
+    // cada leitura num pedaço próprio (o 7zz de mentira manda 37 bytes por vez)
+    await writeFile(fixture, ["  0%", " 40% 1 + a", "100%"].map((t) => t.padEnd(36, " ") + "\b").join(""));
+    process.env.FAKE_PROGRESS = fixture;
+    const bancos = path.join(dir, "bancos");
+    const seen: string[] = [];
+    await z.create(path.join(dir, "b.7z"), [bancos, path.join(dir, "manifesto.json")], {
+      stored: [path.join(bancos, "app.sql.zst")],
+      onProgress: (p, part) => seen.push(`${part}:${p}`),
+    });
+    // o sistema pode juntar dois pedaços numa leitura só (vale a última porcentagem dela): confere a ordem e o fim
+    const packed = seen.filter((x) => x.startsWith("packed:"));
+    const stored = seen.filter((x) => x.startsWith("stored:"));
+    expect(seen).toEqual([...packed, ...stored]);
+    for (const list of [packed, stored]) {
+      const values = list.map((x) => Number(x.split(":")[1]));
+      expect(values.every((v) => [0, 40, 100].includes(v))).toBe(true);
+      expect(values).toEqual([...values].sort((a, b) => a - b));
+      expect(values.at(-1)).toBe(100);
+    }
+  });
+
+  it("cancelado no meio da criação (C2): o 7zz é morto e nenhuma etapa seguinte começa", async () => {
+    const z = new SevenZip({ bin: fakeBin });
+    process.env.FAKE_MODE = "slow";
+    const ctl = new AbortController();
+    const bancos = path.join(dir, "bancos");
+    const p = z.create(path.join(dir, "b.7z"), [bancos], { stored: [path.join(bancos, "a.zst")], signal: ctl.signal });
+    // cancela com a primeira etapa já rodando (o 7zz de mentira registra a chamada ao começar; com a máquina
+    // ocupada ele pode levar mais que um tempo fixo para iniciar)
+    for (let i = 0; i < 500 && (await readFile(logFile, "utf8").catch(() => "")) === ""; i++) await new Promise((r) => setTimeout(r, 10));
+    ctl.abort();
+    await expect(p).rejects.toMatchObject({ code: "cancelled" });
+    expect(await calls()).toHaveLength(1);
+  });
+
   it("disponível só quando o programa existe", async () => {
     expect(await new SevenZip({ bin: fakeBin }).available()).toBe(true);
     expect(await new SevenZip({ bin: path.join(dir, "nao-existe") }).available()).toBe(false);
@@ -253,6 +416,40 @@ describe.skipIf(!REAL)("SevenZip (7zz de verdade, PAAS_TEST_7Z)", () => {
     const out = path.join(dir, "out");
     await z.extract(archive, out, "frase-secreta-longa");
     expect(await readFile(path.join(out, "bancos", "app.sql"), "utf8")).toContain("create table");
+  });
+
+  it("dumps .zst só guardados (Copy) e o resto em LZMA2, cifrado com nomes escondidos nas duas etapas; abre com a senha", async () => {
+    const z = new SevenZip({ bin: REAL! });
+    const content = path.join(dir, "conteudo");
+    await mkdir(path.join(content, "bancos", "db"), { recursive: true });
+    await writeFile(path.join(content, "bancos", "db", "app.sql.zst"), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3]));
+    await writeFile(path.join(content, "bancos", "cache-redis.tar"), "tar do redis");
+    await writeFile(path.join(content, "manifesto.json"), "{}");
+    const archive = path.join(dir, "externo.7z");
+    const parts = new Set<string>();
+    await z.create(archive, [path.join(content, "bancos"), path.join(content, "manifesto.json")], {
+      password: "frase-secreta-longa",
+      stored: [path.join(content, "bancos", "db", "app.sql.zst")],
+      onProgress: (_p, part) => void parts.add(part),
+    });
+    expect([...parts].sort()).toEqual(["packed", "stored"]);
+    const { execFileSync } = await import("node:child_process");
+    const listing = execFileSync(REAL!, ["l", "-slt", "-ba", archive], { input: "frase-secreta-longa\n" }).toString();
+    const methods = Object.fromEntries(
+      listing
+        .split(/\n\n/)
+        .map((b) => [/^Path = (.+)$/m.exec(b)?.[1], /^Method = (.*)$/m.exec(b)?.[1]])
+        .filter(([p, m]) => p && m),
+    );
+    expect(methods["bancos/db/app.sql.zst"]).toMatch(/^Copy 7zAES/);
+    expect(methods["bancos/cache-redis.tar"]).toMatch(/^LZMA2:\d+ 7zAES/);
+    expect(methods["manifesto.json"]).toMatch(/^LZMA2:\d+ 7zAES/);
+    // nomes escondidos: sem a senha nem a listagem abre
+    expect(((await z.list(archive, null).catch((e: unknown) => e)) as ArchiveError).code).toBe("wrong_password");
+    const out = path.join(dir, "out");
+    await z.extract(archive, out, "frase-secreta-longa");
+    expect([...(await readFile(path.join(out, "bancos", "db", "app.sql.zst")))]).toEqual([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3]);
+    expect(await readFile(path.join(out, "bancos", "cache-redis.tar"), "utf8")).toBe("tar do redis");
   });
 
   it("entrada que sumiu e arquivo sem permissão: o 7-Zip sai com código 1 e o backup é recusado", async () => {
@@ -332,6 +529,8 @@ process.stdin.on("end", () => {
     const zip = sent.find((c) => c.args)!;
     expect(zip.args).toEqual(["x", "-so", "-bd", "-bsp0", archive, "volumes/web.tar"]);
     expect(zip.stdin).toBe("frase\n");
+    // o 7zz da conferência também roda com prioridade baixa
+    expect(zip.nice).toBeGreaterThanOrEqual(COMPRESS_NICE);
     const tar = (sent as unknown as Array<{ tar?: string[]; stdin: string }>).find((c) => c.tar)!;
     expect(tar).toEqual({ tar: ["-tf", "-"], stdin: "bytes-do-tar:volumes/web.tar" });
     await writeFile(archive, "7z|aberto");

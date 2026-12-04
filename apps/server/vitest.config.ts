@@ -33,7 +33,7 @@ export default defineConfig({
     // o primeiro import do app, um buildApp ou um WebSocket real passam disso sem que nada esteja errado.
     testTimeout: 30_000,
     hookTimeout: 30_000,
-    setupFiles: ["../../scripts/testes/barreira-docker.ts", "tests/setup-git-env.ts", "tests/setup-no-docker.ts"],
+    setupFiles: ["../../scripts/testes/barreira-docker.ts", "tests/setup-git-env.ts", "tests/setup-no-docker.ts", "tests/setup-fake-zstd.ts"],
     coverage: {
       provider: "v8",
       include: [
@@ -81,6 +81,7 @@ export default defineConfig({
         "src/services/api-token-store.ts",
         "src/services/audit-service.ts",
         "src/services/backup-archive.ts",
+        "src/services/backup-compress.ts",
         "src/services/confirm-identity.ts",
         "src/services/backup-detect.ts",
         "src/services/backup-passphrase.ts",

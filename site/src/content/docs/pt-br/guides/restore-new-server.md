@@ -367,3 +367,8 @@ começo: o IP novo ainda não tem reputação.
   Leia o erro em **Últimos backups** e repita o passo.
 - **Sem acesso nenhum ao painel:** restaure o painel a partir de um arquivo baixado com o
   `restaurar-painel.sh`, ou abra o `.7z` à mão com o 7-Zip. O kit explica os dois caminhos.
+- **Restaurar um banco à mão (sem o painel):** dentro do `.7z`, os dumps dos bancos vêm comprimidos
+  com o zstd (`.sql.zst`, `.archive.zst`). Abra no caminho do cliente do banco, por exemplo
+  `zstd -dc bancos/db/app.sql.zst | psql -U <usuário> -d app` (instale o pacote `zstd`; no Windows,
+  o 7-Zip 24.01 ou mais novo abre `.zst`). O `LEIA-ME.txt` do backup traz o comando de cada banco.
+  Backups feitos antes da compressão têm o dump puro (`.sql`): `psql -U <usuário> -d app < bancos/db/app.sql`.

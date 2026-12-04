@@ -126,6 +126,12 @@ describe("backups: kit de recuperação", () => {
     expect(kit).toContain("psql");
     expect(kit).toContain("mysql");
     expect(kit).toContain("mongorestore");
+    // os dumps vêm comprimidos com o zstd; o comando à mão abre no caminho, e o backup antigo (dump puro) continua explicado
+    expect(kit).toContain("zstd -dc bancos/<serviço>/<banco>.sql.zst | psql -U <usuário> -d <banco>");
+    expect(kit).toContain("zstd -dc bancos/<serviço>.sql.zst | mysql -u root -p");
+    expect(kit).toContain("zstd -dc bancos/<serviço>.archive.zst | mongorestore --archive --drop");
+    expect(kit).toMatch(/7-Zip 24\.01 ou mais novo/);
+    expect(kit).toContain("psql -U <usuário> -d <banco> < bancos/<serviço>/<banco>.sql");
     expect(kit).toContain("Restaurar de outro servidor");
     expect(kit).toContain(base.localPath);
   });

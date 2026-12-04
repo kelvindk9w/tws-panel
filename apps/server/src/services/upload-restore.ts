@@ -8,7 +8,8 @@
  *     Tamanho máximo configurável (padrão 10 GB), espaço livre conferido antes e durante o envio, e o formato é
  *     reconhecido pelos primeiros bytes assim que eles chegam: arquivo errado interrompe o envio.
  *  2. VALIDAÇÃO: .gz lido até o fim; SQL do PostgreSQL sem comandos do cliente psql; backup do painel (.7z) aberto
- *     (pedindo a senha, se cifrado).
+ *     (pedindo a senha, se cifrado). Um dump comprimido de dentro do backup (.sql.zst, backups desta versão em diante)
+ *     é aberto pelo zstd na pasta de trabalho, com o espaço conferido antes e durante; os antigos (.sql) vêm como estão.
  *  3. RESTAURAÇÃO (begin/execute), só depois da reautenticação feita pela rota: opcionalmente um backup completo do
  *     projeto antes (aborta se falhar); reserva o deploy; para o app; despeja o arquivo na entrada padrão do cliente do
  *     banco DENTRO do container (psql, pg_restore, mysql, mongorestore), o mesmo caminho da restauração de backups do
@@ -41,6 +42,7 @@ import {
   type UploadRestoreUploaded,
 } from "@paas/core";
 import type { ArchiveEntry } from "./backup-archive.js";
+import { CompressError, decompressToFile, dumpCompressionOf, estimateRawBytes } from "./backup-compress.js";
 import { MY_ENV, PG_ENV, dumpPlan, mongoEnv } from "./backup-detect.js";
 import type { BackupDocker } from "./backup-docker.js";
 import { mongoRestoreFailure, type Archiver } from "./backup-service.js";
@@ -571,6 +573,14 @@ export class UploadRestoreService {
     if (items.length === 0) {
       throw httpError(400, "no_matching_database", `O backup não traz um banco ${BACKUP_ENGINE_LABELS[engine]}. Ele tem: ${[...new Set(manifest.items.filter((i) => i.type === "database").map((i) => i.engine))].join(", ") || "nenhum banco"}.`);
     }
+    // compressão que esta versão não sabe abrir (backup de um painel mais novo): recusa já na conferência
+    for (const i of items) {
+      try {
+        dumpCompressionOf(i.compression);
+      } catch (err) {
+        throw httpError(400, "unsupported_backup", `${errMessage(err).replace(/^./, (c) => c.toUpperCase())}. Nada foi alterado.`);
+      }
+    }
     return items;
   }
 
@@ -745,25 +755,38 @@ export class UploadRestoreService {
     const item = items.length === 1 ? items[0]! : items.find((i) => i.service === target.service);
     if (!item) throw new Failure("ambiguous_backup", `O backup tem mais de um banco ${BACKUP_ENGINE_LABELS[target.engine]} (${items.map((i) => i.service).join(", ")}) e nenhum se chama ${target.service}.`);
     let rel: unknown = item.file;
+    let declared: unknown = item.rawBytes;
     if (item.databases) {
       const dbs = item.databases;
       const one = dbs.find((d) => d.name === plan.database) ?? (dbs.length === 1 ? dbs[0] : undefined);
       if (!one) throw new Failure("ambiguous_backup", `O backup tem os bancos ${dbs.map((d) => d.name).join(", ")}; nenhum se chama ${plan.database}. Escolha como destino um banco com o mesmo nome de um deles.`);
       rel = one.file;
+      declared = one.rawBytes;
     }
+    // matchingItems já recusou uma compressão desconhecida
+    const compressed = dumpCompressionOf(item.compression) !== null;
     if (typeof rel !== "string" || rel.split("/").some((p) => !SAFE_PATH_PART.test(p) || p === "..")) {
       throw new Failure("invalid_backup", "O manifesto do backup aponta para um caminho inválido.");
     }
     const entry = entries.find((e) => e.path === rel);
     if (!entry) throw new Failure("invalid_backup", "Um arquivo citado no manifesto não está no backup.");
     const free = await this.free();
-    if (free !== null && free < entry.size + DISK_RESERVE) {
-      throw new Failure("no_space", `Não há espaço para abrir o dump de dentro do backup: ele ocupa ${formatBytes(entry.size)} e há ${formatBytes(free)} livres. O banco não foi alterado.`);
+    // comprimido: o .zst e o dump aberto ficam juntos no disco por um momento (o tamanho aberto, pelo manifesto, é só
+    // uma estimativa; o limite de verdade vale durante a abertura, pelo que sai do zstd)
+    const opened = compressed ? estimateRawBytes(entry.size, declared) : 0;
+    if (free !== null && free < entry.size + opened + DISK_RESERVE) {
+      throw new Failure(
+        "no_space",
+        compressed
+          ? `Não há espaço para abrir o dump de dentro do backup: ele ocupa ${formatBytes(entry.size)} comprimido e cerca de ${formatBytes(opened)} aberto, e há ${formatBytes(free)} livres. O banco não foi alterado.`
+          : `Não há espaço para abrir o dump de dentro do backup: ele ocupa ${formatBytes(entry.size)} e há ${formatBytes(free)} livres. O banco não foi alterado.`,
+      );
     }
     await this.deps.archiver.extract(meta.file, work, password, [rel]).catch((err: unknown) => {
       throw new Failure("invalid_backup", `Não foi possível abrir o backup: ${errMessage(err)}`);
     });
-    const file = await this.safeFile(work, rel);
+    let file = await this.safeFile(work, rel);
+    if (compressed) file = await this.openCompressed(file, free === null ? null : free - entry.size);
     const head = Buffer.alloc(FORMAT_HEAD_BYTES);
     const fh = await open(file, "r");
     let read: number;
@@ -781,6 +804,37 @@ export class UploadRestoreService {
     else if (detected.format === "sql" && family === "mysql") await scanMysqlSql(file, detected.gzip);
     else if (detected.format === "mongo_archive") mongoDbs = await scanMongoDatabases(file, detected.gzip);
     return { file, format: detected.format, gzip: detected.gzip, mongoDbs };
+  }
+
+  /**
+   * Abre o dump .zst de dentro do backup ao lado dele (na pasta de trabalho do envio) e apaga o .zst. `room`: o espaço
+   * livre que sobrou depois de extrair o .zst (null = não se sabe). O dump aberto nunca passa do espaço livre menos a
+   * reserva, e a cada 64 MB (como no envio) o espaço livre é medido de novo (outro processo pode estar gravando): no limite, para e
+   * apaga o que abriu.
+   */
+  private async openCompressed(file: string, room: number | null): Promise<string> {
+    const out = `${file}.aberto`;
+    let nextCheck = this.spaceCheckBytes;
+    try {
+      await decompressToFile(file, out, {
+        ...(room !== null ? { maxBytes: Math.max(0, room - DISK_RESERVE) } : {}),
+        onBytes: async (total) => {
+          if (total < nextCheck) return;
+          nextCheck = total + this.spaceCheckBytes;
+          const now = await this.free();
+          if (now !== null && now < DISK_FLOOR) throw new CompressError("o disco ficou quase cheio", "too_large");
+        },
+      });
+    } catch (err) {
+      await rm(out, { force: true }).catch(ignore);
+      if (err instanceof CompressError && err.code === "too_large") {
+        throw new Failure("no_space", "O dump de dentro do backup, aberto, não cabe no espaço livre do servidor. Libere espaço e tente de novo; o banco não foi alterado.");
+      }
+      throw new Failure("invalid_backup", `Não foi possível abrir o dump de dentro do backup (${errMessage(err)}). O banco não foi alterado.`);
+    } finally {
+      await rm(file, { force: true }).catch(ignore);
+    }
+    return out;
   }
 
   /** Extrai só o manifesto de um .7z enviado (para a pasta de trabalho do envio) e devolve a lista de arquivos dele. */
@@ -911,7 +965,11 @@ interface ManifestItemLite {
   service?: string;
   engine?: string;
   file?: string;
-  databases?: Array<{ name: string; file: string }>;
+  /** Ausente = dump puro (backup antigo); "zstd" = .zst (lido com dumpCompressionOf: o manifesto vem de fora). */
+  compression?: unknown;
+  /** Tamanho do dump aberto (só estimativa, ver estimateRawBytes). */
+  rawBytes?: unknown;
+  databases?: Array<{ name: string; file: string; rawBytes?: unknown }>;
 }
 
 interface ManifestLite {

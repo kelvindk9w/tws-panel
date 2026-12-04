@@ -48,7 +48,7 @@
  * servidor de banco de OUTRO projeto. `dropTempDatabase` continua aqui só para
  * a varredura apagar o que uma versão antiga deixou registrado.
  */
-import { createReadStream, createWriteStream } from "node:fs";
+import { createWriteStream } from "node:fs";
 import { Readable } from "node:stream";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -56,6 +56,7 @@ import path from "node:path";
 import type { BackupDatabaseEngine } from "@paas/core";
 import type { BackupDocker } from "./backup-docker.js";
 import { PG_ENV } from "./backup-detect.js";
+import { openDump, withDump, type DumpCompression } from "./backup-compress.js";
 
 /** Códigos de falha que a validação devolve (o serviço os traduz em resultado). */
 export type ValidationCode =
@@ -384,8 +385,9 @@ function emptyScan(): PostgresScan {
  * COPY), textos, identificadores e corpos de função passam intactos. `scan`
  * vai sendo preenchido com o que o dump promete: tabelas e linhas.
  */
-async function* postgresLines(inFile: string, scan: PostgresScan): AsyncGenerator<string> {
-  const rl = createInterface({ input: createReadStream(inFile), crlfDelay: Infinity });
+async function* postgresLines(inFile: string, scan: PostgresScan, compression: DumpCompression | null = null): AsyncGenerator<string> {
+  const input = openDump(inFile, compression);
+  const rl = createInterface({ input, crlfDelay: Infinity });
   const lex: Lex = { mode: "normal", tag: "", depth: 0, meta: false };
   let copy: string | null = null;
   try {
@@ -423,24 +425,26 @@ async function* postgresLines(inFile: string, scan: PostgresScan): AsyncGenerato
     }
   } finally {
     rl.close();
+    // parou antes do fim (erro, cancelamento): o zstd que abria o dump morre junto
+    input.destroy();
   }
 }
 
-/** Só lê o dump do Postgres: o que ele promete, sem gravar nada. */
-export async function scanPostgresDump(inFile: string): Promise<PostgresScan> {
+/** Só lê o dump do Postgres: o que ele promete, sem gravar nada. `compression`: o dump é um .zst (aberto pelo zstd). */
+export async function scanPostgresDump(inFile: string, compression: DumpCompression | null = null): Promise<PostgresScan> {
   const scan = emptyScan();
-  for await (const _ of postgresLines(inFile, scan)) {
+  for await (const _ of postgresLines(inFile, scan, compression)) {
     // só a leitura importa
   }
   return scan;
 }
 
 /** Copia o dump do Postgres filtrado (sem donos e permissões) para `outFile` e devolve o que ele promete. */
-export async function filterPostgresDump(inFile: string, outFile: string): Promise<PostgresScan> {
+export async function filterPostgresDump(inFile: string, outFile: string, compression: DumpCompression | null = null): Promise<PostgresScan> {
   const scan = emptyScan();
   const out = createWriteStream(outFile, { mode: 0o600 });
   try {
-    for await (const line of postgresLines(inFile, scan)) await writeLine(out, line);
+    for await (const line of postgresLines(inFile, scan, compression)) await writeLine(out, line);
   } finally {
     await closeStream(out);
   }
@@ -448,12 +452,12 @@ export async function filterPostgresDump(inFile: string, outFile: string): Promi
 }
 
 /** O dump do Postgres filtrado como um fluxo (em blocos de ~64 KB), direto para o `docker exec`: sem segunda cópia em disco. */
-export function filteredPostgresStream(inFile: string): Readable {
+export function filteredPostgresStream(inFile: string, compression: DumpCompression | null = null): Readable {
   const scan = emptyScan();
   return Readable.from(
     (async function* () {
       let buf = "";
-      for await (const line of postgresLines(inFile, scan)) {
+      for await (const line of postgresLines(inFile, scan, compression)) {
         buf += `${line}\n`;
         if (buf.length >= 65_536) {
           yield buf;
@@ -473,10 +477,11 @@ export interface MysqlScan {
   complete: boolean;
 }
 
-/** Lê o dump do MySQL/MariaDB uma vez: quantas tabelas ele cria e se terminou. */
-export async function scanMysqlDump(inFile: string): Promise<MysqlScan> {
+/** Lê o dump do MySQL/MariaDB uma vez: quantas tabelas ele cria e se terminou. `compression`: o dump é um .zst. */
+export async function scanMysqlDump(inFile: string, compression: DumpCompression | null = null): Promise<MysqlScan> {
   const scan: MysqlScan = { tables: 0, complete: false };
-  const rl = createInterface({ input: createReadStream(inFile), crlfDelay: Infinity });
+  const input = openDump(inFile, compression);
+  const rl = createInterface({ input, crlfDelay: Infinity });
   try {
     for await (const line of rl) {
       if (line.startsWith("CREATE TABLE `")) scan.tables++;
@@ -484,6 +489,7 @@ export async function scanMysqlDump(inFile: string): Promise<MysqlScan> {
     }
   } finally {
     rl.close();
+    input.destroy();
   }
   return scan;
 }
@@ -538,6 +544,8 @@ export interface SandboxInput {
   dumps: SandboxDump[];
   /** Postgres: arquivo dos papéis (pg_dumpall --globals-only), quando o backup tem. */
   globalsFile?: string | null;
+  /** Compressão dos dumps e dos papéis (todos do mesmo item do manifesto); null/ausente = dumps puros (backup antigo). */
+  compression?: DumpCompression | null;
   /** Identificador aleatório do teste (16 hexadecimais). */
   id: string;
   /** Projeto de origem (vai num rótulo do container, para quem olhar o `docker ps`). */
@@ -565,6 +573,15 @@ export interface SandboxInput {
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Entrega o fluxo a `use` e o encerra quando `use` termina (deu certo ou não): nada fica lendo o dump sem ninguém do outro lado. */
+async function withStream<T>(input: Readable, use: (input: Readable) => Promise<T>): Promise<T> {
+  try {
+    return await use(input);
+  } finally {
+    input.destroy();
+  }
+}
+
 interface Planned {
   dump: SandboxDump;
   db: ValidatedDatabase;
@@ -585,13 +602,16 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
   const d = i.docker;
   const name = `${SANDBOX_PREFIX}${i.id}`;
   const databases = (): ValidatedDatabase[] => plan.map((p) => ({ ...p.db }));
+  const compression = i.compression ?? null;
+  /** Entrega o dump à entrada do `docker exec`: o arquivo (puro) ou aberto pelo zstd no caminho (encerrado no fim). */
+  const raw = <T>(file: string, use: (input: string | Readable) => Promise<T>) => withDump(file, compression, use);
 
   // 1. O que cada dump promete (antes de criar qualquer coisa; nada é gravado).
   const plan: Planned[] = [];
   for (const dump of i.dumps) {
     const db: ValidatedDatabase = { name: dump.name, status: "ok", tables: 0, rows: null };
     if (i.engine === "postgres") {
-      const pg = await scanPostgresDump(dump.file).catch(() => {
+      const pg = await scanPostgresDump(dump.file, compression).catch(() => {
         throw new RestoreValidationError("backup_unreadable");
       });
       if (pg.unsafe) throw new RestoreValidationError("unsafe_dump");
@@ -599,7 +619,7 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
       if (pg.tables.length === 0) db.status = "empty";
       plan.push({ dump, db, pg, myTables: 0 });
     } else if (i.engine === "mysql" || i.engine === "mariadb") {
-      const my = await scanMysqlDump(dump.file).catch(() => {
+      const my = await scanMysqlDump(dump.file, compression).catch(() => {
         throw new RestoreValidationError("backup_unreadable");
       });
       if (!my.complete) throw new RestoreValidationError("sanity_failed", [{ ...db, status: "failed" }]);
@@ -681,7 +701,7 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
     oomBefore = await oomKills();
     const restoreDeadline = now() + i.timeoutMs;
     const exec = () => ({ timeoutMs: Math.max(1000, restoreDeadline - now()) });
-    if (scripts.globals && i.globalsFile) await d.execFromFile(name, scripts.globals, [], i.globalsFile, exec()).catch(() => undefined);
+    if (scripts.globals && i.globalsFile) await raw(i.globalsFile, (input) => d.execFromFile(name, scripts.globals!, [], input, exec())).catch(() => undefined);
     for (const [n, p] of plan.entries()) {
       if (p.db.status === "empty") continue;
       current = p;
@@ -689,8 +709,8 @@ export async function validateInSandbox(i: SandboxInput): Promise<ValidationResu
       const dbArgs = p.pg ? [sandboxPgDb(n)] : [];
       let restoreErr = "";
       try {
-        const input = p.pg ? filteredPostgresStream(p.dump.file) : p.dump.file;
-        restoreErr = (await d.execFromFile(name, scripts.restore, dbArgs, input, exec())).stderr;
+        const send = (input: string | Readable) => d.execFromFile(name, scripts.restore, dbArgs, input, exec());
+        restoreErr = (p.pg ? await withStream(filteredPostgresStream(p.dump.file, compression), send) : await raw(p.dump.file, send)).stderr;
       } catch (err) {
         throw await execFailure(err, "restore_failed");
       }
