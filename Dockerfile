@@ -98,8 +98,14 @@ RUN echo "${DOCKER_CLI_SHA256}  /tmp/docker.tgz" | sha256sum -c - \
 # arquivos .7z abrem no 7-Zip (Windows) e no Keka (Mac) sem o painel. A senha
 # dos backups chega ao 7zz pela ENTRADA PADRÃO, nunca pela linha de comando
 # (não aparece no `ps` nem em log). Também usado por scripts/restaurar-painel.sh.
+#
+# zstd: comprime os dumps dos bancos NO FLUXO do `docker exec` (bancos/*.sql.zst,
+# *.archive.zst), a ~100 MB/s com um núcleo, e os abre de volta na restauração
+# (`zstd -dc`). O 7-Zip só guarda esses arquivos (sem comprimir de novo); o resto
+# do .7z vai com LZMA2 nível 1. O 7-Zip 24.01+ e o `zstd -d` abrem os .zst fora
+# do painel.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates 7zip \
+    && apt-get install -y --no-install-recommends git ca-certificates 7zip zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # Imagem de execução SEM gerenciador de pacotes + usuário não-root.
