@@ -124,7 +124,8 @@ import {
   type SandboxEngine,
   type ValidatedDatabase,
 } from "./backup-restore-validate.js";
-import { ArchiveError, type ArchiveEntry } from "./backup-archive.js";
+import { ArchiveError, type ArchiveEntry, type ArchivePart } from "./backup-archive.js";
+import { DUMP_COMPRESSION, ZSTD_EXT, dumpCompressionOf, estimateRawBytes, openDump, type DumpCompression } from "./backup-compress.js";
 import {
   ENGINE_PROBE_SCRIPT,
   type EngineProbe,
@@ -171,8 +172,15 @@ import { isLegacyStalwartConfig } from "@paas/mailer";
 
 export interface Archiver {
   available(): Promise<boolean>;
-  /** `opts.onProgress`: porcentagem (0 a 100) da compactação, conforme o 7-Zip informa. */
-  create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }): Promise<void>;
+  /**
+   * `opts.onProgress`: porcentagem (0 a 100) de cada etapa da compactação, conforme o 7-Zip informa (`part`: a etapa
+   * comprimida ou a dos guardados). `opts.stored`: arquivos já comprimidos (os dumps .zst), só guardados no .7z.
+   */
+  create(
+    archive: string,
+    inputs: string[],
+    opts: { password?: string | null; onProgress?: (percent: number, part?: ArchivePart) => void; stored?: string[]; signal?: AbortSignal },
+  ): Promise<void>;
   /** `signal`: interrompe na hora (o teste de restauração cancelado). Vale para os outros também. */
   test(archive: string, password: string | null, signal?: AbortSignal): Promise<void>;
   /** `only`: extrai só estes caminhos do arquivo. */
@@ -493,14 +501,26 @@ interface ManifestItem {
   type: "database" | "mount" | "extra" | "source" | "email";
   service?: string;
   engine?: BackupDatabaseEngine;
-  /** Postgres: um arquivo por banco. */
-  databases?: Array<{ name: string; file: string }>;
+  /**
+   * Compressão dos dumps deste item (todos os arquivos dele: `file`, `globalsFile` e os de `databases`). Ausente =
+   * dumps puros (.sql, .archive), como nos backups de antes desta versão. Lida com dumpCompressionOf.
+   */
+  compression?: DumpCompression;
+  /**
+   * Tamanho do dump de `file` SEM compressão (bytes que saíram do banco). O manifesto pode ter vindo de fora: só uma
+   * estimativa (estimateRawBytes), nunca um limite de segurança.
+   */
+  rawBytes?: number;
+  /** Postgres: um arquivo por banco (`rawBytes`: o tamanho sem compressão, como acima). */
+  databases?: Array<{ name: string; file: string; rawBytes?: number }>;
   /**
    * MySQL/MariaDB: os bancos que estão no arquivo (um arquivo para todos). Ausente = backup anterior à escolha por
    * banco (o arquivo tem todos os bancos do servidor da época).
    */
   databaseNames?: string[];
   globalsFile?: string;
+  /** Tamanho dos papéis (`globalsFile`) sem compressão. */
+  globalsRawBytes?: number;
   file?: string;
   destination?: string;
   mountType?: "volume" | "bind";
@@ -641,6 +661,14 @@ const MANIFEST_FILE = /^(bancos|volumes|pastas|codigo|email)(\/[A-Za-z0-9._-]+){
  * para fora da pasta extraída (../, link simbólico, caminho absoluto).
  */
 async function checkManifestFiles(manifest: Manifest, content: string): Promise<void> {
+  // compressão que esta versão não sabe abrir (painel mais novo, manifesto mexido): para antes de mexer em qualquer coisa
+  for (const i of manifest.items) {
+    try {
+      dumpCompressionOf(i.compression);
+    } catch (err) {
+      throw new BackupFailure(`${reasonOf(err)}. Nada foi alterado.`);
+    }
+  }
   const root = await realpath(content);
   const files = manifest.items.flatMap((i) => [i.file, i.globalsFile, ...(i.databases ?? []).map((d) => d.file)]).filter((f): f is string => f !== undefined);
   for (const f of files) {
@@ -654,6 +682,20 @@ async function checkManifestFiles(manifest: Manifest, content: string): Promise<
     }
     if (!real.startsWith(root + path.sep)) throw bad();
   }
+}
+
+/** Os dumps comprimidos do manifesto (caminhos dentro do .7z): entram no .7z só guardados. */
+function compressedFiles(manifest: Manifest): string[] {
+  return manifest.items
+    .filter((i) => i.compression !== undefined)
+    .flatMap((i) => [i.file, i.globalsFile, ...(i.databases ?? []).map((d) => d.file)])
+    .filter((f): f is string => f !== undefined);
+}
+
+/** Tamanho de um dump SEM compressão: o do arquivo, num dump puro; num .zst, a estimativa pelo manifesto (estimateRawBytes). */
+async function dumpRawSize(file: string, compression: DumpCompression | null, declared: unknown): Promise<number> {
+  const size = (await stat(file).catch(ignore))?.size ?? 0;
+  return compression ? estimateRawBytes(size, declared) : size;
 }
 
 const IV_BYTES = 12;
@@ -2179,7 +2221,7 @@ export class BackupService {
       await writeFile(path.join(content, "manifesto.json"), JSON.stringify(manifest, null, 2) + "\n");
       await writeFile(path.join(content, "LEIA-ME.txt"), readme(manifest));
       inputs.push(path.join(content, "manifesto.json"), path.join(content, "LEIA-ME.txt"));
-      await this.finishArchive(r, folder, staging, inputs, encryptedOnly);
+      await this.finishArchive(r, folder, staging, inputs, encryptedOnly, compressedFiles(manifest).map((f) => path.join(content, f)));
     } finally {
       await rm(staging, { recursive: true, force: true });
     }
@@ -2534,36 +2576,43 @@ export class BackupService {
       if (filter.exclude && total > 0 && included.length === 0) return { item: null, excluded };
       const dir = path.join(content, "bancos", base);
       await mkdir(dir, { recursive: true });
-      namer.reserve(`bancos/${base}/_papeis.sql`);
-      const item: ManifestItem = { type: "database", service: db.service, engine: "postgres", databases: [] };
+      const globalsFile = `bancos/${base}/_papeis.sql${ZSTD_EXT}`;
+      namer.reserve(globalsFile);
+      const item: ManifestItem = { type: "database", service: db.service, engine: "postgres", compression: DUMP_COMPRESSION, databases: [] };
       try {
-        await docker.execToFile(container, globals!.script, [], path.join(dir, "_papeis.sql"), this.countBytes(r));
-        item.globalsFile = `bancos/${base}/_papeis.sql`;
+        const out = await docker.execToFile(container, globals!.script, [], path.join(content, globalsFile), { ...this.countBytes(r), compress: DUMP_COMPRESSION });
+        item.globalsFile = globalsFile;
+        if (typeof out.rawBytes === "number") item.globalsRawBytes = out.rawBytes;
       } catch {
         r.warnings.push(`${db.service}: os papéis (usuários) do Postgres não foram copiados; os bancos foram.`);
       }
       for (const name of included) {
         // o nome vem do servidor: no arquivo só entram letras, números, ponto, hífen e sublinhado
-        const file = namer.unique(`bancos/${base}`, name.replace(/[^A-Za-z0-9._-]+/g, "_"), ".sql");
-        await this.dumpTo(r, container, one!.script, [name], path.join(content, file), db.service);
-        item.databases!.push({ name, file });
+        const file = namer.unique(`bancos/${base}`, name.replace(/[^A-Za-z0-9._-]+/g, "_"), `.sql${ZSTD_EXT}`);
+        const raw = await this.dumpTo(r, container, one!.script, [name], path.join(content, file), db.service);
+        item.databases!.push({ name, file, ...(raw !== undefined ? { rawBytes: raw } : {}) });
       }
       return { item, excluded };
     }
     const plan = dumpPlan(db.engine);
     const all = plan.find((p) => p.id === "all")!;
-    const file = namer.unique("bancos", base, all.ext ?? "");
+    const file = namer.unique("bancos", base, `${all.ext ?? ""}${ZSTD_EXT}`);
+    const dumped = (raw: number | undefined): Pick<ManifestItem, "compression" | "file" | "rawBytes"> => ({
+      compression: DUMP_COMPRESSION,
+      file,
+      ...(raw !== undefined ? { rawBytes: raw } : {}),
+    });
     if (db.engine === "mysql" || db.engine === "mariadb") {
       const { included, excluded, total } = await pick();
       if (filter.exclude && total > 0 && included.length === 0) return { item: null, excluded };
       if (included.length === 0) throw new BackupFailure(`O dump do banco "${db.service}" falhou: nenhum banco para copiar`);
       await mkdir(path.join(content, "bancos"), { recursive: true });
-      await this.dumpTo(r, container, all.script, included, path.join(content, file), db.service);
-      return { item: { type: "database", service: db.service, engine: db.engine, file, databaseNames: included }, excluded };
+      const raw = await this.dumpTo(r, container, all.script, included, path.join(content, file), db.service);
+      return { item: { type: "database", service: db.service, engine: db.engine, ...dumped(raw), databaseNames: included }, excluded };
     }
     await mkdir(path.join(content, "bancos"), { recursive: true });
-    await this.dumpTo(r, container, all.script, [], path.join(content, file), db.service);
-    return { item: { type: "database", service: db.service, engine: db.engine, file }, excluded: [] };
+    const raw = await this.dumpTo(r, container, all.script, [], path.join(content, file), db.service);
+    return { item: { type: "database", service: db.service, engine: db.engine, ...dumped(raw) }, excluded: [] };
   }
 
   /** Os bytes de um fluxo do backup somam no progresso dele (a cópia de segurança da restauração não mede). */
@@ -2572,9 +2621,11 @@ export class BackupService {
     return { onBytes: (n) => progress.add(n) };
   }
 
-  private async dumpTo(r: BackupRecord, container: string, script: string, args: string[], out: string, service: string): Promise<void> {
+  /** Dump comprimido pelo zstd no caminho. Devolve o tamanho SEM compressão (undefined = o Docker não disse). */
+  private async dumpTo(r: BackupRecord, container: string, script: string, args: string[], out: string, service: string): Promise<number | undefined> {
     try {
-      await this.opts.docker.execToFile(container, script, args, out, this.countBytes(r));
+      const { rawBytes } = await this.opts.docker.execToFile(container, script, args, out, { ...this.countBytes(r), compress: DUMP_COMPRESSION });
+      return typeof rawBytes === "number" ? rawBytes : undefined;
     } catch (err) {
       throw new BackupFailure(`O dump do banco "${service}" falhou: ${reasonOf(err)}`);
     }
@@ -2781,7 +2832,8 @@ export class BackupService {
     }
   }
 
-  private async finishArchive(r: BackupRecord, folder: string, staging: string, inputs: string[], encryptedOnly: string[] = []): Promise<void> {
+  /** `stored`: os dumps que já saíram comprimidos (zstd): entram no .7z só guardados, nas duas cópias. */
+  private async finishArchive(r: BackupRecord, folder: string, staging: string, inputs: string[], encryptedOnly: string[] = [], stored: string[] = []): Promise<void> {
     const t = this.target(r.target);
     const complete = !this.incomplete.has(r);
     // Bancos de fora por escolha ficam guardados junto da cópia (a tela de restaurar avisa); não mudam o "completo".
@@ -2799,17 +2851,24 @@ export class BackupService {
     const name = await this.uniqueName(localDir, folder, r.target, scope);
     const plain = path.join(staging, "local.7z");
     const progress = this.progressOf(r);
-    // Compactação: o 7-Zip diz a porcentagem dos bytes de entrada; o total é o tamanho das entradas.
+    // Compactação em duas etapas (backup-archive.ts): o que vai comprimido (LZMA2) e os dumps .zst, só guardados. O
+    // 7-Zip diz a porcentagem dos bytes de entrada de CADA etapa; a barra junta as duas pelo peso em bytes de cada uma
+    // (os guardados vêm depois dos comprimidos). O total é o tamanho das entradas.
+    const storedSize = await this.inputsSize(stored);
     const compress = async (archive: string, from: string[], password: string | null): Promise<void> => {
       const total = await this.inputsSize(from);
+      const weight = { packed: Math.max(0, total - storedSize), stored: Math.min(storedSize, total) };
       progress.begin("compress", total, false);
-      // A maior porcentagem vista na fase: uma leitura menor (o 7-Zip reescrevendo a linha) nunca faz a barra voltar.
-      let best = 0;
+      // A maior porcentagem vista em cada etapa: uma leitura menor (o 7-Zip reescrevendo a linha) nunca faz a barra voltar.
+      const best = { packed: 0, stored: 0 };
       await this.opts.archiver.create(archive, from, {
         ...(password ? { password } : {}),
-        onProgress: (percent) => {
-          best = Math.max(best, percent);
-          progress.set(Math.round((total * best) / 100));
+        ...(stored.length > 0 ? { stored } : {}),
+        onProgress: (percent, part = "packed") => {
+          best[part] = Math.max(best[part], percent);
+          // a etapa dos guardados começa com a comprimida já inteira
+          const packed = part === "stored" ? 100 : best.packed;
+          progress.set(Math.round((weight.packed * packed + weight.stored * best.stored) / 100));
         },
       });
     };
@@ -3397,15 +3456,18 @@ export class BackupService {
    */
   private async restoreDatabaseDump(container: string, item: ManifestItem, content: string, pending?: PendingSwap[], warn?: (message: string) => void): Promise<void> {
     const docker = this.opts.docker;
+    // dumps puros (backup antigo) vão como estão; comprimidos, abertos pelo zstd no caminho até o cliente do banco
+    const compression = dumpCompressionOf(item.compression);
+    const dump = (file: string) => (compression ? openDump(path.join(content, file), compression) : path.join(content, file));
     await this.waitReady(container, item.engine!);
     if (item.engine === "postgres") {
-      if (item.globalsFile) await docker.execFromFile(container, PG_GLOBALS_RESTORE, [], path.join(content, item.globalsFile)).catch(() => undefined);
+      if (item.globalsFile) await docker.execFromFile(container, PG_GLOBALS_RESTORE, [], dump(item.globalsFile)).catch(() => undefined);
       for (const db of item.databases ?? []) {
         // Restaura num banco NOVO e só então troca pelo atual (o antigo fica até o fim para poder voltar).
         const tmp = `tws_new_${randomBytes(6).toString("hex")}`;
         const old = `tws_old_${randomBytes(6).toString("hex")}`;
-        await this.ensureDatabaseSpace(container, db.name, path.join(content, db.file));
-        const made = await docker.execFromFile(container, PG_RESTORE_TEMP, [db.name, tmp], path.join(content, db.file));
+        await this.ensureDatabaseSpace(container, db.name, await dumpRawSize(path.join(content, db.file), compression, db.rawBytes));
+        const made = await docker.execFromFile(container, PG_RESTORE_TEMP, [db.name, tmp], dump(db.file));
         // propriedades do banco (ALTER DATABASE SET, privilégios...) que não deu para copiar: o dado já está lá, só avisa
         const lost = (made.stderr ?? "").split("\n").filter((l) => l.startsWith("TWS_PROP: ")).map((l) => l.slice(10).trim());
         if (lost.length > 0) warn?.(`${item.service}/${db.name}: não foi possível copiar ${lost.length} propriedade(s) do banco para o restaurado (${lost.slice(0, 2).join("; ").slice(0, 200)}). Os dados foram restaurados; confira configurações e permissões do banco.`);
@@ -3430,20 +3492,20 @@ export class BackupService {
       }
       return;
     }
-    const { stderr } = await docker.execFromFile(container, restoreScript(item.engine!), [], path.join(content, item.file!));
+    const { stderr } = await docker.execFromFile(container, restoreScript(item.engine!), [], dump(item.file!));
     const failed = mongoRestoreFailure(stderr);
     if (item.engine === "mongo" && failed) throw new BackupFailure(failed);
   }
 
   /**
    * Durante a troca o temporário convive com o atual: o volume precisa de ~1x o tamanho do banco livre (com folga para o WAL). Confere o
-   * espaço livre na pasta de dados do Postgres, dentro do container; se não der para medir, segue.
+   * espaço livre na pasta de dados do Postgres, dentro do container; se não der para medir, segue. `dump`: o tamanho
+   * do dump SEM compressão (estimado, num dump .zst).
    */
-  private async ensureDatabaseSpace(container: string, name: string, dumpFile: string): Promise<void> {
+  private async ensureDatabaseSpace(container: string, name: string, dump: number): Promise<void> {
     const out = await this.opts.docker.execCapture(container, PG_SPACE, [name]).catch(() => "");
     const [free, size] = out.trim().split(/\s+/).map(Number);
     if (!Number.isFinite(free) || !Number.isFinite(size) || !free) return;
-    const dump = (await stat(dumpFile).catch(ignore))?.size ?? 0;
     const need = Math.ceil(1.2 * Math.max(size ?? 0, dump)) + 256 * 1024 * 1024;
     if (free < need) {
       throw new BackupFailure(
@@ -4752,17 +4814,20 @@ export class BackupService {
         const engine = item.engine as SandboxEngine;
         const service = item.service ?? "banco";
         ctx.engine ??= engine;
-        const dumps: SandboxDump[] =
+        // checkManifestFiles acima já recusou uma compressão desconhecida
+        const compression = dumpCompressionOf(item.compression);
+        const dumps: Array<SandboxDump & { rawBytes?: number }> =
           engine === "postgres"
-            ? (item.databases ?? []).map((d) => ({ file: path.join(content, d.file), name: d.name }))
-            : [{ file: path.join(content, item.file ?? ""), name: null }];
+            ? (item.databases ?? []).map((d) => ({ file: path.join(content, d.file), name: d.name, rawBytes: d.rawBytes }))
+            : [{ file: path.join(content, item.file ?? ""), name: null, rawBytes: item.rawBytes }];
         const push = (list: ValidatedDatabase[]) => ctx.databases.push(...list.map((d) => ({ service, engine, ...d })));
         if (dumps.length === 0) {
           ctx.databases.push({ service, engine, name: null, status: "empty", tables: 0, rows: null });
           continue;
         }
+        // o espaço da restauração vem do tamanho dos dumps SEM compressão (num .zst, a estimativa pelo manifesto)
         let dumpBytes = 0;
-        for (const d of dumps) dumpBytes += (await stat(d.file).catch(() => null))?.size ?? 0;
+        for (const d of dumps) dumpBytes += await dumpRawSize(d.file, compression, d.rawBytes);
 
         // A MESMA imagem que o banco do projeto roda (o id dela), lida agora; o painel nunca baixa imagem para o teste.
         const container = (await docker.projectContainers(project.slug).catch(() => [] as ProjectContainer[])).find((c) => c.service === item.service);
@@ -4777,7 +4842,8 @@ export class BackupService {
             docker,
             engine,
             image,
-            dumps,
+            dumps: dumps.map((d) => ({ file: d.file, name: d.name })),
+            compression,
             globalsFile: engine === "postgres" && item.globalsFile ? path.join(content, item.globalsFile) : null,
             id: randomBytes(8).toString("hex"),
             projectId,

@@ -26,6 +26,7 @@ import { BackupService, projectTargetId, type Archiver, type BackupServiceOption
 import type { NotificationEvent } from "../src/services/notification-service.js";
 import { httpError } from "../src/services/http-error.js";
 import { removeDir } from "./helpers/tmp.js";
+import { fakeZstdBytes } from "./helpers/fake-zstd.js";
 import type { Readable } from "node:stream";
 
 /** Entrada do `docker exec -i`: arquivo ou fluxo (o dump filtrado do Postgres vai direto, sem cópia em disco). */
@@ -278,10 +279,12 @@ class FakeDocker implements BackupDocker {
   async sizes(items: Array<{ id: string }>) {
     return { sizes: Object.fromEntries(items.map((i) => [i.id, 1000])), files: new Set<string>() };
   }
-  async execToFile(container: string, script: string, args: string[], outFile: string) {
+  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: { compress?: string }) {
     this.calls.push(`execToFile ${container} ${args.join(",")}`);
-    await writeFile(outFile, script.includes("globals-only") ? "-- papeis\n" : script.includes("pg_dump") ? this.dump : this.myDump);
-    return { stderr: "" };
+    const content = script.includes("globals-only") ? "-- papeis\n" : script.includes("pg_dump") ? this.dump : this.myDump;
+    // como o DockerCli: com compressão, o arquivo sai do zstd (o de mentira põe um cabeçalho na frente)
+    await writeFile(outFile, opts?.compress ? fakeZstdBytes(content) : content);
+    return { stderr: "", rawBytes: Buffer.byteLength(content) };
   }
   async execCapture(container: string, script: string): Promise<string> {
     this.calls.push(`execCapture ${container}${/# tws-rc:\w+:(\w+)/.exec(script)?.[1] ? ` ${/# tws-rc:\w+:(\w+)/.exec(script)![1]}` : ""}`);

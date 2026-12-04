@@ -12,6 +12,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BackupDatabaseEngine, BackupRecord, Project, UploadRestoreStartRequest } from "@paas/core";
 import { MONGO_SCRIPT, MYSQL_SCRIPT, UploadRestoreService, uploadRestoreMaxBytes, type UploadRestoreDeps } from "../src/services/upload-restore.js";
+import { fakeZstdBytes } from "./helpers/fake-zstd.js";
 
 const PG_SQL = "-- PostgreSQL database dump\nSET statement_timeout = 0;\nCREATE TABLE t (id int);\nINSERT INTO t VALUES (1);\n";
 const MY_SQL = "-- MySQL dump 10.13\n/*!40101 SET @a=1 */;\nCREATE TABLE `t` (id int) ENGINE=InnoDB;\n";
@@ -1259,5 +1260,142 @@ describe("vagas de envio por pessoa e relógio do envio parado", () => {
     const up = await upload(PG_SQL);
     expect(up.sizeBytes).toBe(PG_SQL.length);
     expect(slow).toHaveBeenCalled();
+  });
+});
+
+describe("backup do painel (.7z) com os dumps comprimidos (.zst, desta versão em diante)", () => {
+  const manifestOf = (items: unknown[]) => JSON.stringify({ version: 1, kind: "project", items });
+
+  /** O .7z de mentira: a listagem com os tamanhos dados (o .zst pode "parecer" maior que o arquivo do teste) e a extração. */
+  function archive(items: unknown[], files: Record<string, Buffer>, sizes: Record<string, number> = {}) {
+    const extracted: Array<string[] | undefined> = [];
+    listFn = async () => [{ path: "manifesto.json", size: 100 }, ...Object.entries(files).map(([p, data]) => ({ path: p, size: sizes[p] ?? data.length }))];
+    extractFn = async (_a, out, _pw, only) => {
+      extracted.push(only);
+      await mkdir(out, { recursive: true });
+      await writeFile(path.join(out, "manifesto.json"), manifestOf(items));
+      for (const rel of only ?? []) {
+        if (!files[rel]) continue;
+        await mkdir(path.dirname(path.join(out, rel)), { recursive: true });
+        await writeFile(path.join(out, rel), files[rel]);
+      }
+    };
+    return extracted;
+  }
+
+  const pgItem = (extra: Record<string, unknown> = {}) => ({
+    type: "database",
+    service: "db",
+    engine: "postgres",
+    compression: "zstd",
+    databases: [{ name: "loja", file: "bancos/db/loja.sql.zst", rawBytes: Buffer.byteLength(PG_SQL), ...extra }],
+  });
+
+  it("PostgreSQL: o dump .zst é aberto pelo zstd e o banco recebe o SQL original; nada sobra no disco", async () => {
+    archive([pgItem()], { "bancos/db/loja.sql.zst": fakeZstdBytes(PG_SQL) });
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job).toMatchObject({ status: "success", format: "panel_backup" });
+    expect(execs[0]!.content.toString()).toBe(PG_SQL);
+    expect(execs[0]!.args).toEqual(["loja", "raw"]);
+    expect(await files()).toEqual([]);
+  });
+
+  it("MySQL e MongoDB .zst de dentro do backup", async () => {
+    engines = [{ service: "db", engine: "mysql", containerId: "c-db", running: true, databaseName: "shop" }];
+    archive([{ type: "database", service: "db", engine: "mysql", compression: "zstd", file: "bancos/db.sql.zst", rawBytes: MY_SQL.length, databaseNames: ["shop"] }], {
+      "bancos/db.sql.zst": fakeZstdBytes(MY_SQL),
+    });
+    expect((await restoreWith(SEVEN_Z, { database: "shop" })).job.status).toBe("success");
+    expect(execs[0]!.content.toString()).toBe(MY_SQL);
+    engines = [{ service: "db", engine: "mongo", containerId: "c-db", running: true, databaseName: null }];
+    archive([{ type: "database", service: "db", engine: "mongo", compression: "zstd", file: "bancos/db.archive.zst" }], { "bancos/db.archive.zst": fakeZstdBytes(MONGO) });
+    expect((await restoreWith(SEVEN_Z, { database: undefined })).job.status).toBe("success");
+    expect(execs[1]!.content.equals(MONGO)).toBe(true);
+  });
+
+  it("o SQL aberto passa pelas mesmas conferências do SQL puro (comando do cliente psql é recusado)", async () => {
+    archive([pgItem()], { "bancos/db/loja.sql.zst": fakeZstdBytes(`${PG_SQL}\\! rm -rf /\n`) });
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job.status).toBe("failed");
+    expect(execs).toEqual([]);
+  });
+
+  it("espaço: o tamanho aberto (do manifesto) conta antes de extrair; sem caber, nada é extraído", async () => {
+    const extracted = archive([pgItem({ rawBytes: 3 * 1024 ** 3 })], { "bancos/db/loja.sql.zst": fakeZstdBytes(PG_SQL) }, { "bancos/db/loja.sql.zst": 5 * 1024 * 1024 });
+    freeBytes = 2 * 1024 ** 3;
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job.error?.code).toBe("no_space");
+    expect(job.error?.message).toMatch(/5 MB comprimido e cerca de 3\.0 GB aberto/);
+    expect(extracted).toEqual([["manifesto.json"]]);
+    expect(execs).toEqual([]);
+  });
+
+  it("sem o tamanho no manifesto (ou com lixo nele): estima pelo .zst vezes 10", async () => {
+    for (const rawBytes of [undefined, "muito", -1]) {
+      const extracted = archive([pgItem({ rawBytes })], { "bancos/db/loja.sql.zst": fakeZstdBytes(PG_SQL) }, { "bancos/db/loja.sql.zst": 200 * 1024 * 1024 });
+      freeBytes = 2 * 1024 ** 3 + 500 * 1024 * 1024;
+      const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+      // 200 MB + 2 GB (10x) + 1 GB de reserva > 2,5 GB livres
+      expect(job.error?.code).toBe("no_space");
+      expect(extracted).toEqual([["manifesto.json"]]);
+    }
+  });
+
+  it("dump que abre maior que o previsto (manifesto que mente): a abertura para no limite do espaço livre e apaga o que abriu", async () => {
+    const big = `${PG_SQL}${"-- linha de preenchimento\n".repeat(2000)}`;
+    // o .zst "pequeno" (10 bytes na listagem) e o manifesto dizendo 1 byte aberto: a conferência de antes passa
+    archive([pgItem({ rawBytes: 1 })], { "bancos/db/loja.sql.zst": fakeZstdBytes(big) }, { "bancos/db/loja.sql.zst": 10 });
+    freeBytes = 1024 ** 3 + 1000;
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job.error?.code).toBe("no_space");
+    expect(job.error?.message).toMatch(/não cabe no espaço livre/);
+    expect(execs).toEqual([]);
+    expect(await files()).toEqual([]);
+  });
+
+  it("disco enchendo durante a abertura (outro processo gravando): para e apaga", async () => {
+    const big = `${PG_SQL}${"-- linha de preenchimento\n".repeat(2000)}`;
+    const extracted = archive([pgItem()], { "bancos/db/loja.sql.zst": fakeZstdBytes(big) });
+    let calls = 0;
+    // o envio e a conferência de antes de extrair veem o disco livre; durante a abertura, ele já está quase cheio
+    svc = build({ spaceCheckBytes: 1000, statfs: async () => ({ bavail: calls++ < 2 ? 50 * 1024 ** 3 : 100 * 1024 * 1024, bsize: 1 }) });
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job.error?.code).toBe("no_space");
+    expect(job.error?.message).toMatch(/não cabe no espaço livre/);
+    expect(extracted).toEqual([["manifesto.json"], ["bancos/db/loja.sql.zst"]]);
+    expect(execs).toEqual([]);
+    expect(await files()).toEqual([]);
+  });
+
+  it(".zst estragado (o zstd não abre): backup inválido, o banco não é tocado", async () => {
+    archive([pgItem()], { "bancos/db/loja.sql.zst": Buffer.from(PG_SQL) });
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job.error?.code).toBe("invalid_backup");
+    expect(job.error?.message).toMatch(/Não foi possível abrir o dump de dentro do backup \(o zstd falhou \(código 1\): zstd: loja\.sql\.zst: unsupported format\)/);
+    expect(job.error?.message).not.toContain(dataDir);
+    expect(execs).toEqual([]);
+    expect(await files()).toEqual([]);
+  });
+
+  it("compressão desconhecida (backup de um painel mais novo): recusada já na conferência e na restauração", async () => {
+    archive([{ ...pgItem(), compression: "xz" }], { "bancos/db/loja.sql.zst": fakeZstdBytes(PG_SQL) });
+    const up = await upload(SEVEN_Z);
+    await expect(svc.check("p1", up.uploadId, { service: "db" })).rejects.toMatchObject({ code: "unsupported_backup", message: expect.stringMatching(/^Este backup usa uma compressão.*atualize o painel.*Nada foi alterado\.$/) });
+    const plan = await svc.plan("p1", startReq(up.uploadId, { database: "loja" }));
+    const job = await svc.begin(plan, "admin");
+    await svc.settled();
+    expect(svc.job("p1", job.id).error?.code).toBe("unsupported_backup");
+    expect(execs).toEqual([]);
+  });
+
+  it("backup antigo (dump .sql puro, manifesto sem compression) continua restaurando sem passar pelo zstd", async () => {
+    const log = `${process.env.PAAS_ZSTD_BIN}.log`;
+    const before = existsSync(log) ? (await readFile(log, "utf8")).split("\n").length : 0;
+    archive([{ type: "database", service: "db", engine: "postgres", databases: [{ name: "loja", file: "bancos/db/loja.sql" }] }], { "bancos/db/loja.sql": Buffer.from(PG_SQL) });
+    const { job } = await restoreWith(SEVEN_Z, { database: "loja" });
+    expect(job.status).toBe("success");
+    expect(execs[0]!.content.toString()).toBe(PG_SQL);
+    const after = existsSync(log) ? (await readFile(log, "utf8")).split("\n").length : 0;
+    expect(after).toBe(before);
   });
 });

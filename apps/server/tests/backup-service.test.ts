@@ -26,6 +26,7 @@ import type { NotificationEvent } from "../src/services/notification-service.js"
 import { RestoreReconciliation } from "../src/services/restore-reconciliation.js";
 import { removeDir } from "./helpers/tmp.js";
 import { databaseListOutput } from "./helpers/database-list.js";
+import { FAKE_ZSTD_HEADER, fakeZstdBytes } from "./helpers/fake-zstd.js";
 import { DATABASE_LIST_MARK } from "../src/services/backup-detect.js";
 import type { Readable } from "node:stream";
 import { execFile } from "node:child_process";
@@ -49,7 +50,7 @@ let onMeasure: (() => void) | null = null;
 
 /** "7-Zip" que guarda os arquivos num JSON (com a senha, para conferir). */
 class FakeArchiver implements Archiver {
-  calls: Array<{ op: string; password: string | null }> = [];
+  calls: Array<{ op: string; password: string | null; stored?: string[] }> = [];
   ok = true;
   /** Porcentagens que o "7-Zip" informa ao criar com acompanhamento. */
   percents = [0, 50, 100];
@@ -62,10 +63,16 @@ class FakeArchiver implements Archiver {
       for (const name of await readdir(p)) await this.collect(path.join(p, name), `${base}/${name}`, out);
     } else out[base] = (await readFile(p)).toString("base64");
   }
-  async create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number) => void }) {
-    this.calls.push({ op: "create", password: opts.password ?? null });
+  /** Porcentagens da etapa dos guardados (os dumps .zst), quando há guardados. */
+  storedPercents = [0, 100];
+  async create(archive: string, inputs: string[], opts: { password?: string | null; onProgress?: (percent: number, part?: "packed" | "stored") => void; stored?: string[] }) {
+    this.calls.push({ op: "create", password: opts.password ?? null, ...(opts.stored ? { stored: opts.stored } : {}) });
     for (const p of opts.onProgress ? this.percents : []) {
-      opts.onProgress!(p);
+      opts.onProgress!(p, "packed");
+      onMeasure?.();
+    }
+    for (const p of opts.onProgress && opts.stored?.length ? this.storedPercents : []) {
+      opts.onProgress!(p, "stored");
       onMeasure?.();
     }
     const files: Record<string, string> = {};
@@ -210,17 +217,21 @@ class FakeDocker implements BackupDocker {
   dumpChunks: number[] = [];
   /** Avanço do relógio do serviço a cada pedaço informado. */
   chunkMs = 0;
-  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: { onBytes?: (bytes: number) => void }) {
+  /** Pedidos de compressão recebidos em cada dump (o DockerCli de verdade passa a saída pelo zstd). */
+  compressed: Array<string | undefined> = [];
+  async execToFile(container: string, script: string, args: string[], outFile: string, opts?: { onBytes?: (bytes: number) => void; compress?: string }) {
     this.calls.push(`execToFile ${container} ${args.join(",")}`);
+    this.compressed.push(opts?.compress);
     if (this.failDump) throw new Error("pg_dump: conexão recusada");
     const content = `dump ${container} ${args.join(",")} ${script.includes("globals-only") ? "papeis" : "banco"}${this.dumpTag}`;
-    await writeFile(outFile, content);
+    // como o DockerCli: com compressão, o arquivo sai do zstd (o de mentira põe um cabeçalho na frente)
+    await writeFile(outFile, opts?.compress ? fakeZstdBytes(content) : content);
     for (const n of this.dumpChunks.length > 0 ? this.dumpChunks : [Buffer.byteLength(content)]) {
       now += this.chunkMs;
       opts?.onBytes?.(n);
       onMeasure?.();
     }
-    return { stderr: "" };
+    return { stderr: "", rawBytes: Buffer.byteLength(content) };
   }
   async execCapture(container: string, script: string, args: string[] = []): Promise<string> {
     this.calls.push(`execCapture ${container}`);
@@ -785,12 +796,36 @@ describe("backup de projeto", () => {
     expect(local.password).toBeNull();
     expect(Object.keys(local.files).sort()).toEqual([
       "LEIA-ME.txt",
-      "bancos/db/_papeis.sql",
-      "bancos/db/app.sql",
-      "bancos/db/postgres.sql",
+      "bancos/db/_papeis.sql.zst",
+      "bancos/db/app.sql.zst",
+      "bancos/db/postgres.sql.zst",
       "manifesto.json",
       "volumes/web__app_uploads.tar",
     ]);
+    // os dumps saem do container já comprimidos pelo zstd; o manifesto diz a compressão e o tamanho sem ela
+    expect(docker.compressed.every((c) => c === "zstd")).toBe(true);
+    expect(Buffer.from(local.files["bancos/db/app.sql.zst"]!, "base64").toString()).toBe(`${FAKE_ZSTD_HEADER}dump c-db app banco`);
+    const manifest = JSON.parse(Buffer.from(local.files["manifesto.json"]!, "base64").toString()) as { items: Array<Record<string, unknown>> };
+    expect(manifest.items.find((i) => i.type === "database")).toEqual({
+      type: "database",
+      service: "db",
+      engine: "postgres",
+      compression: "zstd",
+      globalsFile: "bancos/db/_papeis.sql.zst",
+      globalsRawBytes: Buffer.byteLength("dump c-db  papeis"),
+      databases: [
+        { name: "app", file: "bancos/db/app.sql.zst", rawBytes: Buffer.byteLength("dump c-db app banco") },
+        { name: "postgres", file: "bancos/db/postgres.sql.zst", rawBytes: Buffer.byteLength("dump c-db postgres banco") },
+      ],
+    });
+    // o volume (.tar) não leva compressão do painel; o 7-Zip só guarda os .zst (local e externo, os mesmos)
+    expect(manifest.items.find((i) => i.type === "mount")).not.toHaveProperty("compression");
+    // as duas compactações do backup (a da VPS e a externa cifrada); a do arquivo de conferência da senha não leva dumps
+    const creates = archiver.calls.filter((c) => c.op === "create" && c.stored);
+    expect(creates.map((c) => c.password)).toEqual([null, PW]);
+    for (const c of creates) {
+      expect(c.stored!.map((f) => f.split(`${path.sep}conteudo${path.sep}`)[1]).sort()).toEqual(["bancos/db/_papeis.sql.zst", "bancos/db/app.sql.zst", "bancos/db/postgres.sql.zst"]);
+    }
     const remote = JSON.parse(storage.objects.get(`TWS Panel Backups/loja/${r.fileName}`)!.toString()) as { password: string };
     expect(remote.password).toBe(PW);
     expect(docker.calls).toContain("execToFile c-db app");
@@ -978,8 +1013,8 @@ describe("backup de projeto", () => {
     };
     const dbs = manifest.items.find((i) => i.type === "database")!.databases!;
     expect(new Set(dbs.map((d) => d.file)).size).toBe(4);
-    for (const d of dbs) expect(conteudo(d.file)).toBe(`dump c-db ${d.name} banco`);
-    expect(dbs.map((d) => d.file)).toEqual(["bancos/db/a_b.sql", "bancos/db/a_b-2.sql", "bancos/db/a_b-3.sql", "bancos/db/A_B-4.sql"]);
+    for (const d of dbs) expect(conteudo(d.file)).toBe(`${FAKE_ZSTD_HEADER}dump c-db ${d.name} banco`);
+    expect(dbs.map((d) => d.file)).toEqual(["bancos/db/a_b.sql.zst", "bancos/db/a_b-2.sql.zst", "bancos/db/a_b-3.sql.zst", "bancos/db/A_B-4.sql.zst"]);
     const extras = manifest.items.filter((i) => i.type === "extra");
     expect(new Set(extras.map((e) => e.file)).size).toBe(2);
     for (const e of extras) expect(conteudo(e.file!)).toBe(`tar c-web ${e.destination}`);
@@ -4000,7 +4035,8 @@ describe("restauração do banco: cópia de segurança, parada no primeiro erro 
     expect(done.status).toBe("success");
     const root = path.join(dir, "backups", ".antes-da-restauracao", "loja");
     const [stamp] = await readdir(root);
-    expect(await readFile(path.join(root, stamp!, "bancos", "db", "app.sql"), "utf8")).toBe("dump c-db app banco ATUAL");
+    // a cópia de segurança também sai comprimida (o mesmo dump do backup)
+    expect(await readFile(path.join(root, stamp!, "bancos", "db", "app.sql.zst"), "utf8")).toBe(`${FAKE_ZSTD_HEADER}dump c-db app banco ATUAL`);
     expect(done.steps.map((s) => s.label)).toContain("Cópia de segurança do banco atual (antes de sobrescrever)");
     expect(done.steps.at(-1)!.label).toMatch(/fica na VPS por 7 dias/);
     // mais de 7 dias depois, a próxima restauração apaga a cópia velha
@@ -4770,7 +4806,7 @@ describe("backup só do banco de dados", () => {
     expect(r).toMatchObject({ status: "success", scope: "database", local: true, remote: "verified", remoteEncrypted: true });
     expect(r.fileName).toBe("2026-10-14_10-00-banco.7z");
     const local = await filesOf(await readFile(path.join(PASTA(), r.fileName!)));
-    expect(Object.keys(local).sort()).toEqual(["LEIA-ME.txt", "bancos/db/_papeis.sql", "bancos/db/app.sql", "bancos/db/postgres.sql", "manifesto.json"]);
+    expect(Object.keys(local).sort()).toEqual(["LEIA-ME.txt", "bancos/db/_papeis.sql.zst", "bancos/db/app.sql.zst", "bancos/db/postgres.sql.zst", "manifesto.json"]);
     const manifest = JSON.parse(decoded(local, "manifesto.json")) as { scope: string; items: Array<{ type: string }> };
     expect(manifest.scope).toBe("database");
     expect(manifest.items.map((i) => i.type)).toEqual(["database"]);
@@ -5168,13 +5204,20 @@ describe("progresso por bytes do backup em andamento", () => {
     await connect();
     const { id, snaps } = await watched();
     expect(phases(snaps)).toEqual(["dump", "compress", "upload", "verify"]);
-    // compactação: 0, 50% e 100% do tamanho das entradas, e de novo do zero para a cópia cifrada
+    // compactação em duas etapas, juntas pelo peso em bytes: a comprimida (0, 50% e 100%) leva a barra até a parte dela
+    // e a dos dumps .zst (0 e 100%) completa; de novo do zero para a cópia cifrada
+    const rec = await service.record(id);
+    const local = JSON.parse(await readFile(path.join(dir, "backups", "loja", rec.fileName!), "utf8")) as { files: Record<string, string> };
+    const zst = Object.entries(local.files)
+      .filter(([n]) => n.endsWith(".zst"))
+      .reduce((n, [, b64]) => n + Buffer.from(b64, "base64").length, 0);
     const compress = snaps.filter((s) => s.progress?.phase === "compress").map((s) => s.progress!);
-    expect(compress).toHaveLength(6);
-    expect(compress.map((p) => p.bytesDone / p.bytesTotal!)).toEqual([0, 0.5, 1, 0, 0.5, 1].map((f) => expect.closeTo(f, 2)));
+    expect(compress).toHaveLength(10);
+    const packed = (compress[0]!.bytesTotal! - zst) / compress[0]!.bytesTotal!;
+    expect(zst).toBeGreaterThan(0);
+    expect(compress.map((p) => p.bytesDone / p.bytesTotal!)).toEqual([0, packed / 2, packed, packed, 1, 0, packed / 2, packed, packed, 1].map((f) => expect.closeTo(f, 2)));
     expect(compress.every((p) => p.totalEstimated === false && p.bytesTotal! > 0)).toBe(true);
     // envio e conferência: o tamanho do arquivo enviado, exato
-    const rec = await service.record(id);
     const sent = storage.objects.get(`${BACKUP_ROOT_FOLDER}/loja/${rec.fileName}`)!.length;
     expect(snaps.find((s) => s.progress?.phase === "upload")!.progress).toMatchObject({ bytesDone: sent, bytesTotal: sent, totalEstimated: false });
     expect(snaps.find((s) => s.progress?.phase === "verify")!.progress).toMatchObject({ bytesDone: sent, bytesTotal: sent, totalEstimated: false });
@@ -5229,11 +5272,15 @@ describe("progresso por bytes do backup em andamento", () => {
     };
   }
 
-  /** Arquivos do .7z (dublê) com o tamanho de cada um, sem o manifesto e o LEIA-ME (que o serviço escreve, não copia). */
+  /**
+   * Arquivos do .7z (dublê) com o tamanho de cada um, sem o manifesto e o LEIA-ME (que o serviço escreve, não copia).
+   * Os dumps .zst contam SEM a compressão (o progresso do dump conta os bytes que saíram do banco).
+   */
   async function copiedBytes(file: string): Promise<{ total: number; names: string[] }> {
     const raw = JSON.parse(await readFile(file, "utf8")) as { files: Record<string, string> };
     const names = Object.keys(raw.files).filter((n) => n !== "manifesto.json" && n !== "LEIA-ME.txt");
-    return { total: names.reduce((sum, n) => sum + Buffer.from(raw.files[n]!, "base64").length, 0), names };
+    const size = (n: string) => Buffer.from(raw.files[n]!, "base64").length - (n.endsWith(".zst") ? FAKE_ZSTD_HEADER.length : 0);
+    return { total: names.reduce((sum, n) => sum + size(n), 0), names };
   }
 
   const dumpOf = (samples: BackupProgressSample[]) => samples.filter((x) => x.phase === "dump");
@@ -5292,12 +5339,26 @@ describe("progresso por bytes do backup em andamento", () => {
 
   it("compactação: a porcentagem que volta (o 7-Zip reescrevendo) nunca faz a barra voltar", async () => {
     archiver.percents = [0, 60, 40, 100];
+    archiver.storedPercents = [0, 70, 30, 100];
     const rec = recordingCompute();
     service = build({ progress: { intervalMs: 0, compute: rec.compute } });
     await backup();
     const compress = rec.samples.filter((x) => x.phase === "compress");
     const fractions = compress.map((x) => x.bytesDone / x.bytesTotal!);
-    expect(fractions).toEqual([0, 0, 0.6, 0.6, 1].map((f) => expect.closeTo(f, 2)));
+    for (let i = 1; i < fractions.length; i++) expect(fractions[i]).toBeGreaterThanOrEqual(fractions[i - 1]!);
+    expect(fractions[0]).toBe(0);
+    expect(fractions.at(-1)).toBeCloseTo(1, 5);
+  });
+
+  it("compactação sem dumps (só volumes): uma etapa só, que vai de 0 a 100% do total", async () => {
+    const rec = recordingCompute();
+    service = build({ progress: { intervalMs: 0, compute: rec.compute } });
+    await service.updateTarget(projectTargetId("p1"), { choices: { "db:db": false } }, "admin");
+    const r = await backup();
+    expect(r.status).toBe("success");
+    expect(archiver.calls.filter((c) => c.op === "create").every((c) => c.stored === undefined)).toBe(true);
+    const fractions = rec.samples.filter((x) => x.phase === "compress").map((x) => x.bytesDone / x.bytesTotal!);
+    expect(fractions).toEqual([0, 0, 0.5, 1].map((f) => expect.closeTo(f, 2)));
   });
 
   it("no máximo uma atualização a cada 500 ms (relógio do serviço; temporizadores falsos, nada depende do relógio real)", async () => {
@@ -5597,7 +5658,7 @@ describe("escolher os bancos de cada servidor", () => {
       expect(dumpedDatabases()).toEqual(["app"]);
       expect(r.steps.map((s) => s.label)).toContain("Fora deste backup, por escolha: db/dados_publicos");
       const files = await filesOf(r.fileName!);
-      expect(Object.keys(files).filter((f) => f.startsWith("bancos/")).sort()).toEqual(["bancos/db/_papeis.sql", "bancos/db/app.sql"]);
+      expect(Object.keys(files).filter((f) => f.startsWith("bancos/")).sort()).toEqual(["bancos/db/_papeis.sql.zst", "bancos/db/app.sql.zst"]);
       const manifest = JSON.parse(decoded(files, "manifesto.json")) as { excludedDatabases: unknown; items: Array<{ databases?: Array<{ name: string }> }> };
       expect(manifest.excludedDatabases).toEqual([{ service: "db", names: ["dados_publicos"] }]);
       expect(manifest.items[0]!.databases!.map((d) => d.name)).toEqual(["app"]);
@@ -5840,7 +5901,7 @@ describe("escolher os bancos de cada servidor", () => {
       expect(docker.calls.filter((c) => c.startsWith("execToFile c-db"))).toEqual(["execToFile c-db loja"]);
       const files = await filesOf(r.fileName!);
       const manifest = JSON.parse(decoded(files, "manifesto.json")) as { items: Array<{ databaseNames?: string[]; file?: string }> };
-      expect(manifest.items[0]).toMatchObject({ databaseNames: ["loja"], file: "bancos/db.sql" });
+      expect(manifest.items[0]).toMatchObject({ databaseNames: ["loja"], file: "bancos/db.sql.zst", compression: "zstd", rawBytes: Buffer.byteLength("dump c-db loja banco") });
       expect(decoded(files, "LEIA-ME.txt")).toMatch(/Bancos: loja\./);
     });
 
