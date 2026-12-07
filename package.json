@@ -39,7 +39,7 @@
     "@types/node": "^22.20.7",
     "@vitest/coverage-v8": "^4.1.12",
     "imapflow": "^2.12.2",
-    "nodemailer": "^10.6.1",
+    "nodemailer": "^10.6.2",
     "tsx": "^4.23.15",
     "vite": "^6.4.6",
     "vitest": "^4.1.12"
