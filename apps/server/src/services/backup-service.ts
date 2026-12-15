@@ -2102,7 +2102,7 @@ export class BackupService {
     if (!run || found.status !== "running") {
       throw httpError(409, "backup_not_running", `Este backup já terminou (${found.status === "cancelled" ? "cancelado" : found.status === "failed" ? "falhou" : "concluído"}). Nada foi alterado.`);
     }
-    if (run.cancel) return BackupService.withScope(found); // já pedido: o mesmo resultado, sem repetir
+    if (run.cancel) return structuredClone(BackupService.withScope(found)); // já pedido: o mesmo resultado, sem repetir
     if (run.pastReturn) {
       throw httpError(409, "cancel_too_late", "O backup já está no fim (apagando as cópias externas antigas): não dá mais para cancelar. Ele termina sozinho em instantes.");
     }
@@ -2114,7 +2114,10 @@ export class BackupService {
     run.abort.abort();
     // Grava o pedido já: se o painel reiniciar antes de o backup parar, a subida fecha o registro como cancelado
     // (e não como "o painel reiniciou").
-    const answer = BackupService.withScope(found);
+    // A resposta é uma CÓPIA do registro neste instante ("rodando", com o pedido de cancelamento): o registro em
+    // memória continua mudando, e com o disco lento o backup podia parar durante a gravação abaixo, fazendo a
+    // resposta sair já "cancelado" (a tela e o contrato da rota esperam "rodando" + cancel; o fim chega pelo GET).
+    const answer = structuredClone(BackupService.withScope(found));
     await this.persistQuiet({ history: true });
     return answer;
   }
