@@ -66,6 +66,7 @@
     "A prioridade compose > tudo é intencional (ver docs/projects-analysis.md, perfil 'trader'): mesmo que o projeto tenha package.json com build E Dockerfile, um compose.yml presente sempre vence — o painel nunca tenta 'adivinhar' ao redor de um compose existente.",
     "detectStaticOutput() e a detecção do Next usam o mesmo leitor de texto (next-config.ts): cobre next.config.{js,mjs,cjs,ts,mts}, ignora comentários e não executa o arquivo; não cobre configuração dentro do package.json.",
     "03/10/2026 — entrada HTTP com network_mode (estrutura da vitrine): guessProxyTarget escolhe o caddy (imagem de proxy) e, como ele usa network_mode: service:ledger, a entrada vira ledger na porta em que o caddy escuta (80). A tela explica isso a partir de detection.services ('o caddy atende dentro do ledger, por isso a entrada é ledger:80').",
-    "24/10/2026 — antes desta data um Next.js com servidor sem Dockerfile caía no fallback 'assume dist/' (static-node), que publicava uma pasta que não existe e falhava no build; agora vira node-server."
+    "24/10/2026 — antes desta data um Next.js com servidor sem Dockerfile caía no fallback 'assume dist/' (static-node), que publicava uma pasta que não existe e falhava no build; agora vira node-server.",
+    "O tipo static-node é construído num container Node sem root; o packageManager detectado aqui decide o gerenciador do build (pnpm/yarn pelo corepack, com links numa pasta de /tmp). Ver conceito-build-estatico.json."
   ]
 }

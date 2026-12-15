@@ -169,6 +169,10 @@ Só isso. O painel copia os arquivos para um servidor web (nginx) **sem arquivos
 O que o painel faz: roda `npm install` e `npm run build` num container Node 22 e publica a pasta `dist/`.
 O gerenciador vem do campo `packageManager` do `package.json`; sem ele, do arquivo de trava
 (`pnpm-lock.yaml`, `yarn.lock`), e por último é o `npm`.
+Com pnpm ou yarn, o build pega o gerenciador pelo corepack, na versão do `packageManager` (por exemplo
+`"packageManager": "pnpm@10.34.7"`); sem esse campo, vale a padrão do corepack (no pnpm, a mais recente; no yarn,
+a 1.x). Para construir com a mesma versão do seu computador, preencha o campo. O corepack baixa o gerenciador do
+registro do npm a cada build; se não conseguir, o log do deploy diz por quê.
 
 Cuidados:
 

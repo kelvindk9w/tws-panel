@@ -309,6 +309,11 @@
       "arquivo": "conceito-next-servidor.json"
     },
     {
+      "id": "conceito-build-estatico",
+      "titulo": "Build do site estático (static-node): container Node sem root, pnpm/yarn pelo corepack",
+      "arquivo": "conceito-build-estatico.json"
+    },
+    {
       "id": "conceito-guardrails",
       "titulo": "Guardrails de deploy",
       "arquivo": "conceito-guardrails.json"
