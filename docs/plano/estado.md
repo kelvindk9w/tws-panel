@@ -121,6 +121,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 | `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
 | Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | integrada na `dev` em 2026-12-02 (aprovada em `79fe8e6f`; merge `478637e9`); fora da `sandbox` e da `main` |
 | A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | integrada na `dev` em 2026-12-02 (aprovada em `bd09c09f`; merge `2b875d0b`); fora da `sandbox` e da `main` |
+| Deploy de site estático (static-node) com pnpm ou yarn falha na produção com `EACCES ... symlink ... /usr/local/bin/pnpm`: `deployStatic` (`packages/deploy/src/engine.ts`) roda `corepack enable` num `docker run --user` sem root. Atinge todo site estático com pnpm/yarn desde o primeiro lançamento; ainda igual na `dev`. Validar na sandbox junto com o resto antes do lançamento | `fix/build-estatico-corepack` | despachada em 2026-12-14 |
 
 ### Fila depois (ainda não despachada)
 
@@ -305,6 +306,11 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - `fix/email-cabecalho-remetente` (lacuna d): integrada na `dev` em 2026-12-02 (aprovada em `46877e3e`, ciclo 2; merge `2092c523dfd91d16f024140eaabd05a5e3fed8d9`); o servidor de e-mail passa a exigir que o remetente da mensagem seja a própria caixa.
 - Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
   `fix/banco-copy-programa` e um registro final no threat model.
+
+### Sites estáticos: cabeçalhos de segurança e 404 (2026-12-14, sem tarefa ainda)
+
+- Sites estáticos publicados pelo painel saem sem cabeçalhos de segurança (CSP, HSTS, X-Frame-Options etc.), e caminho inexistente mostra a 404 genérica do nginx, não a `404.html` do site.
+- Proposta a decidir com o Kelvin: cabeçalhos seguros por padrão e campo de CSP por site.
 
 ### Pendências do Kelvin
 
