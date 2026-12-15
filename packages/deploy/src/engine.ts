@@ -1024,6 +1024,9 @@ export class DeployEngine {
     // vêm do corepack por links numa pasta de /tmp (ver static-build.ts).
     const uid = process.getuid?.() ?? 0;
     const gid = process.getgid?.() ?? 0;
+    // de onde vem a versão do pnpm/yarn (antes do arquivo de variáveis: nada entre gravá-lo e o try que o apaga)
+    const versionNote = packageManagerVersionNote(await readRegularFileLimited(path.join(src, "package.json"), PACKAGE_JSON_MAX_BYTES), pm);
+    if (versionNote) onLog(versionNote);
     // Variáveis marcadas como "de build": por um arquivo de ambiente 0600 fora do código (nada no argv),
     // apagado ao fim. As demais Variáveis (segredos) não chegam ao build estático.
     const { vars, skipped } = selectBuildVars(buildEnv);
@@ -1037,8 +1040,6 @@ export class DeployEngine {
       onLog("Nenhuma variável marcada como \"de build\": o site é construído sem variáveis do projeto (as Variáveis não vão ao build estático).\n");
     }
     for (const s of skipped) onLog(`Variável de build ${s.name} ignorada (${s.reason}).\n`);
-    const versionNote = packageManagerVersionNote(await readRegularFileLimited(path.join(src, "package.json"), PACKAGE_JSON_MAX_BYTES), pm);
-    if (versionNote) onLog(versionNote);
     const tail = new TailBuffer();
     let code: number;
     try {
