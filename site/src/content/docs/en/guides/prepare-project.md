@@ -172,6 +172,10 @@ That is all. The panel copies the files to a web server (nginx) **without hidden
 What the panel does: runs `npm install` and `npm run build` in a Node 22 container and publishes the `dist/`
 folder. The package manager comes from the `packageManager` field of `package.json`; without it, from the lock
 file (`pnpm-lock.yaml`, `yarn.lock`), and last it is `npm`.
+With pnpm or yarn, the build gets the manager through corepack, in the version set by `packageManager` (for
+example `"packageManager": "pnpm@10.34.7"`); without that field it uses corepack's default (for pnpm, the latest
+release; for yarn, 1.x). To build with the same version as your computer, fill in the field. Corepack downloads the
+manager from the npm registry on each build; if it cannot, the deploy log says why.
 
 Things to watch:
 

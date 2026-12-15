@@ -87,8 +87,9 @@ import { composeEnv, loadCanonicalCompose } from "./compose-config.js";
 import { HARD_RULES, checkComposeModel, resolveRealPath } from "./compose-model.js";
 import { waitHealthy } from "./health-check.js";
 import { NEXT_DEFAULT_PORT } from "./detect.js";
-import { inspectNextApp } from "./next-app.js";
+import { PACKAGE_JSON_MAX_BYTES, inspectNextApp } from "./next-app.js";
 import { TailBuffer, explainBuildFailure, prepareNextBuild } from "./next-build.js";
+import { explainStaticBuildFailure, packageManagerVersionNote, staticBuildRunArgs } from "./static-build.js";
 import { BUILDX_MISSING_MESSAGE, BUILDX_UNUSABLE_MESSAGE, buildkitEnv, buildxHintFromOutput, checkBuildx, composeHasBuild } from "./buildx.js";
 
 export interface EngineContext extends IngestContext {
@@ -1017,18 +1018,15 @@ export class DeployEngine {
   private async deployStatic(project: Project, src: string, onLog: LogFn, buildEnv: Record<string, string> = {}, allProjects?: Project[]): Promise<string> {
     const outputDir = project.detection?.outputDir ?? "dist";
     const pm = project.detection?.packageManager ?? "npm";
-    const installCmd =
-      pm === "pnpm"
-        ? "corepack enable && pnpm install"
-        : pm === "yarn"
-          ? "corepack enable && yarn install"
-          : "npm install";
-    const buildCmd = pm === "npm" ? "npm run build" : `${pm} build`;
 
     // --user: roda com o uid/gid do host para que os artefatos de build (dist/,
-    // node_modules) não fiquem pertencentes a root no bind mount.
+    // node_modules) não fiquem pertencentes a root no bind mount. Sem root, o pnpm e o yarn
+    // vêm do corepack por links numa pasta de /tmp (ver static-build.ts).
     const uid = process.getuid?.() ?? 0;
     const gid = process.getgid?.() ?? 0;
+    // de onde vem a versão do pnpm/yarn (antes do arquivo de variáveis: nada entre gravá-lo e o try que o apaga)
+    const versionNote = packageManagerVersionNote(await readRegularFileLimited(path.join(src, "package.json"), PACKAGE_JSON_MAX_BYTES), pm);
+    if (versionNote) onLog(versionNote);
     // Variáveis marcadas como "de build": por um arquivo de ambiente 0600 fora do código (nada no argv),
     // apagado ao fim. As demais Variáveis (segredos) não chegam ao build estático.
     const { vars, skipped } = selectBuildVars(buildEnv);
@@ -1042,36 +1040,37 @@ export class DeployEngine {
       onLog("Nenhuma variável marcada como \"de build\": o site é construído sem variáveis do projeto (as Variáveis não vão ao build estático).\n");
     }
     for (const s of skipped) onLog(`Variável de build ${s.name} ignorada (${s.reason}).\n`);
+    const tail = new TailBuffer();
     let code: number;
     try {
       code = await runStream(
         "docker",
-        [
-          "run",
-          "--rm",
-          "--name",
-          `paas-build-${project.slug}`,
-          "--user",
-          `${uid}:${gid}`,
-          "-e",
-          "HOME=/tmp",
-          ...(names.length > 0 ? ["--env-file", buildEnvFile] : []),
-          ...dockerLogArgs(),
-          "-v",
-          `${src}:/app`,
-          "-w",
-          "/app",
-          this.ctx.nodeImage,
-          "sh",
-          "-c",
-          `${installCmd} && ${buildCmd}`,
-        ],
-        onLog,
+        staticBuildRunArgs({
+          pm,
+          name: `paas-build-${project.slug}`,
+          uid,
+          gid,
+          envFile: names.length > 0 ? buildEnvFile : null,
+          logArgs: dockerLogArgs(),
+          src,
+          image: this.ctx.nodeImage,
+        }),
+        (chunk) => {
+          tail.push(chunk);
+          onLog(chunk);
+        },
       );
     } finally {
       await rm(buildEnvFile, { force: true });
     }
-    if (code !== 0) throw new Error(`build estático falhou (exit ${code}).`);
+    if (code !== 0) {
+      const why = explainStaticBuildFailure(tail.toString(), pm);
+      if (why) {
+        onLog(`\n✖ ${why}\n`);
+        throw new Error(`build estático falhou: ${why}`);
+      }
+      throw new Error(`build estático falhou (exit ${code}).`);
+    }
 
     // O nginx não monta a pasta do build direto (poderia ser um link para o
     // host, achado M8): serve uma cópia criada pelo painel, fora do src.

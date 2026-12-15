@@ -1,0 +1,61 @@
+{
+  "id": "conceito-build-estatico",
+  "titulo": "Build do site estático (tipo static-node): container Node sem root, gerenciador pelo corepack",
+  "resumo": "Como o deploy constrói um site estático com Node (Next.js com output: \"export\", Vite, qualquer package.json com build): um container descartável na imagem fixada NODE_BUILD_IMAGE (node:22 por digest, packages/core/src/images.ts), com o uid/gid do host, o código montado em /app e HOME=/tmp. O pnpm e o yarn vêm do corepack por links numa pasta de /tmp posta no começo do PATH; o npm é o da imagem. A saída é copiada para a pasta de publicação e servida pelo nginx (serveStaticDir).",
+  "arquivoFonte": "packages/deploy/src/static-build.ts",
+  "tipo": "utilitario",
+  "api": [
+    {
+      "simbolo": "staticBuildRunArgs",
+      "assinatura": "({ pm, name, uid, gid, envFile, logArgs, src, image }) => string[]",
+      "descricao": "O argv do `docker run --rm` do build: --name paas-build-<slug>, --user <uid>:<gid>, as variáveis fixas do painel (staticBuildEnv), --env-file com as variáveis \"de build\" (arquivo 0600 fora do código, só o caminho no argv), limite de log, -v <src>:/app, -w /app, a imagem e `sh -c <staticBuildScript>`. Usado por DeployEngine.deployStatic (packages/deploy/src/engine.ts)."
+    },
+    {
+      "simbolo": "staticBuildScript",
+      "assinatura": "(pm) => string",
+      "descricao": "npm: `npm install && npm run build` (como sempre). pnpm/yarn: `mkdir -p /tmp/.paas-corepack/bin && corepack enable --install-directory /tmp/.paas-corepack/bin <pm>`, PATH com essa pasta na frente, `<pm> --version` (é aqui que o corepack baixa a versão), depois `<pm> install && <pm> build`. Uma falha no enable ou no --version escreve o marcador PM_PREPARE_FAILED_MARK e sai antes da instalação."
+    },
+    {
+      "simbolo": "staticBuildEnv",
+      "assinatura": "(pm) => string[]",
+      "descricao": "HOME=/tmp sempre; com pnpm/yarn também COREPACK_HOME=/tmp/.paas-corepack/home, COREPACK_ENABLE_DOWNLOAD_PROMPT=0 (sem a pergunta antes de baixar) e COREPACK_ENABLE_AUTO_PIN=0 (o corepack não grava packageManager no package.json do projeto)."
+    },
+    {
+      "simbolo": "packageManagerVersionNote",
+      "assinatura": "(manifest: string | undefined, pm) => string",
+      "descricao": "Linha do log antes do build dizendo de onde vem a versão: a do campo packageManager (sem o hash, avisando que o hash é conferido), a padrão do corepack quando o campo falta (no pnpm a mais recente publicada, no yarn a 1.x clássica; com a dica de fixar), aviso quando o campo pede outro gerenciador ou está fora do formato <pm>@<versão> (o valor fora do formato não é ecoado). O package.json é lido com readRegularFileLimited (sem seguir link, até 1 MB)."
+    },
+    {
+      "simbolo": "explainStaticBuildFailure",
+      "assinatura": "(output, pm) => string | null",
+      "descricao": "Só quando a saída tem o marcador da preparação: explica em português sem rede/DNS para registry.npmjs.org, packageManager de outro gerenciador, hash do packageManager que não bate, assinatura que o corepack não reconhece (chaves do registro do npm mais novas que as dele) ou outro erro (versão inexistente). O deploy escreve `✖ <explicação>` no log e falha com `build estático falhou: <explicação>`; sem o marcador, o erro continua `build estático falhou (exit N).`"
+    }
+  ],
+  "comportamento": [
+    "POR QUE SEM ROOT: o container roda com o uid/gid do processo do painel (--user) para dist/ e node_modules no bind mount não ficarem de root. A imagem node:22 tem /usr/local/bin de root.",
+    "O DEFEITO CORRIGIDO (14/12/2026): até então o script era `corepack enable && pnpm install` (ou yarn). O `corepack enable` sem pasta cria os links de TODOS os gerenciadores em /usr/local/bin e falhava sem root com `Internal Error: EACCES: permission denied, symlink '../lib/node_modules/corepack/dist/pnpm.js' -> '/usr/local/bin/pnpm'` (EnableCommand.generatePosixLink), seguido de `build estático falhou (exit 1)`. Atingia todo site estático com pnpm ou yarn (inclusive yarn, porque o enable começa pelo pnpm).",
+    "A CORREÇÃO: `corepack enable --install-directory /tmp/.paas-corepack/bin <pm>` (opção documentada no README do corepack: 'Add the shims to the specified location') e essa pasta no começo do PATH. Os links ficam numa pasta gravável e valem também para scripts do projeto que chamam o gerenciador de novo (\"build\": \"pnpm run gerar\"); o yarn 1.22 que vem na imagem (/usr/local/bin/yarn) fica atrás do link do corepack, que respeita o packageManager (yarn berry incluso). Nada é gravado fora de /app e /tmp.",
+    "VERSÃO DO GERENCIADOR: a do campo packageManager do package.json (o corepack baixa do registro do npm e confere o hash quando há `+sha...`). Sem o campo, vale a padrão do corepack (README: 'known good release'; com COREPACK_DEFAULT_TO_LATEST ligado, que é o padrão, a mais recente publicada — conferido: pnpm 12.x em 14/12/2026; no yarn, 1.22.x). O painel não deduz a versão do lockfile (não adivinha): diz no log de onde ela veio e como fixá-la. É o mesmo critério do node-server (conceito-next-servidor.json), que roda `corepack enable` como root no Dockerfile gerado.",
+    "INSTALAÇÃO: a mesma de antes desta correção — `pnpm install`/`yarn install` sem forçar o lockfile congelado (o container não tem CI=true, então o pnpm não liga o --frozen-lockfile sozinho); o lockfile do projeto é usado como está. npm: `npm install`. (O node-server instala congelado; o estático nunca instalou.)",
+    "COREPACK DA IMAGEM: node:22 fixado = Node 22.23.4 com corepack 0.36.0. As chaves de assinatura do registro do npm trocadas em 2025 entraram no corepack 0.31.0 ('update npm registry keys', CHANGELOG do corepack); versões antigas do corepack falhavam com 'Cannot find matching keyid'. Esta imagem não tem o problema; se uma imagem futura tiver, explainStaticBuildFailure explica no log.",
+    "SEM REDE: o `<pm> --version` falha ao baixar (`Error when performing the request to https://registry.npmjs.org/...`, getaddrinfo) e o log mostra a explicação em português antes de qualquer instalação. O cache do corepack fica no container descartável: cada build baixa o gerenciador de novo (alguns MB).",
+    "VARIÁVEIS: as fixas do painel vão por -e (só nomes e valores do painel); as marcadas \"de build\" seguem pelo arquivo 0600 fora do código (--env-file), apagado ao fim, nunca no argv."
+  ],
+  "usadoPor": [
+    {
+      "referencia": "POST /api/projects/:id/deploy (pipeline static-node, etapa 3)",
+      "arquivo": "packages/deploy/src/engine.ts",
+      "doc": "projetos/deploy.json"
+    }
+  ],
+  "testes": [
+    "packages/deploy/tests/static-build.test.ts",
+    "packages/deploy/tests/engine-build-estatico.test.ts",
+    "packages/deploy/tests/engine-build-vars.test.ts",
+    "packages/deploy/tests/static-build.docker-real.test.ts"
+  ],
+  "validacoesComDockerReal": [
+    "packages/deploy/tests/static-build.docker-real.test.ts (PAAS_TEST_REAL_DOCKER=1, roda no CI): na imagem fixada, com --user não-root e o argv de staticBuildRunArgs, constrói projetos mínimos com pnpm-lock.yaml (packageManager pnpm@10), yarn.lock clássico (sem packageManager), yarn.lock berry (packageManager yarn@4) e package-lock.json; confere a saída, o dono (uid do host), o lockfile e o package.json intactos. Mostra também que o comando antigo falha com EACCES e que, sem rede, a explicação aparece.",
+    "Conferido à mão em 14/12/2026 (fora da suíte): Next.js 15 com output: \"export\" e pnpm 10 sem root (saída em out/ do uid do host) e pnpm sem packageManager (corepack escolheu a mais recente) com lockfile v9 intacto."
+  ]
+}
