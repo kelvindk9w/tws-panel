@@ -44,6 +44,7 @@ import {
   PAAS_MAILTEST_ADMIN_NETWORK,
   PAAS_NETWORK,
   PAAS_PANEL_NETWORK,
+  PAAS_WEBMAIL_PROXY_NETWORK,
   PANEL_IMAGE_REPOSITORIES,
   type DomainDnsState,
   type DomainHttpsStatus,
@@ -1186,7 +1187,7 @@ export class DeployEngine {
       // a rede de e-mail do projeto (a dele, ou a do Mailpit com a caixa de teste ligada) é a única `paas-mail*` que o
       // override liga; a paas-mail (agora só do Stalwart), a do webmail e a de qualquer outro projeto são do painel
       mailNetwork,
-      restrictedNetworks: [PAAS_NETWORK, PAAS_PANEL_NETWORK, PAAS_MAIL_ADMIN_NETWORK, PAAS_MAILTEST_ADMIN_NETWORK, PAAS_MAIL_NETWORK, PAAS_MAIL_WEBMAIL_NETWORK],
+      restrictedNetworks: [PAAS_NETWORK, PAAS_PANEL_NETWORK, PAAS_MAIL_ADMIN_NETWORK, PAAS_MAILTEST_ADMIN_NETWORK, PAAS_MAIL_NETWORK, PAAS_MAIL_WEBMAIL_NETWORK, PAAS_WEBMAIL_PROXY_NETWORK],
       // os hosts que o Stalwart responde na rede de e-mail: nome de serviço de projeto nenhum pode repeti-los
       ...(mailServices.length > 0 ? { mailAliases: await this.requiredMailHosts() } : {}),
     });

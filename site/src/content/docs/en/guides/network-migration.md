@@ -17,10 +17,11 @@ receive the version with separated networks. A new installation does not need th
 |---|---|
 | `paas-net` | Caddy (`paas-caddy`) only. **The panel, Stalwart, webmail and the projects' web services leave it.** |
 | `paas-proxy-<slug>` | One per project that receives traffic: Caddy and **that** project's web service (own `/26` subnet; not internal, because a single-container app reaches the internet through it). |
-| `paas-panel` | Only Caddy and the panel (`tws-panel`); webmail too, so Caddy can reach it. |
+| `paas-panel` | Only Caddy and the panel (`tws-panel`). |
 | `paas-mail-admin` | Only the panel and Stalwart (`paas-stalwart`): the email administration. |
 | `paas-mail` | Only Stalwart (internet egress and published ports). |
 | `paas-mailweb` | Only webmail and Stalwart (internal). |
+| `paas-mailfront` | Only Caddy and webmail (internal): a compromised webmail cannot reach the panel. |
 | `paas-mail-<slug>` | One per project with email: Stalwart and the services of **that** project (internal, its own `/26` subnet). |
 
 > **Per-project email network.** Before, the services of every project with email shared `paas-mail`: one project's php-fpm, nginx and workers were reachable from another project's containers. Now each project has its own (`paas-mail-<slug>`), and Stalwart is on all of them with the same names (`paas-stalwart` and `mail.<domain>`), so the projects' `SMTP_HOST` **does not change**. Subnets come from a range reserved by the panel (`10.213.0.0/16`, one `/26` block per project); if your VPS already uses that range, set another one in `.env` with `PAAS_MAIL_SUBNET_POOL=172.30.0.0/16` (private range, `/26` or larger) before updating. A project with slug `admin` gets `paas-mail--admin` (so it never takes `paas-mail-admin`).
@@ -181,7 +182,7 @@ override.
 | Log: "não consegui passar o projeto X para a rede de e-mail dele" (could not move project X to its email network) | That project stays on `paas-mail` with working email; the next round tries again. | Wait for the next round or deploy project X (the deploy already starts it on its own network). |
 | Log: "o servidor de e-mail não entrou numa rede de projeto agora" (the mail server did not join a project network now) | Stalwart is off that project's network: the project has no SMTP until the next round. | `sudo docker network connect --alias paas-stalwart --alias mail.<domain> paas-mail-<slug> paas-stalwart` (repeat `--alias` for each domain and the mail server's hostname). |
 | Log: "a faixa das redes de e-mail (…) está cheia" (the email network range is full) or the new network collides with a VPS network | The project's deploy stops before touching what is live. | Set another private range in `.env` (`PAAS_MAIL_SUBNET_POOL=172.30.0.0/16`) and run `sudo docker compose up -d`. |
-| Log: "o webmail não mudou de rede agora" (webmail did not change network now) | Webmail stays on the old network. | `sudo docker network connect paas-panel paas-webmail` and `sudo docker network connect paas-mailweb paas-webmail`; then `sudo docker network disconnect paas-net paas-webmail`. |
+| Log: "o webmail não mudou de rede agora" (webmail did not change network now) | Webmail stays on the old network. | `sudo docker network connect paas-mailfront paas-caddy`, `sudo docker network connect paas-mailfront paas-webmail` and `sudo docker network connect paas-mailweb paas-webmail`; then `sudo docker network disconnect paas-net paas-webmail` and `sudo docker network disconnect paas-panel paas-webmail`. |
 | Log: "não consegui passar o projeto X para a rede dele" (could not move project X to its network) | That project stays on `paas-net`, up; the next round (every 10 minutes) tries again. | Wait for the next round or deploy project X. |
 | Log: "o proxy (Caddy) não pôde entrar na rede … com o endereço fixo" (Caddy could not join … with the fixed address) | Caddy joined with another address (network created without the reservation): `PAAS_PROXY_IP` may change if Caddy is recreated. | No urgency; `PAAS_PROXY_SUBNET` stays stable. |
 | Log: "PAAS_PROXY_SUBNET_POOL=… foi descartada" (was discarded; or `PAAS_MAIL_SUBNET_POOL`) | The panel uses the default range. | Fix the value in `.env` (a private IPv4 range, `/26` or larger) and run `cd /opt/tws-panel && sudo docker compose up -d`. |
@@ -235,9 +236,9 @@ lists `tws-panel`, `paas-stalwart` and `paas-webmail` again; a project's SMTP an
 To go back to the new version later: `sudo git checkout <branch noted in step 0> && sudo git pull` and the step 1
 line. (While on a `checkout` of a hash, `git pull` does not work: that is expected.)
 
-The `paas-panel`, `paas-mail-admin`, `paas-mail`, `paas-mailweb` and `paas-mail-<slug>` networks can stay: the old
+The `paas-panel`, `paas-mail-admin`, `paas-mail`, `paas-mailweb`, `paas-mailfront` and `paas-mail-<slug>` networks can stay: the old
 version ignores them. To delete them later (only if they are empty): `sudo docker network rm paas-panel paas-mail-admin
-paas-mail paas-mailweb` and `sudo docker network rm $(sudo docker network ls -q --filter label=paas.mail.project)`.
+paas-mail paas-mailweb paas-mailfront` and `sudo docker network rm $(sudo docker network ls -q --filter label=paas.mail.project)`.
 The `paas-proxy-<slug>` networks only after reconnecting the projects to `paas-net`: `sudo docker network disconnect
 paas-proxy-<slug> paas-caddy` and `sudo docker network rm paas-proxy-<slug>`.
 

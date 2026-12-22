@@ -609,3 +609,22 @@ describe("CaddyManager.joinProxyNetwork — o Caddy na rede do proxy de cada pro
     await expect(manager().projectProxyNetworks()).resolves.toEqual(["paas-proxy-a", "paas-proxy-b"]);
   });
 });
+
+describe("CaddyManager — rede só dele com o webmail (paas-mailfront)", () => {
+  const webmail = { hosts: ["mail.example.com"], upstream: "paas-webmail:8000" };
+
+  it("com webmail: cria a rede interna e entra nela ANTES do reload", async () => {
+    responder = daemon({ running: true, mounts: NEW }, (a) => (a[0] === "network" && a[1] === "inspect" && a.at(-1) === "paas-mailfront" ? fail("no") : undefined));
+    await manager().apply(alvo, undefined, ["mail.example.com"], { webmail });
+    expect(calls).toContainEqual(["network", "create", "--internal", "--label", "paas.managed=true", "paas-mailfront"]);
+    const entra = calls.findIndex((a) => a[1] === "connect" && a[2] === "paas-mailfront" && a[3] === "paas-caddy");
+    expect(entra).toBeGreaterThan(-1);
+    expect(calls.findIndex(isReload)).toBeGreaterThan(entra);
+  });
+
+  it("sem webmail: não cria nem usa a rede", async () => {
+    responder = daemon({ running: true, mounts: NEW });
+    await manager().apply(alvo);
+    expect(JSON.stringify(calls)).not.toContain("paas-mailfront");
+  });
+});

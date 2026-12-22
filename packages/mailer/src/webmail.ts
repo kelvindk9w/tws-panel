@@ -33,6 +33,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import {
+  PAAS_CADDY_CONTAINER,
   PAAS_LABEL_MANAGED,
   PAAS_MAIL_NETWORK,
   PAAS_MAIL_WEBMAIL_NETWORK,
@@ -40,6 +41,7 @@ import {
   PAAS_PANEL_NETWORK,
   PAAS_STALWART_CONTAINER,
   PAAS_WEBMAIL_CONTAINER,
+  PAAS_WEBMAIL_PROXY_NETWORK,
   PAAS_WEBMAIL_VOLUME,
   dockerLogArgs,
   hasContainerLogLimits,
@@ -457,8 +459,10 @@ export interface WebmailManagerOptions {
   identities?: string;
   image?: string;
   containerName?: string;
-  /** Rede em que o Caddy alcança o webmail (padrão paas-panel — não a paas-net dos projetos). */
+  /** Rede em que o Caddy alcança o webmail (padrão paas-mailfront: só os dois, interna). */
   network?: string;
+  /** Container do Caddy (padrão paas-caddy): o webmail só sai da paas-panel antiga com ele na rede nova. */
+  proxyContainer?: string;
   /** Rede em que o webmail alcança o Stalwart (padrão paas-mailweb: só os dois, interna). */
   mailNetwork?: string;
   /** Container do servidor de e-mail (padrão paas-stalwart): o webmail só sai da paas-mail antiga com ele na rede nova. */
@@ -478,7 +482,7 @@ export class WebmailManager {
   constructor(private readonly opts: WebmailManagerOptions) {
     this.image = opts.image ?? ROUNDCUBE_IMAGE;
     this.containerName = opts.containerName ?? PAAS_WEBMAIL_CONTAINER;
-    this.network = opts.network ?? PAAS_PANEL_NETWORK;
+    this.network = opts.network ?? PAAS_WEBMAIL_PROXY_NETWORK;
     this.mailNetwork = opts.mailNetwork ?? PAAS_MAIL_WEBMAIL_NETWORK;
     this.dataVolume = opts.dataVolume ?? PAAS_WEBMAIL_VOLUME;
   }
@@ -486,8 +490,8 @@ export class WebmailManager {
   private async ensureNetwork(): Promise<void> {
     for (const name of [this.network, this.mailNetwork]) {
       if ((await run("docker", ["network", "inspect", name])).code === 0) continue;
-      // a do webmail com o Stalwart não tem saída: só os dois se falam nela
-      const internal = name === PAAS_MAIL_WEBMAIL_NETWORK ? ["--internal"] : [];
+      // as do webmail (com o Stalwart e com o Caddy) não têm saída: só os dois de cada uma se falam nela
+      const internal = name === PAAS_MAIL_WEBMAIL_NETWORK || name === PAAS_WEBMAIL_PROXY_NETWORK ? ["--internal"] : [];
       const create = await run("docker", ["network", "create", ...internal, "--label", `${PAAS_LABEL_MANAGED}=true`, name]);
       if (create.code !== 0) throw new Error(`falha ao criar a rede ${name}: ${create.stderr}`);
     }
@@ -504,11 +508,13 @@ export class WebmailManager {
   }
 
   /**
-   * O webmail fica em duas redes: a do Caddy (paas-panel) e a só dele com o
-   * Stalwart (paas-mailweb). Instalação antiga migra aqui, sem recriar o
-   * container: entra nas duas e sai da paas-net (A4) e da paas-mail (que era
-   * dividida com os projetos). Da paas-mail só sai quando o Stalwart já está
-   * na rede nova — senão o webmail perderia o IMAP até a próxima rodada.
+   * O webmail fica em duas redes: a só dele com o Caddy (paas-mailfront) e a
+   * só dele com o Stalwart (paas-mailweb). Instalação antiga migra aqui, sem
+   * recriar o container: entra nas duas e sai da paas-net (A4), da paas-panel
+   * (nela um webmail invadido alcançaria o painel) e da paas-mail (que era
+   * dividida com os projetos). Da paas-panel só sai com o Caddy já na rede
+   * nova, e da paas-mail, com o Stalwart: senão o webmail sairia do ar ou
+   * perderia o IMAP até a próxima rodada.
    */
   private async ensureNetworks(): Promise<void> {
     const current = await this.networkNames();
@@ -517,7 +523,8 @@ export class WebmailManager {
       const connect = await run("docker", ["network", "connect", name, this.containerName]);
       if (connect.code !== 0) throw new Error(`falha ao conectar ${this.containerName} à rede ${name}: ${connect.stderr.trim()}`);
     }
-    const legacy = [PAAS_NETWORK];
+    await this.joinProxy();
+    const legacy = [PAAS_NETWORK, ...(this.network === PAAS_PANEL_NETWORK ? [] : [PAAS_PANEL_NETWORK])];
     if (this.mailNetwork !== PAAS_MAIL_NETWORK && current.includes(PAAS_MAIL_NETWORK)) {
       const server = this.opts.mailServerContainer ?? PAAS_STALWART_CONTAINER;
       if ((await this.networkNames(server)).includes(this.mailNetwork)) legacy.push(PAAS_MAIL_NETWORK);
@@ -528,6 +535,20 @@ export class WebmailManager {
       if (out.code !== 0 && !/is not connected/i.test(out.stderr)) {
         throw new Error(`falha ao tirar ${this.containerName} da rede ${name}: ${out.stderr.trim()}`);
       }
+    }
+  }
+
+  /**
+   * Põe o Caddy na rede dele com o webmail. Sem o container do Caddy não há o
+   * que ligar: o apply() dele entra na rede quando subir. Outra falha é erro,
+   * e o webmail segue nas redes em que estava.
+   */
+  private async joinProxy(): Promise<void> {
+    const proxy = this.opts.proxyContainer ?? PAAS_CADDY_CONTAINER;
+    if ((await this.networkNames(proxy)).includes(this.network)) return;
+    const connect = await run("docker", ["network", "connect", this.network, proxy]);
+    if (connect.code !== 0 && !/no such container|already exists/i.test(connect.stderr)) {
+      throw new Error(`falha ao conectar ${proxy} à rede ${this.network}: ${connect.stderr.trim()}`);
     }
   }
 
@@ -719,7 +740,7 @@ export class WebmailManager {
       "unless-stopped",
       "--network",
       this.network,
-      // sem -p: só o Caddy (paas-panel) alcança o webmail
+      // sem -p: só o Caddy (paas-mailfront) alcança o webmail
       "-v",
       `${this.dataVolume}:${WEBMAIL_DATA_DIR}`,
       "--cap-drop",
@@ -742,6 +763,7 @@ export class WebmailManager {
     // o create só aceita uma rede: a do Stalwart entra antes do start
     const join = await run("docker", ["network", "connect", this.mailNetwork, this.containerName]);
     if (join.code !== 0) throw new Error(`falha ao conectar ${this.containerName} à rede ${this.mailNetwork}: ${join.stderr.trim()}`);
+    await this.joinProxy();
     await this.pushConfig({ served: false });
     // o mod_php só lê a pasta de .ini quando o Apache sobe: o arquivo tem de estar lá antes do start
     const ini = await copyFilesToContainer(this.containerName, WEBMAIL_PHP_CONF_DIR, [
