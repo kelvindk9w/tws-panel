@@ -307,8 +307,8 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 
 - `fix/mcp-chamada-interna`: integrada na `dev` em 2026-12-02 (aprovada em `3d865f2b`; merge `d633690afb422b394470c2988d2ead2ff3936ebc`). `fix/mcp-argumentos-caminho`: integrada em 2026-12-02 (aprovada em `742191d4`; merge `1fefa21c55a291082c0c5adbbfe277ee0cb6cf98`).
 - `fix/email-cabecalho-remetente` (lacuna d): integrada na `dev` em 2026-12-02 (aprovada em `46877e3e`, ciclo 2; merge `2092c523dfd91d16f024140eaabd05a5e3fed8d9`); o servidor de e-mail passa a exigir que o remetente da mensagem seja a própria caixa.
-- Para depois do lançamento: `fix/webmail-rede-propria`, `fix/s3-redirecionamento`,
-  `fix/banco-copy-programa` e um registro final no threat model.
+- `fix/webmail-rede-propria`, `fix/restauracao-manifesto-redis` e `fix/s3-redirecionamento`: integradas na `dev` em 2026-12-22.
+- Para depois do lançamento: `fix/banco-copy-programa` e um registro final no threat model.
 
 ### Sites estáticos: cabeçalhos de segurança e 404 (2026-12-14, sem tarefa ainda)
 

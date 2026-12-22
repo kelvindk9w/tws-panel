@@ -682,6 +682,8 @@ nem tag correspondentes neste repositório.
 
 ### Segurança
 
+- **Armazenamento externo dos backups:** o painel não segue mais redirecionamentos do servidor S3. Um
+  endereço que tenta desviar o pedido para outro lugar agora dá um erro claro, sem nova tentativa.
 - **Revisão dos alertas do code scanning (CodeQL).** Cada alerta aberto foi conferido no código; os que eram falha real ou endurecimento barato foram corrigidos, os demais (código de teste, uso intencional, falso positivo) foram dispensados com o motivo.
 - **"Procurar…" de "Pasta que já está no servidor":** o caminho pedido é conferido contra a pasta de projetos **antes** de o painel tocar o disco (nada fora dela chega a ser consultado, nem para saber se existe) e de novo depois de resolver os links (um link dentro da pasta que aponta para fora continua recusado). Pasta fora → 400, como antes; pasta dentro que não existe → 404. Única diferença: um caminho de fora que fosse um link para dentro da pasta de projetos agora é recusado.
 - **E-mail de teste e avisos do painel pela submission do servidor de e-mail:** depois que o painel instala um certificado para `mail.<domínio>` no servidor de e-mail, o envio só manda a senha da caixa para quem apresentar **esse** certificado (ou um válido pela cadeia para o mesmo nome); outro certificado derruba a conexão antes do login, com o erro "o certificado apresentado não é o que o painel instalou". Enquanto não há certificado instalado (o servidor usa o autoassinado do começo), nada muda.
