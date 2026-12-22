@@ -11,10 +11,10 @@
  */
 
 /**
- * Site de documentação (GitHub Pages): a pasta /tws-panel do domínio docs.tws.tec.br, que o site de
- * projeto herda do site de usuário da conta. Sem barra final (os modelos abaixo acrescentam "/").
+ * Site de documentação: a pasta /tws-panel do endereço padrão da conta no GitHub Pages. Sem barra
+ * final (os modelos abaixo acrescentam "/").
  */
-export const SITE_URL = "https://docs.tws.tec.br/tws-panel";
+export const SITE_URL = "https://kelvindk9w.github.io/tws-panel";
 /** Repositório no GitHub. */
 export const REPO_URL = "https://github.com/kelvindk9w/tws-panel";
 

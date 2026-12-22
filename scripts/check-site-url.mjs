@@ -5,14 +5,13 @@
 // muda também EXPECTED_SITE/EXPECTED_BASE, abaixo).
 //
 // Considera "endereço do site" qualquer URL cujo host seja o configurado ou termine em
-// `.github.io` (o endereço antigo, depois de uma troca de domínio, continua sendo pego).
+// `.github.io`, ou seja FUTURE_HOST (o domínio próprio planejado, que ainda não responde).
 // Links para github.com/<repo> não são endereço do site.
 //
-// Confere também a própria config, contra o modelo de publicação do GitHub Pages: o domínio
-// docs.tws.tec.br fica no site de USUÁRIO da conta (<usuário>.github.io) e todo site de projeto sem
-// domínio próprio o herda como https://docs.tws.tec.br/<repositório>/. Por isso exige `site` igual a
+// Confere também a própria config, contra o modelo de publicação do GitHub Pages: um site de projeto
+// sem domínio próprio sai em https://<usuário>.github.io/<repositório>/. Por isso exige `site` igual a
 // EXPECTED_SITE, base igual a EXPECTED_BASE (o nome do repositório) e AUSÊNCIA de site/public/CNAME:
-// um domínio próprio neste repositório sobreporia o herdado e tiraria o site da pasta /tws-panel/.
+// um domínio próprio neste repositório tiraria o site da pasta /tws-panel/.
 //
 // Atenção: um link de terceiros em *.github.io (outro projeto hospedado no GitHub Pages) também
 // reprova. Exceção só para esse caso: um comentário na mesma linha (`<!-- site-url-ignore -->` em
@@ -29,9 +28,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ROOT, hasIgnoreComment, readSiteConfig } from './site-config.mjs';
 
-/** Endereço do site herdado do site de usuário da conta (sem barra final). */
-export const EXPECTED_SITE = 'https://docs.tws.tec.br';
-/** Pasta do site de projeto no domínio herdado: o nome do repositório (sem barra final). */
+/** Endereço padrão da conta no GitHub Pages (sem barra final). */
+export const EXPECTED_SITE = 'https://kelvindk9w.github.io';
+/** Domínio próprio planejado (veja site/README.md); até a troca, link para ele reprova. */
+export const FUTURE_HOST = 'docs.tws.tec.br';
+/** Pasta do site de projeto nesse endereço: o nome do repositório (sem barra final). */
 export const EXPECTED_BASE = '/tws-panel';
 /** Arquivo que daria a este repositório um domínio próprio; não pode existir. */
 export const CNAME = 'site/public/CNAME';
@@ -43,11 +44,11 @@ export const CNAME = 'site/public/CNAME';
 export function siteSetupProblems(cfg, { cnameExists }) {
   const problems = [];
   if (cfg.origin !== EXPECTED_SITE)
-    problems.push(`${cfg.config}: site é "${cfg.origin}", mas tem de ser "${EXPECTED_SITE}" (o domínio herdado do site de usuário da conta)`);
+    problems.push(`${cfg.config}: site é "${cfg.origin}", mas tem de ser "${EXPECTED_SITE}" (o endereço da conta no GitHub Pages)`);
   if (cfg.basePath !== EXPECTED_BASE)
-    problems.push(`${cfg.config}: base é "${cfg.basePath || '/'}", mas tem de ser "${EXPECTED_BASE}/" (a pasta do repositório no domínio herdado)`);
+    problems.push(`${cfg.config}: base é "${cfg.basePath || '/'}", mas tem de ser "${EXPECTED_BASE}/" (a pasta do repositório no GitHub Pages)`);
   if (cnameExists)
-    problems.push(`${CNAME}: existe, mas este repositório não pode ter domínio próprio (ele sobreporia o domínio herdado); apague o arquivo`);
+    problems.push(`${CNAME}: existe, mas este repositório não pode ter domínio próprio (ele tiraria o site da pasta do repositório); apague o arquivo`);
   return problems;
 }
 
@@ -63,7 +64,7 @@ function main() {
     .filter((f) => f && EXT.test(f) && !SKIP.some((re) => re.test(f)) && existsSync(path.join(ROOT, f)));
 
   const URL_RE = /https?:\/\/[A-Za-z0-9.-]+(?::\d+)?[^\s)>"'`\]<]*/g;
-  const isSiteHost = (host) => host === cfg.host || host.endsWith('.github.io');
+  const isSiteHost = (host) => host === cfg.host || host === FUTURE_HOST || host.endsWith('.github.io');
 
   const problems = [];
   const holders = new Map();
@@ -83,7 +84,7 @@ function main() {
           continue;
         }
         if (!isSiteHost(u.host)) continue;
-        if (ignorable && u.host !== cfg.host) continue; // terceiro em *.github.io, com a marca em comentário
+        if (ignorable && u.host !== cfg.host) continue; // outro host, com a marca em comentário
         const withSlash = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
         const inside = u.origin === cfg.origin && (u.pathname === cfg.basePath || withSlash.startsWith(`${cfg.basePath}/`));
         if (!inside) problems.push(`${file}:${i + 1}: ${url} não corresponde a ${cfg.root} (veja ${cfg.config})`);

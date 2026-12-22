@@ -5,13 +5,10 @@ import starlightLlmsTxt from 'starlight-llms-txt';
 import remarkDocLinks from './plugins/remark-doc-links.mjs';
 import remarkGithubAlerts from './plugins/remark-github-alerts.mjs';
 
-// GitHub Pages project site, in its own folder of the account domain: https://docs.tws.tec.br/tws-panel/
-// This repository has NO custom domain (none in Settings → Pages, no site/public/CNAME): the domain is
-// set on the account's user site (<user>.github.io), and every project site without a custom domain
-// inherits it as https://docs.tws.tec.br/<repository>/. `pnpm docs:site-url` checks this site + base
-// and that site/public/CNAME does not exist (a custom domain here would override the inherited one).
-// Old https://kelvindk9w.github.io/tws-panel/… links: GitHub Pages usually redirects them to the same
-// path on the inherited domain; that is checked after the switch, not guaranteed here.
+// GitHub Pages project site, at the account's default address: https://kelvindk9w.github.io/tws-panel/
+// This repository has NO custom domain (none in Settings → Pages, no site/public/CNAME).
+// `pnpm docs:site-url` checks this site + base and that site/public/CNAME does not exist.
+// A move to docs.tws.tec.br is planned for later: the steps are in site/README.md.
 const base = '/tws-panel/';
 const repo = 'https://github.com/kelvindk9w/tws-panel';
 
@@ -22,7 +19,7 @@ const repo = 'https://github.com/kelvindk9w/tws-panel';
 // fallback), so adding a new language is a matter of adding a folder under
 // src/content/docs/ and one entry in `locales` below.
 export default defineConfig({
-  site: 'https://docs.tws.tec.br',
+  site: 'https://kelvindk9w.github.io',
   base,
   trailingSlash: 'always',
   markdown: {

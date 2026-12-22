@@ -1,8 +1,7 @@
 # Documentation site
 
 The TWS Panel guides, built with [Starlight](https://starlight.astro.build) and published to
-GitHub Pages at <https://docs.tws.tec.br/tws-panel/> (the `/tws-panel/` folder of the account
-domain; see [The site address](#the-site-address-changing-the-domain)). This folder is not part of
+GitHub Pages at <https://kelvindk9w.github.io/tws-panel/> (the account's default address; see [The site address](#the-site-address-changing-the-domain)). This folder is not part of
 the panel image.
 
 ```bash
@@ -91,25 +90,26 @@ text, which is what the old home page did. The language selector comes from Star
 
 ## The site address (changing the domain)
 
-The site is served at **<https://docs.tws.tec.br/tws-panel/>** (in `astro.config.mjs`, `site` is
-`docs.tws.tec.br` over HTTPS and `base` is `'/tws-panel/'`). `docs.tws.tec.br` is the home of the
-account's open-source projects, one folder per project, named after the repository. GitHub Pages
-does this on its own: the custom domain is set on the account's **user site** (the
-`<user>.github.io` repository), and every project site of the same account that has no custom
-domain of its own is served under that domain, at `docs.tws.tec.br/<repository>/`
+The site is served at **<https://kelvindk9w.github.io/tws-panel/>** (in `astro.config.mjs`, `site`
+is `kelvindk9w.github.io` over HTTPS and `base` is `'/tws-panel/'`), the default GitHub Pages address
+of a project site. **This repository has no custom domain**: nothing in **Settings → Pages → Custom
+domain** and no `public/CNAME`. `docs:site-url` fails if `site` or `base` differ from these values or
+if `public/CNAME` exists.
+
+### Planned move to docs.tws.tec.br
+
+A later move to `docs.tws.tec.br/tws-panel/` is planned. That domain is meant to be the home of the
+account's open-source projects, one folder per project. The custom domain is set on the account's
+**user site** (the `<user>.github.io` repository), and every project site of the same account that
+has no custom domain of its own is served under it
 ([About custom domains and GitHub Pages](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/about-custom-domains-and-github-pages)).
-So **this repository has no custom domain**: nothing in **Settings → Pages → Custom domain** and no
-`public/CNAME`. A custom domain here would override the inherited one and take the site out of the
-`/tws-panel/` folder. `docs:site-url` fails if `site` or `base` differ from these values or if
-`public/CNAME` exists.
+Until the move, `docs:site-url` rejects links to that domain, because it does not answer yet.
 
-Old `kelvindk9w.github.io/tws-panel/<path>` links: GitHub Pages usually redirects them to the same
-`<path>` on the inherited domain, but the GitHub docs do not describe this redirect, so it is not
-promised here. After the switch, check that `curl -sI` on the old
-`kelvindk9w.github.io/tws-panel/en/` address answers with a redirect to
-`docs.tws.tec.br/tws-panel/en/`.
+GitHub Pages usually redirects the `github.io` links to the same path on the inherited domain, but
+the GitHub docs do not describe this redirect. After the move, check that `curl -sI` on
+`kelvindk9w.github.io/tws-panel/en/` answers with a redirect.
 
-Switching to the new address, done by the account owner:
+Steps, done by the account owner:
 
 1. **Verify the domain on the profile.** In the account settings (the profile, not a repository):
    **Settings → Pages → Add a domain**, enter `tws.tec.br` and create the `TXT` record GitHub shows,
@@ -123,17 +123,13 @@ Switching to the new address, done by the account owner:
    Pages → Custom domain** set to `docs.tws.tec.br`, then **Enforce HTTPS** once GitHub offers it
    (it can take up to 24 hours)
    ([Managing a custom domain](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site)).
-4. **This repository** stays without a custom domain.
+4. **This repository** stays without a custom domain. Once `docs.tws.tec.br/tws-panel/` answers,
+   change the address in the files as described below and release.
 
-Because the `/tws-panel/` base does not change, both the build that is live today and the build with
-this address work at the new domain (the older build only keeps its canonical links on the
-`github.io` address until the next release). There is no window with a broken site, and the steps
-above do not need to be timed with a release. A release that carries links to the new address should
-only reach `main` once `https://docs.tws.tec.br/tws-panel/` answers, because the panel's help links
-point there.
+Because the `/tws-panel/` base does not change, the build that is live keeps working at the new
+domain, so the steps above do not need to be timed with a release.
 
-Other project sites of the same account, without a custom domain of their own, also show up at
-`docs.tws.tec.br/<repository>/`.
+### Changing the address in the files
 
 The address is defined in **one place**: `site` and `const base` in `astro.config.mjs`. Everything
 inside the site derives from it: Starlight itself, the footer "Help and feedback" link
@@ -160,8 +156,9 @@ sed -i 's#OLD_ADDRESS#NEW_ADDRESS#g' <the files it lists>   # then run it again
 pnpm docs:build && pnpm docs:links # every absolute URL must exist as a route in site/dist
 ```
 
-`docs:site-url` treats as a site address any URL on the configured host or on any `*.github.io`
-host, so the old address is caught after the move. `docs:links` (run it after the build, with
+`docs:site-url` treats as a site address any URL on the configured host, on `docs.tws.tec.br`
+(`FUTURE_HOST` in the script) or on any `*.github.io` host, so the old address is caught after the
+move. `docs:links` (run it after the build, with
 `--require-dist` in CI) opens `site/dist` and fails when a README or template links to a route or
 an anchor that does not exist. Both run in the `docs` workflow.
 
