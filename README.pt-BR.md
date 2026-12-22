@@ -23,20 +23,12 @@
 
 </div>
 
-<!-- screenshot: dashboard (docs/assets/dashboard.png). Trocar por uma captura nova quando o dono tiver. -->
-![Dashboard do TWS Panel com o roteiro "Deixe o painel pronto" e três projetos rodando](docs/assets/dashboard.png)
+![Dashboard do TWS Panel: saúde da VPS com tudo em ordem, gráficos de recursos e três projetos rodando (dados de exemplo)](docs/assets/dashboard.png)
 
 <!--
-  As capturas ficam em docs/assets/ (docs/assets/regenerar/COMO-REGENERAR.md explica como as atuais
-  são geradas com dados fictícios). Capturas planejadas (dados fictícios, interface em português)
-  estão marcadas abaixo; descomente e aponte cada uma para o arquivo quando existir.
+  As capturas ficam em docs/assets/ (português) e docs/assets/en/ (inglês). Mostram a interface de verdade
+  com dados fictícios; docs/assets/regenerar/COMO-REGENERAR.md explica como atualizá-las.
 -->
-<!-- screenshot: dashboard-pt -->
-<!-- screenshot: deploy-log-ao-vivo -->
-<!-- screenshot: pagina-certificados -->
-<!-- screenshot: wizard-hardening -->
-<!-- screenshot: aba-recursos -->
-<!-- screenshot: acesso-ia-mcp -->
 
 > [!NOTE]
 > **O TWS Panel está em beta.** A interface, os comandos e os formatos de dados ainda podem mudar
@@ -89,32 +81,37 @@ Cada item está detalhado em [Recursos em detalhe](#recursos-em-detalhe) e no
 
 O TWS Panel é da mesma família das plataformas de deploy self-hosted como
 [Coolify](https://coolify.io/), [Dokploy](https://dokploy.com/), [CapRover](https://caprover.com/) e
-[Easypanel](https://easypanel.io/), projetos maduros que valem a pena conhecer. A tabela só afirma o
-que é amplamente sabido sobre eles ou o que os próprios sites dizem, e o que sabemos do TWS Panel; as
-coisas mudam rápido, então **confira a documentação deles** antes de decidir.
+[Easypanel](https://easypanel.io/). Os dois mais próximos dele em escopo, porque também trazem um servidor de
+e-mail, são o [DockPanel](https://github.com/ovexro/dockpanel) e o [Cloudron](https://www.cloudron.io/). Todos
+valem a pena conhecer. A tabela só afirma o que é amplamente sabido sobre eles ou o que os próprios sites dizem,
+e o que sabemos do TWS Panel; as coisas mudam rápido, então **confira a documentação deles** antes de decidir.
 
-| | TWS Panel | Coolify, Dokploy, CapRover | Easypanel |
-|---|---|---|---|
-| Self-hosted, baseado em Docker | Sim | Sim | Sim (sobre Docker Swarm) |
-| Código e preço | Open source (MIT), gratuito | Open source, gratuitos para auto-hospedar | Não se apresenta como open source no site; plano gratuito até 3 projetos, planos pagos licenciados por servidor |
-| Servidor de e-mail embutido, com checklist de DNS e webmail | **Sim** | Não é um recurso central (confira a documentação) | Não está entre os recursos do site (confira a documentação) |
-| Hardening guiado do servidor, com rollback, no wizard inicial | **Sim** | Não é um recurso central (confira a documentação) | Não está entre os recursos do site; o site cita SSL automático e verificação em duas etapas |
-| Backup com teste de restauração automático | **Sim** (bancos restaurados num container descartável) | Varia (confira a documentação) | Backups automáticos e restauração com um clique; confira a documentação sobre teste de restauração |
-| Troca sem queda em projetos de um container | Sim | Em geral, sim (confira a documentação) | Anunciada para deploys a partir do GitHub |
-| Painel e documentação em português (Brasil) e inglês | Sim | Confira a documentação | Confira a documentação |
-| Vários servidores num só painel | Não (um painel, uma VPS) | Em geral, sim | Sim, nós de trabalho com um único gerenciador (licença Business, segundo um anúncio de 2023) |
-| Modelos de aplicativos de um clique | Planejado, ainda não existe | Em geral, sim | Sim, mais de 750 serviços (segundo o site) |
-| Tamanho e maturidade da comunidade | Projeto novo, em beta | Maiores e mais maduros | Produto comercial estabelecido |
+| | TWS Panel | DockPanel | Cloudron | Coolify, Dokploy, CapRover | Easypanel |
+|---|---|---|---|---|---|
+| Foco principal | Seus projetos em uma VPS, com e-mail, hardening e backups | Sites, aplicativos e e-mail em um ou vários servidores | Aplicativos prontos, instalados e atualizados para você | Deploy dos seus projetos | Deploy dos seus projetos e aplicativos prontos |
+| Código e preço | Open source (MIT), gratuito | Open source (AGPL-3.0), gratuito | Comercial; plano gratuito com até 2 aplicativos | Open source, gratuitos para auto-hospedar (confira cada licença) | Não se apresenta como open source no site; plano gratuito até 3 projetos, planos pagos licenciados por servidor |
+| Servidor de e-mail embutido e webmail | **Sim** | **Sim** | **Sim** (webmail como aplicativo) | Não é um recurso central | Não está entre os recursos do site |
+| Hardening do servidor | Wizard guiado, 8 fases, com rollback nas que mexem no acesso | Hardening do SSH, Fail2Ban, firewall de aplicação web e varredura de vulnerabilidades | Confira a documentação | Não é um recurso central | Não está entre os recursos do site; o site cita SSL automático e verificação em duas etapas |
+| Backup conferido com uma restauração | **Sim**, automático: bancos restaurados num container descartável | Cita verificação de restauração | Backups externos cifrados; confira a documentação sobre teste de restauração | Varia | Backups automáticos e restauração com um clique; confira a documentação sobre teste de restauração |
+| Deploy sem queda | Sim, em projetos de um container | Sim | Confira a documentação | Em geral, sim | Anunciado para deploys a partir do GitHub |
+| Vários servidores num só painel | Não (um painel, uma VPS) | Sim | Confira a documentação | Em geral, sim | Sim (licença Business, segundo um anúncio de 2023) |
+| Modelos de aplicativos prontos | Planejado, ainda não existe | Sim, 147 | Sim, loja própria | Em geral, sim | Sim, mais de 750 serviços |
+| Servidores ARM | Não (só x86_64) | Sim | Confira a documentação | Confira a documentação | Confira a documentação |
+| Painel e documentação em português (Brasil) | **Sim**, e em inglês | Confira a documentação | Confira a documentação | Confira a documentação | Confira a documentação |
+| Maturidade | Projeto novo, em beta | Confira o repositório | Produto comercial estabelecido | Maiores e mais maduros | Produto comercial estabelecido |
 
-As informações do Easypanel vêm da [página inicial](https://easypanel.io/), dos
-[preços](https://easypanel.io/pricing), da [documentação de instalação](https://easypanel.io/docs) e do
-[anúncio do suporte a vários servidores](https://easypanel.io/blog/multi-server-support-beta-release),
-consultados em novembro de 2026.
+Fontes: [README](https://github.com/ovexro/dockpanel) do DockPanel; [página inicial](https://www.cloudron.io/),
+[preços](https://www.cloudron.io/pricing.html) e [documentação de e-mail](https://docs.cloudron.io/email) do Cloudron,
+consultados em dezembro de 2026. [Página inicial](https://easypanel.io/), [preços](https://easypanel.io/pricing),
+[documentação de instalação](https://easypanel.io/docs) e
+[anúncio do suporte a vários servidores](https://easypanel.io/blog/multi-server-support-beta-release) do Easypanel,
+consultados em novembro de 2026. Algo errado ou desatualizado?
+[Avise](https://github.com/kelvindk9w/tws-panel/issues/new?template=question.yml).
 
 Escolha o TWS Panel se você quer **uma VPS segura, com e-mail próprio e backup que você sabe que
 restaura**: um servidor protegido, que serve seus sites e envia o próprio e-mail, com um painel open
-source no seu idioma. Escolha outra ferramenta se hoje você precisa de uma frota de servidores ou de um
-grande catálogo de aplicativos de um clique.
+source no seu idioma. Escolha outra ferramenta se hoje você precisa de uma frota de servidores, de um servidor
+ARM ou de um grande catálogo de aplicativos de um clique.
 
 <a id="por-onde-começar"></a>
 
@@ -270,7 +267,7 @@ restaurado? Siga o [guia passo a passo](https://kelvindk9w.github.io/tws-panel/p
 <table>
   <tr>
     <td><img src="docs/assets/projeto.png" alt="Página de um projeto: serviços do compose, domínios com HTTPS válido e e-mail do projeto ativo"></td>
-    <td><img src="docs/assets/email-dns.png" alt="Domínio de e-mail com o checklist de DNS todo verde (6/6 OK)"></td>
+    <td><img src="docs/assets/email-dns.png" alt="Domínio de e-mail com todas as verificações de envio em ordem e o checklist de DNS verde (6/6 OK)"></td>
     <td><img src="docs/assets/backups.png" alt="Configurações de backups com o Cloudflare R2 conectado e a criptografia ativa"></td>
   </tr>
   <tr>
@@ -343,6 +340,23 @@ Contribuições são bem-vindas. O [CONTRIBUTING (pt-BR)](docs/community/pt-BR/C
 setup local, os testes, os padrões do projeto e o fluxo de pull request. Para rodar o painel no seu
 computador, veja o [guia de desenvolvimento local](https://kelvindk9w.github.io/tws-panel/pt-br/development/local-development/).
 Esperamos que todas as pessoas que participam sigam o [Código de Conduta](docs/community/pt-BR/CODE_OF_CONDUCT.md).
+
+<a id="uso-de-ia"></a>
+
+## Como a IA é usada neste projeto
+
+A maior parte do código e da documentação é escrita com um assistente de IA (Claude Code), sob a direção do
+mantenedor, que decide o que é construído e aprova cada lançamento. Dizemos isso abertamente, e o
+histórico do Git mostra: esses commits levam a linha `Co-Authored-By: Claude`.
+
+Um painel com acesso root ao seu servidor precisa merecer confiança de outras formas, e você pode conferir:
+
+- **Testes:** milhares de testes automáticos, com cobertura mínima exigida em cada mudança ([CONTRIBUTING](docs/community/pt-BR/CONTRIBUTING.md)).
+- **Verificações públicas:** tipos, build, testes e varredura de vulnerabilidades da imagem rodam no [GitHub Actions](https://github.com/kelvindk9w/tws-panel/actions).
+- **Limites declarados:** o [modelo de segurança](https://kelvindk9w.github.io/tws-panel/pt-br/reference/security/) diz o que o painel não protege.
+
+Contribuições feitas com IA são bem-vindas, com as mesmas regras das outras: entenda o que você envia, teste e
+responda por aquilo. Revisões independentes do código, principalmente das partes de segurança, são muito valiosas.
 
 ## Sobre a TWS
 

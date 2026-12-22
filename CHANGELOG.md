@@ -562,6 +562,8 @@ nem tag correspondentes neste repositório.
 
 ### Alterado
 
+- **README:** capturas novas da interface atual, em inglês e em português; comparação com o DockPanel e o
+  Cloudron; e uma nota sobre como a IA é usada no projeto.
 - **Checagens do site de documentação:** o site continua em `kelvindk9w.github.io/tws-panel/`. As
   checagens de links passam a exigir esse endereço e a ausência de `site/public/CNAME`, e a conferir
   os caminhos absolutos das páginas do site.

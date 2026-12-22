@@ -23,20 +23,12 @@
 
 </div>
 
-<!-- screenshot: dashboard (docs/assets/dashboard.png). Replace with a fresh capture when the owner has one. -->
-![TWS Panel dashboard (Portuguese interface) with the "Get the panel ready" checklist and three running projects](docs/assets/dashboard.png)
+![TWS Panel dashboard: VPS health with everything in order, resource charts and three running projects (sample data)](docs/assets/en/dashboard.png)
 
 <!--
-  Screenshots live in docs/assets/ (docs/assets/regenerar/COMO-REGENERAR.md, in Portuguese, explains
-  how the existing ones are generated with fictional data). Planned captures (fictional data, English
-  interface) are marked below; uncomment and point each one to its file when it exists.
+  Screenshots live in docs/assets/en/ (English) and docs/assets/ (Portuguese). They show the real interface
+  with fictional data; docs/assets/regenerar/COMO-REGENERAR.md (in Portuguese) explains how to refresh them.
 -->
-<!-- screenshot: dashboard-en -->
-<!-- screenshot: deploy-live-log -->
-<!-- screenshot: certificates-page -->
-<!-- screenshot: hardening-wizard -->
-<!-- screenshot: resources-tab -->
-<!-- screenshot: ai-access-mcp -->
 
 > [!NOTE]
 > **TWS Panel is in beta.** The interface, the commands and the data formats may still change
@@ -89,32 +81,36 @@ Each item is detailed in [Features in detail](#features-in-detail) and in the
 
 TWS Panel sits in the same family as self-hosted deploy platforms such as
 [Coolify](https://coolify.io/), [Dokploy](https://dokploy.com/), [CapRover](https://caprover.com/) and
-[Easypanel](https://easypanel.io/), and those projects are mature and worth a look. The table only
-states what is widely known about them or what their own sites say, and what we know about TWS Panel;
-things change fast, so **check their documentation** before deciding.
+[Easypanel](https://easypanel.io/). The two closest to it in scope, because they also include a mail server, are
+[DockPanel](https://github.com/ovexro/dockpanel) and [Cloudron](https://www.cloudron.io/). All of them are worth
+a look. The table only states what is widely known about them or what their own sites say, and what we know
+about TWS Panel; things change fast, so **check their documentation** before deciding.
 
-| | TWS Panel | Coolify, Dokploy, CapRover | Easypanel |
-|---|---|---|---|
-| Self-hosted, Docker-based | Yes | Yes | Yes (on Docker Swarm) |
-| Source code and price | Open source (MIT), free | Open source, free to self-host | Not presented as open source on its site; free plan up to 3 projects, paid plans licensed per server |
-| Built-in mail server with DNS checklist and webmail | **Yes** | Not a core feature (check their docs) | Not among the features on its site (check their docs) |
-| Guided server hardening with rollback, in the setup wizard | **Yes** | Not a core feature (check their docs) | Not among the features on its site; it lists automatic SSL and two-factor authentication |
-| Backups with an automatic restore test | **Yes** (databases restored in a throwaway container) | Varies (check their docs) | Automatic backups and one-click restore; check their docs for restore testing |
-| Zero-downtime switch for single-container projects | Yes | Generally supported (check their docs) | Advertised for deploys from GitHub |
-| Panel and docs in English and Brazilian Portuguese | Yes | Check their docs | Check their docs |
-| Managing several servers from one panel | No (one panel, one VPS) | Generally supported | Yes, worker nodes with a single manager (Business license, per a 2023 announcement) |
-| One-click app templates | Planned, not available yet | Generally supported | Yes, 750+ services (per its site) |
-| Community size and maturity | Young project, beta | Larger, more mature | Established commercial product |
+| | TWS Panel | DockPanel | Cloudron | Coolify, Dokploy, CapRover | Easypanel |
+|---|---|---|---|---|---|
+| Main focus | Your own projects on one VPS, with email, hardening and backups | Sites, apps and email on one or many servers | Ready-made apps, installed and updated for you | Deploying your own projects | Deploying your own projects and ready-made apps |
+| Source code and price | Open source (MIT), free | Open source (AGPL-3.0), free | Commercial; free plan with up to 2 apps | Open source, free to self-host (check each license) | Not presented as open source on its site; free plan up to 3 projects, paid plans licensed per server |
+| Built-in mail server and webmail | **Yes** | **Yes** | **Yes** (webmail as an app) | Not a core feature | Not among the features on its site |
+| Server hardening | Guided wizard, 8 phases, with rollback on the ones that touch access | SSH hardening, Fail2Ban, web application firewall and vulnerability scans | Check their docs | Not a core feature | Not among the features on its site; it lists automatic SSL and two-factor authentication |
+| Backups checked by restoring them | **Yes**, automatic: databases restored in a throwaway container | Lists restore verification | Encrypted external backups; check their docs for restore testing | Varies | Automatic backups and one-click restore; check their docs for restore testing |
+| Zero-downtime deploys | Yes, for single-container projects | Yes | Check their docs | Generally supported | Advertised for deploys from GitHub |
+| Several servers in one panel | No (one panel, one VPS) | Yes | Check their docs | Generally supported | Yes (Business license, per a 2023 announcement) |
+| Ready-made app templates | Planned, not available yet | Yes, 147 | Yes, its own app store | Generally supported | Yes, 750+ services |
+| ARM servers | No (x86_64 only) | Yes | Check their docs | Check their docs | Check their docs |
+| Panel and docs in Brazilian Portuguese | **Yes**, and in English | Check their docs | Check their docs | Check their docs | Check their docs |
+| Maturity | Young project, beta | Check their repository | Established commercial product | Larger, more mature | Established commercial product |
 
-Easypanel facts come from its [home page](https://easypanel.io/), [pricing](https://easypanel.io/pricing),
-[install docs](https://easypanel.io/docs) and the
-[multi-server announcement](https://easypanel.io/blog/multi-server-support-beta-release), checked in
-November 2026.
+Sources: DockPanel's [README](https://github.com/ovexro/dockpanel); Cloudron's [home page](https://www.cloudron.io/),
+[pricing](https://www.cloudron.io/pricing.html) and [email docs](https://docs.cloudron.io/email), checked in December 2026.
+Easypanel's [home page](https://easypanel.io/), [pricing](https://easypanel.io/pricing),
+[install docs](https://easypanel.io/docs) and
+[multi-server announcement](https://easypanel.io/blog/multi-server-support-beta-release), checked in November 2026.
+Something wrong or out of date? [Tell us](https://github.com/kelvindk9w/tws-panel/issues/new?template=question.yml).
 
 Choose TWS Panel if you want **a secure VPS, with your own email and backups you know will restore**:
 one server that is hardened, serves your sites and sends its own email, with an open-source panel in
-your language. Choose another tool if you need a fleet of servers or a large catalog of one-click apps
-today.
+your language. Choose another tool if you need a fleet of servers, an ARM server or a large catalog of
+one-click apps today.
 
 ## Where to start
 
@@ -267,9 +263,9 @@ Follow the [step-by-step guide](https://kelvindk9w.github.io/tws-panel/en/gettin
 
 <table>
   <tr>
-    <td><img src="docs/assets/projeto.png" alt="A project page: compose services, domains with valid HTTPS and the project email enabled"></td>
-    <td><img src="docs/assets/email-dns.png" alt="An email domain with the DNS checklist all green (6/6 OK)"></td>
-    <td><img src="docs/assets/backups.png" alt="Backup settings with Cloudflare R2 connected and encryption on"></td>
+    <td><img src="docs/assets/en/projeto.png" alt="A project page: compose services, domains with valid HTTPS and the project email enabled"></td>
+    <td><img src="docs/assets/en/email-dns.png" alt="An email domain with every sending check OK and the DNS checklist green (6/6 OK)"></td>
+    <td><img src="docs/assets/en/backups.png" alt="Backup settings with Cloudflare R2 connected and encryption on"></td>
   </tr>
   <tr>
     <td align="center">Project</td>
@@ -341,6 +337,23 @@ Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers the local s
 project standards and the pull request flow. To run the panel on your own computer, see the
 [local development guide](https://kelvindk9w.github.io/tws-panel/en/development/local-development/).
 Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+<a id="use-of-ai"></a>
+
+## How AI is used in this project
+
+Most of the code and documentation is written with an AI assistant (Claude Code), under the direction of the
+maintainer, who decides what gets built and approves each release. We say so openly, and the Git
+history shows it: those commits carry a `Co-Authored-By: Claude` line.
+
+A panel with root access to your server has to earn trust in other ways, so you can check for yourself:
+
+- **Tests:** thousands of automated tests, with minimum coverage enforced on every change ([CONTRIBUTING.md](CONTRIBUTING.md#tests)).
+- **Public checks:** type checking, build, tests and an image vulnerability scan run on [GitHub Actions](https://github.com/kelvindk9w/tws-panel/actions).
+- **Stated limits:** the [security model](https://kelvindk9w.github.io/tws-panel/en/reference/security/) says what the panel does not protect.
+
+AI-assisted contributions are welcome under the same rules as any other: understand what you send, test it
+and answer for it. Independent reviews of the code, above all of the security parts, are especially valuable.
 
 ## About TWS
 
