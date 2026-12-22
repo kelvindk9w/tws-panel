@@ -1,9 +1,13 @@
 # Imagens versionadas já conferidas a olho (sem IP, hostname ou nome de cliente reais).
 # Formato: sha256  caminho. Gere as linhas que faltam com: node scripts/check-no-real-hosts.mjs --hash-imagens
-0974d27beb2294678076bd78fc4e2ef8e1b882fd8922a10865ab83ac43bc9cd6  docs/assets/backups.png
-0546f8c572b9df96ff0211f4bd9686acdfcbb46345f53e4b260d1421c616c3cc  docs/assets/dashboard.png
-8fb41177e1804b1d7aa8f5026eceafd93aeee25be6f21f9d3b5d5e7f1a3f02e3  docs/assets/email-dns.png
-529e8da8c77ce4ca7f6aeb4c702e2cb68a549660e4bf46dad409a7ce5f4f5c39  docs/assets/projeto.png
+d9f3ca53edaa5f00da6dbbfbda7e85ba97bf63c55679621aa970e6599b12db45  docs/assets/backups.png
+2725bd82b576a16d7df129d5a3ac3e51aad79f44660bdabff9233e69bf7c081b  docs/assets/dashboard.png
+e8e84f3699d503c45285325c89efc3e2091368892d45e6cb031fe6c58f99fe2b  docs/assets/email-dns.png
+38348009d2c4b0df5b987b85d6a215defb3eb17789f2c74226c94bab01d3165c  docs/assets/en/backups.png
+67218c4523dbed1e55634681943271a2b1d2304a3e70a8f96e28abda0dc779b6  docs/assets/en/dashboard.png
+051b20193acc1e8e95a5cdfce1ea58f1b777df9fbcf73886de9503f82c941d53  docs/assets/en/email-dns.png
+d381990002a23e697dc327306b14cc259465b9d46cdffd47e1c7c2d3daf3c6e7  docs/assets/en/projeto.png
+915c5bc5f5f545d6325f19eb0fbb05394094f286830c0c12419ff0c21435e142  docs/assets/projeto.png
 dc7f2d1e255ba1c9b22fa717af901a56ce0a9fae74c424585af8b97d1f22bc4f  docs/internal/phase1-evidence/01-security-start.png
 2df9f88197ce1a1118915969814cf86faa7a9db3a83822baea47c97e396f3d41  docs/internal/phase1-evidence/02-security-report.png
 d97a5b0c35639fb71e3c2ea63550cb2984dcff324d7e718a11f9b776edf15535  docs/internal/phase1-evidence/03-security-report-expanded.png
