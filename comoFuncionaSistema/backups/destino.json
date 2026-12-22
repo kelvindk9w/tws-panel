@@ -71,7 +71,7 @@
     {
       "status": 400,
       "codigo": "destination_test_failed",
-      "quando": "o teste falhou; message = motivo em português (chave recusada, bucket não existe, sem resposta…)"
+      "quando": "o teste falhou; message = motivo em português (chave recusada, bucket não existe, sem resposta, endereço que redireciona…). O cliente S3 nunca segue redirecionamento, em nenhuma operação (envio, listagem, download, remoção)"
     },
     {
       "status": 409,

@@ -315,6 +315,46 @@ describe("S3Storage", () => {
     expect((err as StorageError).message).toMatch(/Não foi possível falar com 127\.0\.0\.1:1/);
   });
 
+  it("redirecionamento não é seguido: nenhum pedido chega ao outro endereço e não se tenta de novo", async () => {
+    let destino = 0;
+    let origem = 0;
+    let status = 307;
+    const outro = createServer((_req, res) => {
+      destino++;
+      res.end("dados internos");
+    });
+    await new Promise<void>((r) => outro.listen(0, "127.0.0.1", r));
+    const alvo = `http://127.0.0.1:${(outro.address() as AddressInfo).port}/interno`;
+    const desvio = createServer((req, res) => {
+      origem++;
+      req.resume();
+      req.on("end", () => res.writeHead(status, { location: alvo }).end("mudou"));
+    });
+    await new Promise<void>((r) => desvio.listen(0, "127.0.0.1", r));
+    const s = storage({ endpoint: `http://127.0.0.1:${(desvio.address() as AddressInfo).port}` });
+    const file = path.join(dir, "a.7z");
+    const baixado = path.join(dir, "baixado");
+    await writeFile(file, "conteúdo");
+    try {
+      for (status of [301, 302, 303, 307, 308]) {
+        origem = 0;
+        for (const acao of [() => s.test(), () => s.upload("k", file), () => s.download("k", baixado), () => s.list("x/")]) {
+          const err = await acao().catch((e: unknown) => e);
+          expect(err).toBeInstanceOf(StorageError);
+          expect((err as StorageError).code).toBe("redirected");
+          expect((err as StorageError).message).toContain(String(status));
+          expect((err as StorageError).message).not.toContain("interno");
+        }
+        expect(origem).toBe(4);
+      }
+      expect(destino).toBe(0);
+      await expect(readFile(baixado)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await new Promise((r) => desvio.close(r));
+      await new Promise((r) => outro.close(r));
+    }
+  });
+
   it("endereço sem esquema ganha https e barra final é ignorada", () => {
     const s = new S3Storage({ endpoint: "abc.r2.cloudflarestorage.com/", region: "auto", bucket: "b", accessKeyId: "a", secretAccessKey: "s" });
     expect(s.describe()).toBe("https://abc.r2.cloudflarestorage.com/b");

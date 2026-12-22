@@ -56,7 +56,7 @@ export interface BackupStorage {
 export class StorageError extends Error {
   constructor(
     message: string,
-    readonly code: "unreachable" | "invalid_credentials" | "access_denied" | "no_such_bucket" | "not_found" | "server_error" | "cancelled",
+    readonly code: "unreachable" | "invalid_credentials" | "access_denied" | "no_such_bucket" | "not_found" | "server_error" | "redirected" | "cancelled",
   ) {
     super(message);
     this.name = "StorageError";
@@ -220,6 +220,8 @@ export class S3Storage implements BackupStorage {
     try {
       res = await fetch(`${this.base.origin}${path}${qs ? `?${qs}` : ""}`, {
         method: input.method,
+        // um redirecionamento nunca é seguido: levaria o pedido (e o arquivo) a um endereço que ninguém configurou
+        redirect: "manual",
         headers: { ...headers, authorization, ...(input.body ? { "content-length": String(input.body.length) } : {}) },
         ...(input.body ? { body: input.body } : {}),
         signal: input.signal ? AbortSignal.any([AbortSignal.timeout(this.opts.timeoutMs), input.signal]) : AbortSignal.timeout(this.opts.timeoutMs),
@@ -233,6 +235,13 @@ export class S3Storage implements BackupStorage {
       );
     }
     if (res.ok) return res;
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new StorageError(
+        `${this.base.host} respondeu com um redirecionamento (${res.status}), e o painel não segue para outro endereço. Confira o endereço (endpoint) e a região do bucket.`,
+        "redirected",
+      );
+    }
     const text = await res.text().catch(() => "");
     const code = xmlValues(text, "Code")[0] ?? "";
     throw this.errorFor(res.status, code);
