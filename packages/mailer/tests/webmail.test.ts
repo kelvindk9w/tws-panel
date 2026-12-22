@@ -346,9 +346,10 @@ describe("WebmailManager", () => {
       const r = extra(args);
       if (r) return r;
       if (args[0] === "network") return ok();
-      // redes do container: já nas duas redes novas
+      // redes do container: já nas duas redes novas (e o Caddy na dele com o webmail)
       if (args[0] === "inspect" && (args[2] ?? "").includes("Networks")) {
-        return state ? ok(JSON.stringify({ "paas-panel": {}, "paas-mailweb": {} })) : fail("No such object");
+        if (args.at(-1) === "paas-caddy") return ok(JSON.stringify({ "paas-net": {}, "paas-mailfront": {} }));
+        return state ? ok(JSON.stringify({ "paas-mailfront": {}, "paas-mailweb": {} })) : fail("No such object");
       }
       if (args[0] === "inspect" && args[2] === "{{.State.Status}}") return state ? ok(`${stateStatus}\n`) : fail("No such object");
       if (args[0] === "inspect" && args[2] === "{{.Config.Image}}") return state ? ok(`${imageInUse}\n`) : fail("No such object");
@@ -359,14 +360,15 @@ describe("WebmailManager", () => {
     };
   }
 
-  it("cria sem porta publicada, na paas-panel e na paas-mailweb (nunca na paas-net nem na paas-mail), com volume, limites e a config antes do start", async () => {
+  it("cria sem porta publicada, na paas-mailfront e na paas-mailweb (nunca na paas-panel, na paas-net nem na paas-mail), com volume, limites e a config antes do start", async () => {
     responder = daemon(null);
     await manager().start();
     // o plugin vai para a fonte da imagem (o entrypoint o copia ao subir pela 1ª vez); depois config e nomes
-    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "create", "network", "<cp>", "<cp>", "<cp>", "start"]);
+    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "create", "network", "inspect", "<cp>", "<cp>", "<cp>", "start"]);
     const create = calls.find((c) => c[0] === "create")!;
     expect(create).not.toContain("-p");
-    expect(create.join(" ")).toContain("--network paas-panel");
+    expect(create.join(" ")).toContain("--network paas-mailfront");
+    expect(JSON.stringify(calls)).not.toContain('"paas-panel"');
     expect(calls).toContainEqual(["network", "connect", "paas-mailweb", "paas-webmail"]);
     expect(JSON.stringify(calls)).not.toContain('"paas-net"');
     expect(JSON.stringify(calls)).not.toContain('"paas-mail"');
@@ -421,28 +423,28 @@ describe("WebmailManager", () => {
   it("cria a rede ausente; falha ao criá-la é erro claro", async () => {
     responder = daemon(null, (a) => (a[0] === "network" && a[1] === "inspect" ? fail("no") : undefined));
     await manager().start();
-    expect(calls[1]).toEqual(["network", "create", "--label", "paas.managed=true", "paas-panel"]);
+    expect(calls[1]).toEqual(["network", "create", "--internal", "--label", "paas.managed=true", "paas-mailfront"]);
     // a do webmail com o Stalwart é interna
     expect(calls[3]).toEqual(["network", "create", "--internal", "--label", "paas.managed=true", "paas-mailweb"]);
     responder = daemon(null, (a) => (a[0] === "network" ? fail("negado") : undefined));
-    await expect(manager().start()).rejects.toThrow(/falha ao criar a rede paas-panel: negado/);
+    await expect(manager().start()).rejects.toThrow(/falha ao criar a rede paas-mailfront: negado/);
   });
 
   it("existente e parado: regrava a config e inicia; rodando: só regrava", async () => {
     responder = daemon({ running: false });
     await manager().start();
-    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "inspect", "inspect", "inspect", "inspect", "<cp>", "<cp>", "<cp>", "inspect", "start"]);
+    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "inspect", "inspect", "inspect", "inspect", "<cp>", "<cp>", "<cp>", "inspect", "inspect", "start"]);
     calls.length = 0;
     responder = daemon({ running: true });
     await manager().start();
-    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "inspect", "inspect", "inspect", "<cp>", "<cp>", "<cp>", "inspect"]);
+    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "inspect", "inspect", "inspect", "<cp>", "<cp>", "<cp>", "inspect", "inspect"]);
   });
 
   it("não inicia o existente: remove e recria", async () => {
     let starts = 0;
     responder = daemon({ running: false }, (a) => (a[0] === "start" && starts++ === 0 ? fail("quebrado") : undefined));
     await manager().start();
-    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "inspect", "inspect", "inspect", "inspect", "<cp>", "<cp>", "<cp>", "inspect", "start", "rm", "create", "network", "<cp>", "<cp>", "<cp>", "start"]);
+    expect(calls.map((c) => c[0])).toEqual(["network", "network", "rm", "inspect", "inspect", "inspect", "inspect", "inspect", "<cp>", "<cp>", "<cp>", "inspect", "inspect", "start", "rm", "create", "network", "inspect", "<cp>", "<cp>", "<cp>", "start"]);
     expect(calls.filter((c) => c[0] === "rm")).toContainEqual(["rm", "-f", "paas-webmail"]);
   });
 
@@ -819,10 +821,10 @@ describe("WebmailManager", () => {
     await expect(manager().logsSince(1)).resolves.toBe("");
   });
 
-  it("instalação antiga (paas-net): entra na paas-panel e na paas-mailweb e sai da paas-net", async () => {
+  it("instalação antiga (paas-net): entra na paas-mailfront e na paas-mailweb e sai da paas-net", async () => {
     responder = daemon({ running: true }, (a) => (a[0] === "inspect" && (a[2] ?? "").includes("Networks") ? ok(JSON.stringify({ "paas-net": {} })) : undefined));
     await manager().start();
-    expect(calls).toContainEqual(["network", "connect", "paas-panel", "paas-webmail"]);
+    expect(calls).toContainEqual(["network", "connect", "paas-mailfront", "paas-webmail"]);
     expect(calls).toContainEqual(["network", "connect", "paas-mailweb", "paas-webmail"]);
     expect(calls).toContainEqual(["network", "disconnect", "paas-net", "paas-webmail"]);
   });
@@ -832,7 +834,7 @@ describe("WebmailManager", () => {
       a[0] === "inspect" && (a[2] ?? "").includes("Networks")
         ? a.at(-1) === "paas-stalwart"
           ? ok(JSON.stringify(stalwart))
-          : ok(JSON.stringify({ "paas-panel": {}, "paas-mail": {} }))
+          : ok(JSON.stringify({ "paas-mailfront": {}, "paas-mail": {} }))
         : undefined;
     // o Stalwart ainda não entrou na rede nova: o webmail entra nela, mas fica na paas-mail (senão perderia o IMAP)
     responder = daemon({ running: true }, redes({ "paas-mail": {} }));
@@ -856,10 +858,43 @@ describe("WebmailManager", () => {
     expect(calls.some((c) => c[1] === "disconnect" || c[1] === "connect")).toBe(false);
   });
 
+  describe("sai da paas-panel (nela um webmail invadido alcançaria o painel)", () => {
+    const redes = (caddy: Record<string, unknown> | null) => (a: string[]) => {
+      if (a[0] !== "inspect" || !(a[2] ?? "").includes("Networks")) return undefined;
+      if (a.at(-1) === "paas-caddy") return caddy ? ok(JSON.stringify(caddy)) : fail("No such object");
+      return ok(JSON.stringify({ "paas-panel": {}, "paas-mailweb": {} }));
+    };
+    const pos = (acao: string, rede: string, quem: string) => calls.findIndex((c) => c[1] === acao && c[2] === rede && c[3] === quem);
+
+    it("só depois de o webmail e o Caddy estarem na paas-mailfront", async () => {
+      responder = daemon({ running: true }, redes({ "paas-net": {}, "paas-panel": {} }));
+      await manager().start();
+      const sai = pos("disconnect", "paas-panel", "paas-webmail");
+      expect(pos("connect", "paas-mailfront", "paas-webmail")).toBeGreaterThan(-1);
+      expect(pos("connect", "paas-mailfront", "paas-caddy")).toBeGreaterThan(-1);
+      expect(sai).toBeGreaterThan(pos("connect", "paas-mailfront", "paas-webmail"));
+      expect(sai).toBeGreaterThan(pos("connect", "paas-mailfront", "paas-caddy"));
+      // o Caddy continua na paas-panel: é por ela que ele serve o painel
+      expect(pos("disconnect", "paas-panel", "paas-caddy")).toBe(-1);
+    });
+
+    it("o Caddy não entrou na rede nova: erro claro e o webmail fica na antiga (segue no ar)", async () => {
+      responder = daemon({ running: true }, (a) => redes({ "paas-panel": {} })(a) ?? (a[1] === "connect" && a[3] === "paas-caddy" ? fail("sem endereço") : undefined));
+      await expect(manager().start()).rejects.toThrow(/falha ao conectar paas-caddy à rede paas-mailfront: sem endereço/);
+      expect(calls.some((c) => c[1] === "disconnect")).toBe(false);
+    });
+
+    it("sem o container do Caddy: não é erro (ele entra na rede quando subir)", async () => {
+      responder = daemon({ running: true }, (a) => redes(null)(a) ?? (a[1] === "connect" && a[3] === "paas-caddy" ? fail("No such container: paas-caddy") : undefined));
+      await manager().start();
+      expect(pos("disconnect", "paas-panel", "paas-webmail")).toBeGreaterThan(-1);
+    });
+  });
+
   it("migração: falha ao conectar ou ao sair da paas-net é erro claro; 'not connected' é tolerado", async () => {
     const antigo = (a: string[]) => (a[0] === "inspect" && (a[2] ?? "").includes("Networks") ? ok(JSON.stringify({ "paas-net": {} })) : undefined);
     responder = daemon({ running: true }, (a) => antigo(a) ?? (a[1] === "connect" ? fail("negado") : undefined));
-    await expect(manager().start()).rejects.toThrow(/falha ao conectar paas-webmail à rede paas-panel: negado/);
+    await expect(manager().start()).rejects.toThrow(/falha ao conectar paas-webmail à rede paas-mailfront: negado/);
     responder = daemon({ running: true }, (a) => antigo(a) ?? (a[1] === "disconnect" ? fail("is not connected to network paas-net") : undefined));
     await expect(manager().start()).resolves.toBeUndefined();
     responder = daemon({ running: true }, (a) => antigo(a) ?? (a[1] === "disconnect" ? fail("busy") : undefined));
@@ -868,7 +903,8 @@ describe("WebmailManager", () => {
     calls.length = 0;
     responder = daemon({ running: true }, (a) => (a[0] === "inspect" && (a[2] ?? "").includes("Networks") ? ok("ilegível") : undefined));
     await manager().start();
-    expect(calls.filter((c) => c[1] === "connect")).toHaveLength(2);
+    // as duas do webmail e a do Caddy com ele
+    expect(calls.filter((c) => c[1] === "connect")).toHaveLength(3);
   });
 
   it("criado novo: falha ao ligar a paas-mailweb antes do start é erro claro", async () => {

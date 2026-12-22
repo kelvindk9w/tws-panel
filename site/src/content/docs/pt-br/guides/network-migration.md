@@ -17,10 +17,11 @@ receber a versão com as redes separadas. Instalação nova não precisa disto: 
 |---|---|
 | `paas-net` | Só o Caddy (`paas-caddy`). **Painel, Stalwart, webmail e os serviços web dos projetos saem dela.** |
 | `paas-proxy-<slug>` | Uma por projeto que recebe tráfego: o Caddy e o serviço web **daquele** projeto (sub-rede `/26` própria; não é interna, porque é por ela que o app de um container só sai para a internet). |
-| `paas-panel` | Só o Caddy e o painel (`tws-panel`); o webmail também, para o Caddy alcançá-lo. |
+| `paas-panel` | Só o Caddy e o painel (`tws-panel`). |
 | `paas-mail-admin` | Só o painel e o Stalwart (`paas-stalwart`): a administração do e-mail. |
 | `paas-mail` | Só o Stalwart (saída para a internet e portas publicadas). |
 | `paas-mailweb` | Só o webmail e o Stalwart (interna). |
+| `paas-mailfront` | Só o Caddy e o webmail (interna): um webmail invadido não alcança o painel. |
 | `paas-mail-<slug>` | Uma por projeto com e-mail: o Stalwart e os serviços **daquele** projeto (interna, sub-rede `/26` própria). |
 
 > **Rede de e-mail por projeto.** Antes, os serviços de todos os projetos com e-mail dividiam a `paas-mail`: o php-fpm, o nginx e os workers de um projeto ficavam ao alcance dos containers de outro. Agora cada projeto tem a sua (`paas-mail-<slug>`), e o Stalwart está em todas com os mesmos nomes (`paas-stalwart` e `mail.<domínio>`), então o `SMTP_HOST` dos projetos **não muda**. As sub-redes saem de uma faixa reservada do painel (`10.213.0.0/16`, um bloco `/26` por projeto); se a sua VPS já usa essa faixa, defina outra no `.env` com `PAAS_MAIL_SUBNET_POOL=172.30.0.0/16` (faixa privada, `/26` ou maior) antes de atualizar. Um projeto de slug `admin` recebe `paas-mail--admin` (para não tomar a `paas-mail-admin`).
@@ -179,7 +180,7 @@ override.
 | Log: "não consegui passar o projeto X para a rede de e-mail dele" | Esse projeto segue na `paas-mail` com o e-mail funcionando; a rodada seguinte tenta de novo. | Espere a próxima rodada ou faça o deploy do projeto X (o deploy já sobe na rede dele). |
 | Log: "o servidor de e-mail não entrou numa rede de projeto agora" | O Stalwart está fora da rede daquele projeto: o projeto fica sem SMTP até a próxima rodada. | `sudo docker network connect --alias paas-stalwart --alias mail.<domínio> paas-mail-<slug> paas-stalwart` (repita `--alias` para cada domínio e o hostname do servidor de e-mail). |
 | Log: "a faixa das redes de e-mail (…) está cheia" ou a rede nova colide com uma rede da VPS | O deploy do projeto para antes de mexer no que está no ar. | Defina outra faixa privada no `.env` (`PAAS_MAIL_SUBNET_POOL=172.30.0.0/16`) e rode `sudo docker compose up -d`. |
-| Log: "o webmail não mudou de rede agora" | O webmail segue na rede antiga. | `sudo docker network connect paas-panel paas-webmail` e `sudo docker network connect paas-mailweb paas-webmail`; depois `sudo docker network disconnect paas-net paas-webmail`. |
+| Log: "o webmail não mudou de rede agora" | O webmail segue na rede antiga. | `sudo docker network connect paas-mailfront paas-caddy`, `sudo docker network connect paas-mailfront paas-webmail` e `sudo docker network connect paas-mailweb paas-webmail`; depois `sudo docker network disconnect paas-net paas-webmail` e `sudo docker network disconnect paas-panel paas-webmail`. |
 | Log: "não consegui passar o projeto X para a rede dele" | Esse projeto segue na `paas-net`, no ar; a rodada seguinte (a cada 10 minutos) tenta de novo. | Espere a próxima rodada ou faça o deploy do projeto X. |
 | Log: "o proxy (Caddy) não pôde entrar na rede … com o endereço fixo" | O Caddy entrou com outro endereço (rede criada sem a reserva): `PAAS_PROXY_IP` pode mudar se ele for recriado. | Sem urgência; `PAAS_PROXY_SUBNET` segue estável. |
 | Log: "PAAS_PROXY_SUBNET_POOL=… foi descartada" (ou `PAAS_MAIL_SUBNET_POOL`) | O painel usa a faixa padrão. | Corrija o valor no `.env` (faixa IPv4 privada, `/26` ou maior) e rode `cd /opt/tws-panel && sudo docker compose up -d`. |
@@ -233,9 +234,9 @@ lista `tws-panel`, `paas-stalwart` e `paas-webmail` de novo; SMTP de um projeto 
 Para voltar para a versão nova depois: `sudo git checkout <branch anotada no passo 0> && sudo git pull` e a linha do
 passo 1. (Enquanto estiver com `checkout` de um hash, `git pull` não funciona: é esperado.)
 
-As redes `paas-panel`, `paas-mail-admin`, `paas-mail`, `paas-mailweb` e `paas-mail-<slug>` podem ficar: a versão
+As redes `paas-panel`, `paas-mail-admin`, `paas-mail`, `paas-mailweb`, `paas-mailfront` e `paas-mail-<slug>` podem ficar: a versão
 antiga as ignora. Para apagá-las depois (só se estiverem vazias): `sudo docker network rm paas-panel paas-mail-admin
-paas-mail paas-mailweb` e `sudo docker network rm $(sudo docker network ls -q --filter label=paas.mail.project)`. As
+paas-mail paas-mailweb paas-mailfront` e `sudo docker network rm $(sudo docker network ls -q --filter label=paas.mail.project)`. As
 `paas-proxy-<slug>` só depois de religar os projetos à `paas-net`: `sudo docker network disconnect paas-proxy-<slug>
 paas-caddy` e `sudo docker network rm paas-proxy-<slug>`.
 

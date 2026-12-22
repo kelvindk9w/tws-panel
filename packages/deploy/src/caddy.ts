@@ -24,6 +24,7 @@ import {
   PAAS_LABEL_PROXY_PROJECT,
   PAAS_NETWORK,
   PAAS_PANEL_NETWORK,
+  PAAS_WEBMAIL_PROXY_NETWORK,
   isProjectProxyNetworkName,
   proxyCaddyAddress,
   type Project,
@@ -139,7 +140,7 @@ export interface ManualCaddyCertificate {
  * nome responde a página "Servidor de e-mail" (como antes).
  */
 export interface CaddyWebmail {
-  /** Container do webmail na paas-net (ex.: paas-webmail:8000). */
+  /** Container do webmail, na paas-mailfront (ex.: paas-webmail:8000). */
   upstream: string;
   /** IPs bloqueados agora por excesso de senhas erradas (recebem 429). */
   blockedIps?: string[];
@@ -329,10 +330,10 @@ export class CaddyManager {
     await this.ensureNamedNetwork(this.panelNetwork);
   }
 
-  private async ensureNamedNetwork(name: string): Promise<void> {
+  private async ensureNamedNetwork(name: string, internal = false): Promise<void> {
     const inspect = await run("docker", ["network", "inspect", name]);
     if (inspect.code === 0) return;
-    const create = await run("docker", ["network", "create", "--label", `${PAAS_LABEL_MANAGED}=true`, name]);
+    const create = await run("docker", ["network", "create", ...(internal ? ["--internal"] : []), "--label", `${PAAS_LABEL_MANAGED}=true`, name]);
     if (create.code !== 0) throw new Error(`falha ao criar a rede ${name}: ${create.stderr}`);
   }
 
@@ -633,6 +634,11 @@ export class CaddyManager {
       },
     );
     await this.ensureRunning(content, onLog);
+    // O Caddy alcança o webmail pela rede só dos dois (um Caddy recriado precisa voltar a ela).
+    if (opts.webmail) {
+      await this.ensureNamedNetwork(PAAS_WEBMAIL_PROXY_NETWORK, true);
+      await this.joinNetwork(this.name, PAAS_WEBMAIL_PROXY_NETWORK);
+    }
     // O Caddy alcança o painel pelo nome do container, na paas-panel.
     const panelContainer = this.panelSite ? (this.panelSite.upstream.split(":")[0] ?? "") : "";
     if (this.panelSite) await this.connectToNetwork(panelContainer);

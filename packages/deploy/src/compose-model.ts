@@ -22,7 +22,7 @@
 import { readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { PAAS_MAIL_ADMIN_NETWORK, PAAS_MAIL_NETWORK, PAAS_MAIL_WEBMAIL_NETWORK, PAAS_MAILTEST_ADMIN_NETWORK, PAAS_NETWORK, PAAS_PANEL_NETWORK, isPanelMailNetworkName, isProjectProxyNetworkName, type GuardrailFinding } from "@paas/core";
+import { PAAS_MAIL_ADMIN_NETWORK, PAAS_MAIL_NETWORK, PAAS_MAIL_WEBMAIL_NETWORK, PAAS_MAILTEST_ADMIN_NETWORK, PAAS_NETWORK, PAAS_PANEL_NETWORK, PAAS_WEBMAIL_PROXY_NETWORK, isPanelMailNetworkName, isProjectProxyNetworkName, type GuardrailFinding } from "@paas/core";
 
 /** Regras desta família que NENHUM override do operador libera (isolamento do painel). */
 export const HARD_RULES: ReadonlySet<string> = new Set(["panel-image", "network-hijack", "reserved-name", "panel-resource"]);
@@ -1239,7 +1239,7 @@ export function checkComposeModel(given: unknown, options: ComposeCheckOptions):
   // desde a rede do proxy por projeto ela é só do Caddy). Rede de e-mail (`paas-mail*`) e do proxy (`paas-proxy-*`)
   // só as do próprio projeto (`mailNetwork`/`panelNetwork`, passadas pelo deploy), e só pelo override do painel.
   const opts: ComposeCheckOptions = {
-    restrictedNetworks: [PAAS_NETWORK, PAAS_PANEL_NETWORK, PAAS_MAIL_ADMIN_NETWORK, PAAS_MAILTEST_ADMIN_NETWORK, PAAS_MAIL_NETWORK, PAAS_MAIL_WEBMAIL_NETWORK],
+    restrictedNetworks: [PAAS_NETWORK, PAAS_PANEL_NETWORK, PAAS_MAIL_ADMIN_NETWORK, PAAS_MAILTEST_ADMIN_NETWORK, PAAS_MAIL_NETWORK, PAAS_MAIL_WEBMAIL_NETWORK, PAAS_WEBMAIL_PROXY_NETWORK],
     ...options,
   };
   const out: GuardrailFinding[] = [];

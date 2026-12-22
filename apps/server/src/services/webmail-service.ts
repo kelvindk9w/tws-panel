@@ -6,7 +6,7 @@
  * https://mail.<domínio>/, sem configurar Outlook/Gmail.
  *
  * O que este serviço faz:
- *  - ativa/desativa o container paas-webmail (na paas-net, sem porta
+ *  - ativa/desativa o container paas-webmail (na paas-mailfront, sem porta
  *    publicada) com a configuração gerada a partir do servidor de e-mail;
  *  - acompanha o servidor de e-mail (parou → para; voltou → sobe) e regrava
  *    a configuração quando os domínios ou o certificado mudam;

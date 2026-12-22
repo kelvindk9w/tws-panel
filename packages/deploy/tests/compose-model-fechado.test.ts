@@ -279,7 +279,7 @@ describe("panel-resource: volume, rede e socket do painel (regra dura)", () => {
     expect(regras(servico({}, { networks: { n: { name: "paas_qualquer", external: true } } }))).toContain("panel-resource");
   });
   it("redes paas-panel e paas-mail-admin seguem como regra dura (network-hijack)", () => {
-    for (const n of ["paas-panel", "paas-mail-admin"]) {
+    for (const n of ["paas-panel", "paas-mail-admin", "paas-mailweb", "paas-mailfront"]) {
       const r = regras(servico({ networks: [n] }, { networks: { [n]: { name: n, external: true } } }));
       expect(r.every((x) => HARD_RULES.has(x)), n).toBe(true);
       expect(r.length).toBeGreaterThan(0);

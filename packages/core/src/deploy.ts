@@ -972,6 +972,8 @@ export const PAAS_NETWORK = "paas-net";
  *    Instalações antigas tinham nela o webmail e os serviços de TODOS os
  *    projetos com e-mail; a migração da rede por projeto a esvazia;
  *  - paas-mailweb: só webmail ↔ Stalwart (IMAP/SMTP do Roundcube);
+ *  - paas-mailfront: só Caddy ↔ webmail (interna): um Roundcube invadido não
+ *    alcança o painel, que fica na paas-panel;
  *  - paas-mail-<slug> (uma por projeto com e-mail, interna, ver
  *    mail-network.ts): o Stalwart e os serviços daquele projeto (o SMTP_HOST
  *    injetado aponta para o alias do Stalwart, que ele tem em todas elas).
@@ -981,6 +983,8 @@ export const PAAS_MAIL_ADMIN_NETWORK = "paas-mail-admin";
 export const PAAS_MAIL_NETWORK = "paas-mail";
 /** Rede só do webmail com o Stalwart. Sem hífen depois de "mail": nenhum slug de projeto forma esse nome. */
 export const PAAS_MAIL_WEBMAIL_NETWORK = "paas-mailweb";
+/** Rede só do webmail com o Caddy (interna). O prefixo `paas-mail` a deixa coberta por isPanelMailNetworkName e pelo uninstall.sh. */
+export const PAAS_WEBMAIL_PROXY_NETWORK = "paas-mailfront";
 
 /** Nome do container do Caddy central. */
 export const PAAS_CADDY_CONTAINER = "paas-caddy";
