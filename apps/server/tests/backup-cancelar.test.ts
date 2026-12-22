@@ -9,7 +9,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKUP_ROOT_FOLDER, backupCancellable, nextBackupProgress, type BackupRecord, type Project } from "@paas/core";
 import { ArchiveError } from "../src/services/backup-archive.js";
 import type { ContainerInspect } from "../src/services/backup-detect.js";
@@ -395,8 +395,9 @@ async function startAndReach(pred: (op: string) => boolean, target = P1): Promis
 
 /** Cancela, espera a fila esvaziar e devolve o registro final. */
 async function cancelAndFinish(id: string): Promise<{ answer: BackupRecord; done: BackupRecord }> {
-  // a resposta como sairia na rota (o objeto em memória continua mudando até o backup parar)
-  const answer = structuredClone(await service.cancel(id, "operador"));
+  // a resposta exatamente como o serviço a devolve à rota: tem de ser uma foto do pedido, que não muda depois
+  // (sem copiar aqui: uma cópia no teste esconderia o registro vivo sendo devolvido)
+  const answer = await service.cancel(id, "operador");
   await service.idle();
   return { answer, done: await service.record(id) };
 }
@@ -463,9 +464,8 @@ describe("cancelar em cada etapa", () => {
   it("esperando o deploy: para de esperar, a reserva do projeto nunca é feita e nada é copiado", async () => {
     holdBusy = true;
     const r = await service.runNow(P1, "operador");
-    // espera a primeira tentativa de reserva virar "esperando o deploy"
-    for (let i = 0; i < 200 && (await service.record(r.id)).stage !== "waiting_deploy"; i++) await new Promise((res) => setTimeout(res, 2));
-    expect((await service.record(r.id)).stage).toBe("waiting_deploy");
+    // espera a primeira tentativa de reserva virar "esperando o deploy" (prazo folgado: não depende da velocidade da máquina)
+    await vi.waitFor(async () => expect((await service.record(r.id)).stage).toBe("waiting_deploy"), { timeout: 10_000, interval: 5 });
     const { answer, done } = await cancelAndFinish(r.id);
     expect(answer.cancel).toMatchObject({ stage: "waiting_deploy" });
     await expectCleanCancel(done);
@@ -894,6 +894,58 @@ describe("depois de cancelar", () => {
   });
 });
 
+describe("a resposta do cancelamento", () => {
+  /** Disco lento, como no CI: cada gravação do registro espera `ms` antes de ir ao disco. */
+  function slowDisk(ms: number): void {
+    const s = service as unknown as { writeJson: (file: string, data: unknown) => Promise<void> };
+    const write = s.writeJson.bind(service);
+    s.writeJson = async (file, data) => {
+      await new Promise((res) => setTimeout(res, ms));
+      return write(file, data);
+    };
+  }
+
+  it("com o disco lento, o backup para enquanto o pedido é gravado: a resposta ainda é 'rodando' com o pedido", async () => {
+    slowDisk(20);
+    await connect();
+    const r = await startAndReach((op) => op.startsWith("dump c-db app"));
+    const answer = await service.cancel(r.id, "operador");
+    // o backup parou durante a gravação do pedido (o dump recebe o sinal na hora; a gravação leva 20 ms)
+    expect((await service.record(r.id)).status).toBe("cancelled");
+    // a resposta é a do momento do pedido, como o contrato da rota diz ("rodando" + cancel; o fim chega pelo GET)
+    expect(answer).toMatchObject({ status: "running", cancel: { stage: "dump", by: "operador", localKept: false } });
+    expect(answer.finishedAt).toBeNull();
+    expect(answer.stage).toBe("dump");
+    expect(backupCancellable(answer)).toBe(false);
+  });
+
+  it("é uma cópia: o registro em memória termina como 'cancelado' e a resposta já entregue não muda", async () => {
+    const r = await startAndReach((op) => op.startsWith("dump c-db app"));
+    const answer = await service.cancel(r.id, "operador");
+    const steps = answer.steps.length;
+    await service.idle();
+    const done = await service.record(r.id);
+    expect(done.status).toBe("cancelled");
+    expect(done.steps.length).toBeGreaterThan(steps);
+    expect(answer.status).toBe("running");
+    expect(answer.steps).toHaveLength(steps);
+    expect(answer.finishedAt).toBeNull();
+  });
+
+  it("o segundo pedido (o mesmo backup ainda parando) também devolve uma cópia", async () => {
+    gate.arm((op) => op === "stop paas-stalwart", "manual");
+    const r = await service.runNow("email", "operador");
+    await gate.reached;
+    await service.cancel(r.id, "operador");
+    const second = await service.cancel(r.id, "outra-pessoa");
+    gate.free();
+    await service.idle();
+    expect((await service.record(r.id)).status).toBe("cancelled");
+    expect(second.status).toBe("running");
+    expect(second.cancel).toMatchObject({ stage: "email_stopped", by: "operador" });
+  });
+});
+
 describe("pedidos que não cancelam nada", () => {
   it("backup que já terminou: 409 com a situação, nada muda", async () => {
     const r = await service.runNow("panel", "operador");
@@ -921,11 +973,18 @@ describe("pedidos que não cancelam nada", () => {
   });
 
   it("dois pedidos para o mesmo backup rodando: o segundo devolve o mesmo, sem auditar de novo", async () => {
-    const r = await startAndReach((op) => op.startsWith("dump c-db app"));
+    // segurado num passo que NÃO recebe o sinal (parar o e-mail): o backup continua rodando entre os dois pedidos,
+    // por mais lenta que seja a máquina (segurado no dump, ele podia parar antes do segundo pedido e virar 409)
+    gate.arm((op) => op === "stop paas-stalwart", "manual");
+    const r = await service.runNow("email", "operador");
+    await gate.reached;
     const first = await service.cancel(r.id, "operador");
     const second = await service.cancel(r.id, "outra-pessoa");
+    expect(second).toMatchObject({ status: "running", cancel: first.cancel });
     expect(second.cancel).toEqual(first.cancel);
+    gate.free();
     await service.idle();
+    expect((await service.record(r.id)).status).toBe("cancelled");
     expect(audits.filter((a) => a.action === "backups.cancel")).toHaveLength(1);
   });
 

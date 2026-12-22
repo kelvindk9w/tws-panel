@@ -27,7 +27,7 @@
   "respostas": [
     {
       "status": 200,
-      "corpo": "BackupRecord. Na fila: já 'cancelled', com cancel { at, by, stage: 'queued', localKept: false }. Rodando: ainda 'running', com cancel preenchido (a tela mostra 'Cancelando…'); a situação final chega pelo GET /api/backups/records/:id quando o passo em andamento para. Pedido repetido enquanto para: o mesmo registro, sem nova auditoria."
+      "corpo": "BackupRecord. Na fila: já 'cancelled', com cancel { at, by, stage: 'queued', localKept: false }. Rodando: ainda 'running', com cancel preenchido (a tela mostra 'Cancelando…'), sempre: a resposta é uma cópia do registro no instante do pedido, então não sai 'cancelled' mesmo que o passo pare enquanto o pedido é gravado no disco; a situação final chega pelo GET /api/backups/records/:id quando o passo em andamento para. Pedido repetido enquanto para: o mesmo registro, sem nova auditoria."
     }
   ],
   "erros": [
