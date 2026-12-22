@@ -1556,13 +1556,43 @@ describe("restaurar: backup adulterado não manda nos caminhos", () => {
     expect(r.warnings.join(" ")).toMatch(/\/root\/\.ssh.*não é uma pasta deste projeto/);
   });
 
+  /** O serviço web do projeto passa a ter outra imagem (e, sem imagem conhecida, os sinais dela). */
+  function webComImagem(image: string, Env: string[] = []) {
+    const inspect = docker.inspect.bind(docker);
+    docker.inspect = async (ids) => (await inspect(ids)).map((c) => (c.Name === "/paas-loja-web-1" ? { ...c, Config: { ...c.Config, Image: image, Env } } : c));
+  }
+  const redisForjado = (service: string) =>
+    forge([{ type: "database", service, engine: "redis", destination: "/etc", file: "bancos/x-redis.tar" }], { "bancos/x-redis.tar": "tar" });
+
   it("Redis volta sempre para /data, não para o caminho do manifesto", async () => {
-    await forge([{ type: "database", service: "db", engine: "redis", destination: "/etc", file: "bancos/db-redis.tar" }], {
-      "bancos/db-redis.tar": "tar",
-    });
+    webComImagem("redis:7");
+    await redisForjado("web");
     await restoreForged();
-    expect(docker.calls).toContain("restorePath c-db /data");
-    expect(docker.calls).not.toContain("restorePath c-db /etc");
+    expect(docker.calls).toContain("restorePath c-web /data");
+    expect(docker.calls).not.toContain("restorePath c-web /etc");
+  });
+
+  it.each([["db", "outro banco (Postgres)"], ["web", "um app comum"]])("item 'redis' apontado para %s (%s): /data não é tocado, com aviso", async (alvo) => {
+    await redisForjado(alvo);
+    const r = await restoreForged();
+    expect(docker.calls.some((c) => c.startsWith("restorePath"))).toBe(false);
+    expect(r.warnings.join(" ")).toMatch(/não é um Redis neste projeto.*\/data dele não foi tocada/);
+  });
+
+  it("Redis de imagem desconhecida e parado: vale a detecção guardada do painel, só com a mesma imagem", async () => {
+    const guardada = (image: string) => {
+      const config = (service as unknown as { config: { detections: Record<string, unknown> } }).config;
+      config.detections.p1 = { databases: [{ id: "db:web", service: "web", engine: "redis", image }], mounts: [] };
+    };
+    webComImagem("registro.example.com/cache:1");
+    await redisForjado("web");
+    guardada("registro.example.com/cache:1");
+    await restoreForged();
+    expect(docker.calls).toContain("restorePath c-web /data");
+    docker.calls.length = 0;
+    guardada("outra:1");
+    await restoreForged();
+    expect(docker.calls.some((c) => c.startsWith("restorePath"))).toBe(false);
   });
 
   it("código volta para a pasta do projeto, não para o caminho do manifesto", async () => {

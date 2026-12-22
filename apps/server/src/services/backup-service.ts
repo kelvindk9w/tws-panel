@@ -3956,8 +3956,19 @@ export class BackupService {
     // serve para medir o espaço da cópia de segurança quando o backup não traz todos os bancos do servidor.
     const detection = await this.detect(project, restoresSubset(manifest));
     const key = (service: string, dest: string) => `${service}\0${dest}`;
+    const inspects = await docker.inspect(containers.map((c) => c.id));
     const allowedMounts = new Set(detection.mounts.map((m) => key(m.service, m.destination)));
     const allowedExtras = new Set(this.target(projectTargetId(project.id)).extraFolders.map((x) => key(x.service, x.path)));
+    // O /data só é sobrescrito num serviço que É Redis hoje. Redis sem imagem conhecida e parado não responde à sonda:
+    // aí vale a detecção guardada do painel, se for da mesma imagem e a de agora não vir outro banco no serviço.
+    const redisServices = new Set(
+      [...detection.databases, ...(this.config.detections[project.id]?.databases ?? []).filter((saved) => {
+        if (detection.databases.some((d) => d.service === saved.service)) return false;
+        return inspects.some((i) => serviceOf(i) === saved.service && i.Config.Image === saved.image);
+      })]
+        .filter((d) => d.engine === "redis")
+        .map((d) => d.service),
+    );
     const wasRunning = new Set(containers.filter((c) => c.running).map((c) => c.id));
     const dbServices = new Set(manifest.items.filter((i) => i.type === "database" && i.engine !== "redis").map((i) => i.service!));
     const stopped = new Set<string>();
@@ -4003,6 +4014,10 @@ export class BackupService {
         }
         const redis = item.type === "database";
         const dest = redis ? "/data" : item.destination ?? "";
+        if (redis && !redisServices.has(item.service!)) {
+          r.warnings.push(`O serviço "${item.service}" não é um Redis neste projeto: "${item.file}" não foi restaurado e a pasta /data dele não foi tocada.`);
+          continue;
+        }
         const allowed = redis || (item.type === "extra" ? allowedExtras : allowedMounts).has(key(item.service!, dest));
         if (!allowed) {
           r.warnings.push(`"${dest}" (${item.service}) não é uma pasta deste projeto: não foi restaurada.`);
