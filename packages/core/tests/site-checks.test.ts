@@ -20,8 +20,8 @@ import { ROOT, readSiteConfig, sitePageExists } from "../../../scripts/site-conf
 
 const SCRIPTS = resolve(dirname(fileURLToPath(import.meta.url)), "../../../scripts");
 const ESQUEMA = "https:" + "//";
-const HOST_DOCS = "docs.tws" + ".tec.br";
-const HOST_ANTIGO = "kelvindk9w" + ".github.io";
+const HOST_DOCS = "kelvindk9w" + ".github.io";
+const HOST_FUTURO = "docs.tws" + ".tec.br";
 const CONFIG = "site/astro.config.mjs";
 
 type Cfg = { config: string; origin: string; basePath: string };
@@ -59,7 +59,7 @@ function rodar(script: string, arquivos: Record<string, string>) {
 }
 
 describe("check-site-url: site, base e CNAME (siteSetupProblems)", () => {
-  it("os valores esperados são o domínio herdado e a pasta do repositório", () => {
+  it("os valores esperados são o endereço do GitHub Pages e a pasta do repositório", () => {
     expect(EXPECTED_SITE).toBe(`${ESQUEMA}${HOST_DOCS}`);
     expect(EXPECTED_BASE).toBe("/tws-panel");
     expect(CNAME).toBe("site/public/CNAME");
@@ -89,8 +89,8 @@ describe("check-site-url: site, base e CNAME (siteSetupProblems)", () => {
     }
   });
 
-  it("reprova outro site: o endereço antigo do github.io, http, outro host ou caixa diferente", () => {
-    for (const origin of [`${ESQUEMA}${HOST_ANTIGO}`, `http://${HOST_DOCS}`, `${ESQUEMA}x.example.com`, `${ESQUEMA}${HOST_DOCS.toUpperCase()}`]) {
+  it("reprova outro site: o domínio próprio planejado, http, outro host ou caixa diferente", () => {
+    for (const origin of [`${ESQUEMA}${HOST_FUTURO}`, `http://${HOST_DOCS}`, `${ESQUEMA}x.example.com`, `${ESQUEMA}${HOST_DOCS.toUpperCase()}`]) {
       const p = siteSetupProblems({ ...certo, origin }, { cnameExists: false });
       expect(p, origin).toHaveLength(1);
       expect(p[0]).toContain(`"${EXPECTED_SITE}"`);
@@ -98,7 +98,7 @@ describe("check-site-url: site, base e CNAME (siteSetupProblems)", () => {
   });
 
   it("junta todos os problemas de uma vez", () => {
-    expect(siteSetupProblems({ config: CONFIG, origin: `${ESQUEMA}${HOST_ANTIGO}`, basePath: "" }, { cnameExists: true })).toHaveLength(3);
+    expect(siteSetupProblems({ config: CONFIG, origin: `${ESQUEMA}${HOST_FUTURO}`, basePath: "" }, { cnameExists: true })).toHaveLength(3);
   });
 
   it("a config do repositório está no formato esperado e sem CNAME", () => {
@@ -123,7 +123,7 @@ describe("check-site-url: o script, num repositório de verdade", () => {
   it("reprova quando site/public/CNAME existe", () => {
     const r = rodar("check-site-url.mjs", {
       [CONFIG]: astroConfig(EXPECTED_SITE, "/tws-panel/"),
-      "site/public/CNAME": `${HOST_DOCS}\n`,
+      "site/public/CNAME": `${HOST_FUTURO}\n`,
     });
     expect(r.status).toBe(1);
     expect(r.out).toContain("site/public/CNAME: existe");
@@ -132,7 +132,7 @@ describe("check-site-url: o script, num repositório de verdade", () => {
   it("reprova a configuração antiga do PR (raiz do domínio, com CNAME)", () => {
     const r = rodar("check-site-url.mjs", {
       [CONFIG]: astroConfig(EXPECTED_SITE, "/"),
-      "site/public/CNAME": `${HOST_DOCS}\n`,
+      "site/public/CNAME": `${HOST_FUTURO}\n`,
       "README.md": `[Docs](${ESQUEMA}${HOST_DOCS}/en/)\n`,
     });
     expect(r.status).toBe(1);
@@ -141,17 +141,17 @@ describe("check-site-url: o script, num repositório de verdade", () => {
     expect(r.out).toContain("site/public/CNAME: existe");
   });
 
-  it("reprova o endereço antigo do github.io como site da config", () => {
-    const r = rodar("check-site-url.mjs", { [CONFIG]: astroConfig(`${ESQUEMA}${HOST_ANTIGO}`, "/tws-panel") });
+  it("reprova o domínio próprio planejado como site da config", () => {
+    const r = rodar("check-site-url.mjs", { [CONFIG]: astroConfig(`${ESQUEMA}${HOST_FUTURO}`, "/tws-panel") });
     expect(r.status).toBe(1);
     expect(r.out).toContain("1 problema(s)");
     expect(r.out).toContain(`mas tem de ser "${EXPECTED_SITE}"`);
   });
 
-  it("reprova link para a raiz do domínio ou para o endereço antigo, com a config certa", () => {
+  it("reprova link para a raiz do domínio ou para o domínio próprio planejado, com a config certa", () => {
     const r = rodar("check-site-url.mjs", {
       [CONFIG]: astroConfig(EXPECTED_SITE, "/tws-panel/"),
-      "README.md": `[raiz](${ESQUEMA}${HOST_DOCS}/en/guides/help/)\n[antigo](${ESQUEMA}${HOST_ANTIGO}/tws-panel/en/)\n[certo](${raiz}/en/)\n`,
+      "README.md": `[raiz](${ESQUEMA}${HOST_DOCS}/en/guides/help/)\n[futuro](${ESQUEMA}${HOST_FUTURO}/tws-panel/en/)\n[certo](${raiz}/en/)\n`,
     });
     expect(r.status).toBe(1);
     expect(r.out).toContain("2 problema(s)");

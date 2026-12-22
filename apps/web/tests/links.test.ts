@@ -56,7 +56,7 @@ describe("endereços por idioma", () => {
   it("Discussions e formulário de funcionalidade apontam para o repositório", () => {
     expect(discussionsUrl()).toBe(`${REPO_URL}/discussions`);
     expect(featureRequestUrl()).toBe(`${REPO_URL}/issues/new?template=feature_request.yml`);
-    expect(SITE_URL).toBe("https://docs.tws.tec.br/tws-panel");
+    expect(SITE_URL).toBe("https://kelvindk9w.github.io/tws-panel");
     expect(REPO_URL).toBe("https://github.com/kelvindk9w/tws-panel");
   });
 });
@@ -68,9 +68,9 @@ describe("endereço do site de documentação", () => {
     (e): e is [string, (locale: string) => string] => e[0].endsWith("Url") && !DO_REPOSITORIO.has(e[0]) && typeof e[1] === "function",
   );
 
-  it("os guias saem na pasta /tws-panel/ de docs.tws.tec.br, no idioma da interface", () => {
-    expect(docsUrl("en")).toBe("https://docs.tws.tec.br/tws-panel/en/");
-    expect(helpPageUrl("pt-BR")).toBe("https://docs.tws.tec.br/tws-panel/pt-br/guides/help/");
+  it("os guias saem na pasta /tws-panel/ do GitHub Pages, no idioma da interface", () => {
+    expect(docsUrl("en")).toBe("https://kelvindk9w.github.io/tws-panel/en/");
+    expect(helpPageUrl("pt-BR")).toBe("https://kelvindk9w.github.io/tws-panel/pt-br/guides/help/");
     expect(guias.length).toBeGreaterThanOrEqual(15);
     for (const [nome, fn] of guias) {
       for (const [locale, pasta] of [["pt-BR", "pt-br"], ["en", "en"], ["es", "en"]] as const) {
@@ -81,11 +81,11 @@ describe("endereço do site de documentação", () => {
     }
   });
 
-  it("nenhum guia sai na raiz do domínio, no endereço antigo do github.io ou com barra dupla", () => {
+  it("nenhum guia sai na raiz do domínio, no domínio docs.tws.tec.br ou com barra dupla", () => {
     for (const [nome, fn] of guias) {
       const href = fn("en");
-      expect(href, nome).not.toMatch(/^https:\/\/docs\.tws\.tec\.br\/(en|pt-br)\//);
-      expect(href, nome).not.toContain("github.io");
+      expect(href, nome).not.toMatch(/^https:\/\/[^/]+\/(en|pt-br)\//);
+      expect(href, nome).not.toContain("docs.tws.tec.br");
       expect(href.slice("https://".length), nome).not.toContain("//");
       expect(href.endsWith("/") || href.includes("/#"), nome).toBe(true);
     }

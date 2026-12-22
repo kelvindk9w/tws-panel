@@ -22,18 +22,14 @@ Leia esta seção primeiro. Ela foi escrita no fim da terceira etapa (15/11/2026
 - Etapa encerrada. A `main`, a `sandbox` e a `dev` estão iguais, exceto o(s) commit(s) do próprio
   `estado.md` que ficam só na `dev` até o próximo lançamento (não precisam de PR sozinhos).
 - Nada em andamento: nenhuma tarefa em curso, nenhum worktree de tarefa.
-- A `dev` já tem o **#30** (documentação em `docs.tws.tec.br/tws-panel/`, aprovado no hash `091a711c`)
-  e espera o DNS para o próximo lançamento; a `sandbox` e a `main` não o têm ainda.
+- Documentação: em 2026-12-22 a `dev` voltou para `kelvindk9w.github.io/tws-panel/`, para o próximo
+  lançamento não esperar o DNS de `docs.tws.tec.br` (desfaz só o endereço do **#30**; as checagens ficam).
 
 ### b) O que depende do Kelvin
 
-- **Domínio da documentação (PR #30), nesta ordem:** (1) o registro TXT de verificação do GitHub
-  Pages no perfil; (2) o CNAME `docs` apontando para `<usuário>.github.io`, com a nuvem cinza (só DNS)
-  na Cloudflare, sem curinga; (3) criar o repositório `<usuário>.github.io` e configurar nele o
-  domínio `docs.tws.tec.br` em Settings → Pages, marcando **Enforce HTTPS**. O lançamento que levar o
-  #30 para a `main` só acontece depois que `https://docs.tws.tec.br/tws-panel/` responder; depois da
-  troca, conferir com `curl -sI` se o endereço antigo `<usuário>.github.io/tws-panel/en/`
-  redireciona. Não há domínio no repositório do painel.
+- **Domínio da documentação (opcional, não trava o lançamento):** os passos para mudar para
+  `docs.tws.tec.br/tws-panel/` estão em `site/README.md`. A troca dos links só entra depois que esse
+  endereço responder.
 - **Decidir** se as adaptações do starter kit Laravel para o painel serão feitas (compose próprio,
   nginx atrás de proxy, `.env.prod.example`; é trabalho fora deste repositório).
 - **Decidir quando** fazer a melhoria do aviso de segredo no código (item 3 da próxima etapa).
@@ -321,7 +317,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 
 ### Pendências do Kelvin
 
-- DNS de `docs.tws.tec.br` na Cloudflare e o repositório do site de usuário; em 2026-12-03 `https://docs.tws.tec.br/tws-panel/` ainda não respondia.
+- Sem pressa: DNS de `docs.tws.tec.br` na Cloudflare e o repositório do site de usuário (não trava o lançamento desde 2026-12-22).
 - Confirmar se a VPS de testes (sandbox) terminou de ser instalada.
 - Fechar o PR #48 do Dependabot (superado pela 7.18.6 que já está na `dev`).
 - Conferir de onde vêm os 1,4 GB do backup do projeto grande.
@@ -343,10 +339,11 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
   (*Para retomar*, item c). Regra da leva: os executores não editam o `CHANGELOG.md`; uma tarefa
   escreve as entradas do lançamento de uma vez.
 
+- 2026-12-22 — A documentação fica em `kelvindk9w.github.io/tws-panel/` até o domínio abaixo responder.
 - 2026-11-24 — **Documentação dos projetos open source em `docs.tws.tec.br/<repositório>/`**, pelo
   recurso de domínio herdado do GitHub Pages: o domínio `docs.tws.tec.br` fica no site de usuário
   (`<usuário>.github.io`) e os sites de projeto sem domínio próprio aparecem como pasta. A do painel
-  fica em `https://docs.tws.tec.br/tws-panel/`; o repositório do painel não tem domínio próprio em
+  fica em `docs.tws.tec.br/tws-panel/`; o repositório do painel não tem domínio próprio em
   Settings → Pages. A raiz `docs.tws.tec.br` mostra a lista dos projetos.
 - 2026-11-24 — O repositório continua na conta pessoal por enquanto; reavaliar uma organização quando
   houver dois ou mais projetos com contribuidores de fora ou outra pessoa na equipe.
