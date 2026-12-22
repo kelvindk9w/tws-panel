@@ -1,6 +1,6 @@
 # Estado do trabalho — TWS Panel
 
-Atualizado em: 2026-12-04
+Atualizado em: 2026-12-22
 
 Este arquivo cobre **só o trabalho do painel** (este repositório público) e só o que é **de longa
 duração**: itens parados, pendências, ideias, decisões e uma lista curta do que entrou por último. A
@@ -121,7 +121,7 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 | `docs/security/threat-model.json` desatualizado e em contradição com o código | `docs/threat-model-atualizado` | integrada na `dev` em 2026-12-02 (aprovada em `7d388edf`; merge `cc61edb1`); fora da `sandbox` e da `main` |
 | Guia cobre SSH fora da 22 e o firewall do provedor; o comando de túnel do `install.sh` ganha `-p`; x86_64 nos requisitos e o instalador confere a arquitetura | `fix/instalador-porta-ssh-arquitetura` | integrada na `dev` em 2026-12-02 (aprovada em `79fe8e6f`; merge `478637e9`); fora da `sandbox` e da `main` |
 | A1: tipos `scope` e `progress` do backup e sufixo `-banco` no nome do arquivo, em `packages/core` (base da parte A e da parte B) | `feat/backup-escopo-base` | integrada na `dev` em 2026-12-02 (aprovada em `bd09c09f`; merge `2b875d0b`); fora da `sandbox` e da `main` |
-| Deploy de site estático (static-node) com pnpm ou yarn falha na produção com `EACCES ... symlink ... /usr/local/bin/pnpm`: `deployStatic` (`packages/deploy/src/engine.ts`) roda `corepack enable` num `docker run --user` sem root. Atinge todo site estático com pnpm/yarn desde o primeiro lançamento; ainda igual na `dev`. Validar na sandbox junto com o resto antes do lançamento | `fix/build-estatico-corepack` | despachada em 2026-12-14 |
+| Deploy de site estático (static-node) com pnpm ou yarn falha na produção com `EACCES ... symlink ... /usr/local/bin/pnpm`: `deployStatic` (`packages/deploy/src/engine.ts`) roda `corepack enable` num `docker run --user` sem root. Atinge todo site estático com pnpm/yarn desde o primeiro lançamento (ainda igual na `main`). Validação pendente na sandbox, junto com o resto, antes do lançamento | `fix/build-estatico-corepack` | integrada na `dev` em 2026-12-14 (aprovada em `f4b58df9`, ciclo 1; merge `b634096e`); fora da `sandbox` e da `main` |
 
 ### Fila depois (ainda não despachada)
 
@@ -299,6 +299,11 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 - **Próxima:** C3 `feat/backup-sem-progresso`. Números propostos ao Kelvin (aviso na tela com 10 min sem avanço, alerta com 30 min, encerra com 60 min sem avanço, teto de 12 h); aguardando confirmação.
 - **Pendências do revisor:** (1) depois de um reinício no meio de um envio cancelado pode sobrar envio em partes aberto ou objeto completo no armazenamento externo (regra de expiração de envios incompletos ou limpeza na subida); (2) o gerador da raiz do script aceita `..` (só os testes usam outra raiz). Do ciclo 1, não bloqueantes: (3) backup só do banco na fila atrás de um completo do mesmo projeto não mostra o botão até começar; (4) envio em partes órfão, sem partes, se o pedido que o abre for interrompido.
 - **Validação na sandbox (acrescentar à lista acima):** cancelar no dump (Postgres, MySQL/MariaDB e Mongo, inclusive imagem com usuário não-root; `docker top` e `pg_stat_activity` limpos), com o e-mail parado (o Stalwart volta), em `local.7z`, em `externo.7z`, no envio em partes (nada aberto no armazenamento) e na conferência externa; reiniciar o painel logo depois de pedir o cancelamento com um dump grande rodando (fica "Cancelado"); a fila anda e não sobra pasta temporária.
+
+### CI da `dev` vermelho por teste instável (2026-12-14)
+
+- O `ci` da `dev` em `b634096e` (run 49437394047, job `ci`) falhou só no teste `apps/server/tests/backup-cancelar.test.ts`, "cancelar em cada etapa" > "dump…": esperava `running` e recebeu `cancelled`. Os demais testes e os jobs `image-scan` e `commit-authors` passaram. Enquanto o `ci` não ficar verde, a `sandbox` não avança até a `dev`.
+- A correção, `fix/teste-backup-cancelar-instavel` (ponta `d1d420a4`), está em revisão; ainda não integrada.
 
 ### Lacunas de segurança triadas
 
