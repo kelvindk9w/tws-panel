@@ -303,7 +303,9 @@ partir da `origin/dev`, cada uma no worktree `.claude/worktrees/<branch sem o pr
 ### CI da `dev` vermelho por teste instável (2026-12-14)
 
 - O `ci` da `dev` em `b634096e` (run 49437394047, job `ci`) falhou só no teste `apps/server/tests/backup-cancelar.test.ts`, "cancelar em cada etapa" > "dump…": esperava `running` e recebeu `cancelled`. Os demais testes e os jobs `image-scan` e `commit-authors` passaram. Enquanto o `ci` não ficar verde, a `sandbox` não avança até a `dev`.
-- A correção, `fix/teste-backup-cancelar-instavel` (ponta `d1d420a4`), está em revisão; ainda não integrada.
+- Corrigido: `fix/teste-backup-cancelar-instavel` integrada na `dev` em 2026-12-22 (aprovada em `d1d420a4`, ciclo 1; merge `8b34a86f`); **fora da `sandbox` e da `main`**. O `ci` da `dev` voltou ao verde (run 51134975633, em `8b34a86f`). O run de `7cf60d82` (49430957632) tinha falhado no mesmo teste.
+- **Pendências pequenas:** (1) em `apps/server/tests/backup-cancelar.test.ts`, linhas 909 a 914, o caso do disco lento ainda supõe que o backup termina nos 20 ms da gravação: esperar o registro virar "cancelado" em vez de usar prazo fixo; (2) em `apps/server/src/services/backup-service.ts`, linha 2097, o caminho da fila ainda devolve o registro vivo: copiar ali deixa os três caminhos iguais.
+- **Outros testes instáveis com a máquina local carregada (2026-12-22, passaram no `ci`; sem tarefa):** `tests/routes-terminal.test.ts`, "pedido de senha na saída vira frame de controle…" (passou 3 vezes sozinho) e `tests/backup-restore-check.test.ts`, "cancelar MATA o processo em andamento…".
 
 ### Lacunas de segurança triadas
 
