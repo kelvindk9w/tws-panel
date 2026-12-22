@@ -417,8 +417,9 @@ describe("medir-queda.sh: fim da medição", () => {
     const { url } = await servidor((_req, res) => {
       setTimeout(() => res.writeHead(200).end("ok"), 1300);
     });
-    // Sem resposta logo no início da 3ª requisição: o fim cai no meio dela, com bem mais de 0,5 s de espera.
-    const r = await rodar(["-d", "3.2", "--limite-travado", "0.5", url]);
+    // A 3ª requisição começa por volta de 2,6 s e só responderia em 3,9 s. O fim em 3,7 s cai no meio dela, com cerca
+    // de 1,1 s de espera: sobram 0,6 s até o limite para o atraso de uma máquina carregada (com 3,2 s sobrava só 0,1 s).
+    const r = await rodar(["-d", "3.7", "--limite-travado", "0.5", url]);
 
     expect(r.code).toBe(1);
     const b = bloco(r.stdout, 1);
